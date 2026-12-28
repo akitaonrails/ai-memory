@@ -424,7 +424,9 @@ lookup, and a project the capture would claim or promote is reported under the
 name it will carry. It creates, claims, renames, caches and publishes nothing,
 so a scope no capture has opened is a `404`. The caller needs Read on the
 project; a refusal is a `403` that names no project. A `managed_run` query is
-a `400`. The Hermes plugin, which reads through the name-keyed `/api/v1`
+a `400`, as are marker aliases the capture would drop. Empty `workspace` and
+`project` values and a `project_src` without a `project` are ignored, as the
+capture ignores them. The Hermes plugin, which reads through the name-keyed `/api/v1`
 routes, asks it after its session-start capture and keeps its local guess
 when the answer is not a `200`.
 

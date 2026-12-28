@@ -71,9 +71,10 @@ version in [`docs/changelog/`](docs/changelog/):
   credential they came from. (#2950)
 - Added `GET /scope`, a read-only route that names the project a capture with
   the same parameters is stored in, with its workspace and ids. It takes the
-  `/handoff` query and the same bearer, creates nothing, answers `404` for a
-  scope no capture has opened yet, and `403` without naming the project when
-  the caller cannot read it. (#3144)
+  `/handoff` query and the same bearer, reads it as the capture does, creates
+  nothing, answers `404` for a scope no capture has opened yet, `400` for
+  marker aliases the capture would drop, and `403` without naming the project
+  when the caller cannot read it. (#3144)
 - Added `kind`, `tier`, `pathPrefix` and `tag` to the TypeScript SDK's
   `api.search` and `api.searchExplain` for one or more projects. The server
   applies the filters before ranking and limiting results. (#2492, #3209)
