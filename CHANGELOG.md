@@ -20,6 +20,10 @@ version in [`docs/changelog/`](docs/changelog/):
   are covered too. `"auth": true`, `"auth": "userOnly"` and `_auth=${NPM_AUTH}`
   stay as written. (#3279, #3351)
 
+- Fixed page history reporting a stale version count when a write landed
+  between the count and the listing. This could hide the link to older
+  versions.
+
 - Refused Vertex AI credentials files whose `token_uri` points at a plain
   `http` host off loopback. The token exchange used to POST the refresh
   token, client secret or signed assertion to whatever endpoint the file named,

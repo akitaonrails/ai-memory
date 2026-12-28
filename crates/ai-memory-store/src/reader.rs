@@ -14991,8 +14991,9 @@ impl ReaderPool {
     /// The listing reads by `(workspace_id, project_id, path)` and nothing
     /// else, so another project's rows at the same path never appear.
     /// `limit` is clamped to `1..=`[`PAGE_VERSIONS_MAX_LIMIT`]; `total` counts
-    /// every visible version at the path. Bodies are not read, only their
-    /// length. Expired versions are hidden (see `history_visible`).
+    /// every visible version at the path in the same snapshot as the list.
+    /// Bodies are not read, only their length. Expired versions are hidden
+    /// (see `history_visible`).
     ///
     /// # Errors
     /// Propagates any SQL or pool error.
@@ -15005,8 +15006,9 @@ impl ReaderPool {
         offset: usize,
     ) -> StoreResult<PageVersions> {
         self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
             let now = now_us();
-            let total: i64 = conn.query_row(
+            let total: i64 = tx.query_row(
                 &format!(
                     "SELECT COUNT(*) FROM pages pg \
                      WHERE pg.workspace_id = ?1 AND pg.project_id = ?2 AND pg.path = ?3{visible}",
@@ -15015,7 +15017,7 @@ impl ReaderPool {
                 params![workspace_id.as_bytes(), project_id.as_bytes(), path, now],
                 |row| row.get(0),
             )?;
-            let mut stmt = conn.prepare_cached(&format!(
+            let mut stmt = tx.prepare_cached(&format!(
                 "SELECT pg.id, \
                         (SELECT sp.id FROM pages sp WHERE sp.id = pg.supersedes{prev_visible}), \
                         pg.is_latest, pg.title, pg.tier, \
@@ -20186,6 +20188,61 @@ mod tests {
             .query_row("SELECT count(*) FROM probe", [], |row| row.get(0))
             .unwrap();
         assert_eq!(rows, 1);
+    }
+
+    #[tokio::test]
+    async fn page_history_count_and_versions_share_a_snapshot() {
+        use crate::integration::scope;
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let (ws, project) = scope(&store, "local", "app").await;
+        let (_, sibling) = scope(&store, "local", "other").await;
+        let path = "notes/shared.md";
+        let first = store
+            .writer
+            .upsert_page(evidence_test_page(ws, project, path))
+            .await
+            .unwrap();
+        store
+            .writer
+            .upsert_page(evidence_test_page(ws, sibling, path))
+            .await
+            .unwrap();
+
+        // Only the listing reads the title. Publish a new version after
+        // the count and before the listing starts, without relying on timing.
+        let mut replacement = evidence_test_page(ws, project, path);
+        replacement.body = "updated".into();
+        let mut pending = Some((store.writer.clone(), replacement));
+        let runtime = tokio::runtime::Handle::current();
+        let mut reader = super::checkout(&store.reader.inner).unwrap();
+        reader
+            .0
+            .authorizer(Some(move |context: AuthContext<'_>| {
+                if let AuthAction::Read {
+                    table_name: "pages",
+                    column_name: "title",
+                } = context.action
+                    && let Some((writer, page)) = pending.take()
+                {
+                    runtime.block_on(writer.upsert_page(page)).unwrap();
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+        super::checkin(&store.reader.inner, reader);
+
+        let read = || store.reader.page_versions(ws, project, path.into(), 50, 0);
+        let before = read().await.unwrap();
+        assert_eq!((before.total, before.versions.len()), (1, 1));
+        assert_eq!(before.versions[0].id, first);
+        assert!(before.versions[0].is_latest);
+        let after = read().await.unwrap();
+        assert_eq!((after.total, after.versions.len()), (2, 2));
+        assert_eq!(after.versions[0].supersedes, Some(first));
+        assert_eq!(after.versions[1].id, first);
     }
 
     #[tokio::test]
