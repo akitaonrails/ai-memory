@@ -16,6 +16,13 @@ from .client import AiMemoryClient
 from .scope import DEFAULT_PROJECT, DEFAULT_WORKSPACE, path_style_name
 
 
+def _name_arg(option: str, name: str) -> str:
+    # Shell quoting keeps a name together, but the CLI still treats a leading
+    # dash as another option unless the name is joined to its flag.
+    separator = "=" if name.startswith("-") else " "
+    return f"{option}{separator}{shlex.quote(name)}"
+
+
 def split_notice(
     client: AiMemoryClient,
     *,
@@ -67,7 +74,7 @@ def split_notice(
     old_id = shlex.quote(str(old_id))
     commands = []
     if old_workspace != new_workspace:
-        move = f"--project-id {old_id} --to-workspace {shlex.quote(new_workspace)} --confirm"
+        move = f"--project-id {old_id} {_name_arg('--to-workspace', new_workspace)} --confirm"
         # Any project with the source name blocks a lossless move (#1713).
         # The session-start capture may not have registered the target yet.
         taken = {str(row.get("project_name")) for row in client.projects(new_workspace)}
@@ -80,15 +87,15 @@ def split_notice(
                 temporary = f"{old_project}-hermes-old-{suffix}"
                 suffix += 1
             commands.append(
-                f"ai-memory rename-project --workspace {shlex.quote(old_workspace)} "
-                f"--project-id {old_id} --to {shlex.quote(temporary)}"
+                f"ai-memory rename-project {_name_arg('--workspace', old_workspace)} "
+                f"--project-id {old_id} {_name_arg('--to', temporary)}"
             )
         commands.append(
-            f"ai-memory move-project --from-workspace {shlex.quote(old_workspace)} {move}"
+            f"ai-memory move-project {_name_arg('--from-workspace', old_workspace)} {move}"
         )
     commands.append(
-        f"ai-memory merge-project --workspace {shlex.quote(new_workspace)} "
-        f"--from-project-id {old_id} --into {shlex.quote(new_project)} --confirm"
+        f"ai-memory merge-project {_name_arg('--workspace', new_workspace)} "
+        f"--from-project-id {old_id} {_name_arg('--into', new_project)} --confirm"
     )
     whose = "for this directory" if cwd else "that had no directory"
     listing = "\n".join(f"  {command}" for command in commands)

@@ -98,6 +98,10 @@ commands for that directory. It never moves data itself. They look like this:
 ai-memory merge-project --workspace default --from-project-id <id> --into acme-api --confirm
 ```
 
+For a name starting with a dash, keep the `=` in the printed command.
+For example, `--into=-shared` passes the project name `-shared` as one
+option value.
+
 If the history crosses workspaces and the destination already has a project
 with the old name, the notice suggests a temporary rename before the move.
 This keeps that project's history separate.

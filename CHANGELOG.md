@@ -13,6 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed the Hermes plugin's suggested history migration commands for
+  project and workspace names starting with a dash. The CLI now receives
+  each name as a value, so a move can finish with the intended merge.
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.

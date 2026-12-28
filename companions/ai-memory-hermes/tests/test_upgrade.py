@@ -90,6 +90,19 @@ def test_a_git_rename_still_reports_two_distinct_projects():
     assert notice(other) is not None
 
 
+def test_names_starting_with_a_dash_are_option_values_even_after_shell_parsing():
+    projects = [("default", "-api", OLD_ID), ("-team", "-api", "busy")]
+    sessions = [{"agent_kind": "hermes", "cwd": "/work/-api"}]
+    client = client_for(projects, sessions, workspace="-team", project="-shared project")
+    assert commands(notice(client, cwd="/work/-api")) == [
+        f"ai-memory rename-project --workspace default --project-id {OLD_ID} --to=-api-hermes-old",
+        f"ai-memory move-project --from-workspace default --project-id {OLD_ID} "
+        "--to-workspace=-team --confirm",
+        f"ai-memory merge-project --workspace=-team --from-project-id {OLD_ID} "
+        "--into='-shared project' --confirm",
+    ]
+
+
 def test_another_workspace_is_moved_before_it_is_merged():
     text = notice(client_for(OLD, HERE, workspace="my work", project="platform"))
     assert commands(text) == [
