@@ -392,4 +392,104 @@ mod slow_close {
 
         served.assert_stopped_with_the_wal_checkpointed();
     }
+
+    /// `[auth] new_projects_restricted` is a server setting, not an HTTP one:
+    /// the default stdio transport must create the start-up project restricted
+    /// too (it used to call `set_new_project_mode` only in the HTTP arm), and
+    /// the default `open` must still be the control.
+    #[test]
+    fn stdio_serve_applies_new_projects_restricted_to_the_startup_project() {
+        for (restricted, expected) in [(true, "restricted"), (false, "open")] {
+            let root = tempfile::TempDir::new().expect("tempdir for serve config");
+            let data_dir = root.path().join("data");
+            std::fs::create_dir_all(&data_dir).unwrap();
+            let mut config = String::from(
+                "[maintenance]\nenabled = false\n[auto_improve.scheduler]\nenabled = false\n",
+            );
+            if restricted {
+                config.push_str("[auth]\nnew_projects_restricted = true\n");
+            }
+            std::fs::write(data_dir.join("config.toml"), config).unwrap();
+
+            let mut cmd = Command::new(BIN);
+            cmd.args([
+                "serve",
+                "--transport",
+                "stdio",
+                "--no-watcher",
+                "--project",
+                &format!("stdio-new-project-{expected}"),
+                "--data-dir",
+                data_dir.to_str().unwrap(),
+            ]);
+            cmd.env("AI_MEMORY_HOME", root.path())
+                .env("AI_MEMORY_EMBEDDING_PROVIDER", "none")
+                .env("RUST_LOG", "info")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = cmd.spawn().expect("spawn ai-memory serve");
+            let (tx, rx) = mpsc::channel();
+            let stderr = pump(child.stderr.take().expect("stderr piped"), tx);
+            let (out_tx, out_rx) = mpsc::channel();
+            let stdout = child.stdout.take().expect("stdout piped");
+            drop(thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if out_tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            }));
+            let deadline = Instant::now() + READY_TIMEOUT;
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                match rx.recv_timeout(left) {
+                    Ok(line) if line.contains("MCP server ready on stdio") => break,
+                    Ok(_) => {}
+                    Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!(
+                            "serve never reported ready (restricted={restricted}).\nstderr:\n{}",
+                            stderr.join().unwrap_or_default()
+                        );
+                    }
+                }
+            }
+            // Complete the MCP handshake, then end stdin the way a harness
+            // that exits stops its stdio server.
+            let mut stdin = child.stdin.take().expect("stdin piped");
+            stdin
+                .write_all(concat!(
+                    r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"new-projects-test","version":"0"}}}"#,
+                    "\n",
+                    r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+                    "\n",
+                    r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+                    "\n",
+                )
+                .as_bytes())
+                .expect("write handshake");
+            stdin.flush().expect("flush handshake");
+            let _ = out_rx.recv_timeout(FRAME_TIMEOUT);
+            drop(stdin);
+            let status = child.wait().expect("serve exits on EOF");
+            let log = stderr.join().unwrap_or_default();
+            assert!(status.success(), "serve failed: {status:?}\nstderr:\n{log}");
+
+            let conn =
+                rusqlite::Connection::open(data_dir.join("db").join("memory.sqlite")).unwrap();
+            let mode: String = conn
+                .query_row(
+                    "SELECT access_mode FROM projects WHERE name = ?1",
+                    [format!("stdio-new-project-{expected}")],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                mode, expected,
+                "stdio must honour new_projects_restricted={restricted}\nstderr:\n{log}"
+            );
+        }
+    }
 }

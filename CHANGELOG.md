@@ -13,6 +13,13 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Applied `[auth] new_projects_restricted` on `ai-memory serve --transport
+  stdio` too, not only on the HTTP transport. A project created by a stdio
+  server (the start-up project or one made by an MCP write) used to land
+  `open` whatever the setting said, so on a shared data dir it was readable
+  by every DB user. The setting now takes effect before the start-up project
+  is created, on both transports. (#0000)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
