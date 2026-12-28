@@ -167,6 +167,11 @@ created it. Others cannot list or claim it unless it was begun with
 with the root token have no owner. `handoffs.list` shows open handoffs without
 claiming any, and `handoffs.cancel` expires one. See [usage.md](../../../docs/usage.md).
 
+To continue from a `nextAfter` cursor, pass it as `after` to `handoffs.list`
+or `handoffs.history`. Both methods also support `acceptedBySession` to
+find handoffs a particular session claimed. The HTTP endpoint supports
+neither option, so `api.handoffs` raises `ArgumentError` if you supply one.
+
 Never retry an `accept` that timed out without checking first: the first call
 may have claimed it ([troubleshooting](troubleshooting.md#uncertain-timeouts)).
 

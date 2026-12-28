@@ -127,6 +127,24 @@ describe("api.page", () => {
 });
 
 describe("api listings and search", () => {
+  it("refuses MCP handoff filters before sending an unfiltered HTTP request", async () => {
+    const { server, memory } = setup();
+    server.routes.set(`GET ${BASE}/handoffs`, () => json({ handoffs: [] }));
+    for (const filter of [{ after: "cursor" }, { acceptedBySession: "reviewer" }]) {
+      await assert.rejects(memory.api.handoffs({ limit: 1, ...filter }), (error: unknown) => {
+        assert.ok(error instanceof ArgumentError);
+        assert.match(error.message, /handoffs\.list/);
+        assert.match(error.message, /handoffs\.history/);
+        return true;
+      });
+    }
+    assert.equal(server.requests.length, 0);
+
+    const unfiltered = { limit: 1, after: undefined, acceptedBySession: null };
+    assert.deepEqual(await memory.api.handoffs(unfiltered), []);
+    assert.equal(server.requests[0]?.query.toString(), "limit=1");
+  });
+
   it("workspaces, projects, pages, briefing, handoffs, sessions, observations", async () => {
     const { server, memory } = setup();
     server.routes.set("GET /api/v1/workspaces", () =>

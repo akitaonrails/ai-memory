@@ -78,6 +78,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Rejected `asOf` with `global: true` or `scopes` in `query`. The client used
   to drop the historical cutoff and return current results. (#1519)
 
+- Fixed `api.handoffs` silently ignoring `after` and `acceptedBySession`.
+  It now raises `ArgumentError` and points to `handoffs.list` or
+  `handoffs.history`. (#2733)
+
 - Kept the refreshed `capabilities()` result cached when an earlier probe
   finishes after the refresh.
 

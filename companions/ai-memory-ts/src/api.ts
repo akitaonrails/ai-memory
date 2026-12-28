@@ -302,12 +302,20 @@ export class ApiNamespace {
 
   /**
    * Handoff history (every state unless `state` is set), owner-filtered.
+   * Use `handoffs.list` or `handoffs.history` for `after` or `acceptedBySession`.
    * `GET /api/v1/workspaces/{w}/projects/{p}/handoffs`.
    */
   async handoffs(args?: ApiHandoffsArgs, options?: CallOptions): Promise<ApiHandoff[]> {
     const where = "api.handoffs";
-    const a = argsObject(args, where);
+    const a = argsObject(args, where) as ApiHandoffsArgs & Record<string, unknown>;
     const scope = this.#core.scope(a.scope, where);
+    // An object reused from handoffs.list can satisfy both types, but HTTP
+    // cannot resume an MCP cursor or filter by the accepting session.
+    for (const name of ["after", "acceptedBySession"]) {
+      if (a[name] !== undefined && a[name] !== null) {
+        throw new ArgumentError(`${where}: use handoffs.list or handoffs.history for ${name}`);
+      }
+    }
     const path = `${projectPath(scope, where)}/handoffs`;
     const body = await this.#get(
       path,
