@@ -15,7 +15,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
 };
 use serde::Deserialize;
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 #[derive(Default, Deserialize)]
 pub(crate) struct DocsQuery {
@@ -88,7 +88,7 @@ fn selected<'a>(
     doc: &'a Document,
     requested: Option<&str>,
     language: Language,
-) -> Result<(&'a str, String, Vec<ReleaseOption>), StatusCode> {
+) -> Result<(Cow<'a, str>, String, Vec<ReleaseOption>), StatusCode> {
     let releases = if doc.id.starts_with("changelog") {
         documentation::releases(doc.body)
     } else {
@@ -98,18 +98,28 @@ fn selected<'a>(
         return if requested.is_some() {
             Err(StatusCode::BAD_REQUEST)
         } else {
-            Ok((doc.body_for(language), String::new(), Vec::new()))
+            Ok((doc.body_for(language).into(), String::new(), Vec::new()))
         };
     }
     let id = requested.unwrap_or(releases[0].id);
     let body = if id == "all" {
-        doc.body
+        Cow::Borrowed(doc.body)
     } else {
-        releases
+        let body = releases
             .iter()
             .find(|r| r.id == id)
             .map(|r| r.body)
-            .ok_or(StatusCode::NOT_FOUND)?
+            .ok_or(StatusCode::NOT_FOUND)?;
+        // The release heading links through a definition in the changelog footer.
+        let reference = format!("[{id}]:");
+        let matches = |line: &str| line.starts_with(&reference);
+        if !body.lines().any(matches)
+            && let Some(definition) = doc.body.lines().rev().find(|line| matches(line))
+        {
+            Cow::Owned(format!("{body}\n\n{definition}\n"))
+        } else {
+            Cow::Borrowed(body)
+        }
     };
     let mut options: Vec<_> = releases
         .iter()
@@ -159,7 +169,7 @@ pub(crate) async fn page(
     };
     let current_href = format!("docs/{}{suffix}", doc.id);
     let source = doc.source_for(i18n.language());
-    let rendered = markdown::render_reference_document(body, |url| {
+    let rendered = markdown::render_reference_document(&body, |url| {
         documentation::link_from(source, &current_href, url)
     });
     let features = match crate::features::states(&state, auth.map(|v| v.0)).await {
