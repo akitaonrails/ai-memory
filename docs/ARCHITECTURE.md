@@ -1935,6 +1935,7 @@ AI_MEMORY_RERANKER         optional `local` (alias `hs-rerank-1`), `llm`,
                            `decisions-choice`, `gemini-decisions`, or `rerank-api`; reranks
                            project/scopes query candidates
 AI_MEMORY_RERANK_LLM_FORMAT optional reply shape for reranker=llm: `indexed` (default) or `array`
+AI_MEMORY_GEMINI_DECISIONS_MODEL optional model for direct reranker=gemini-decisions (default `gemini-decision-1`)
 AI_MEMORY_RERANK_TIMEOUT_SECS optional rerank budget in seconds (default 20, minimum 1)
 AI_MEMORY_RERANK_OVERFETCH optional rerank candidates per requested hit (default 3, 1..=3)
 COPILOT_GITHUB_TOKEN       optional GitHub token for copilot

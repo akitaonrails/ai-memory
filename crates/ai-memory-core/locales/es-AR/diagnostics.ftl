@@ -825,6 +825,7 @@ diag-rerank-candidate-chars-must-be-between = rerank_candidate_chars tiene que e
 diag-messaging-inbox-capacity-must-be-between = messaging.inbox_capacity tiene que estar entre 1 y { $max }, se recibió { $value0 }
 diag-messaging-environment-invalid = messaging.environment: { $value0 }
 diag-rerank-candidate-window-requires-chars = rerank_candidate_window requiere rerank_candidate_chars; definí AI_MEMORY_RERANK_CANDIDATE_CHARS junto con AI_MEMORY_RERANK_CANDIDATE_WINDOW
+diag-gemini-decisions-model-must-be = gemini_decisions_model tiene que ser un ID de modelo de Gemini Decisions, como `gemini-decision-2`: de 1 a { $max } letras ASCII, dígitos, '.', '-' o '_' (se recibió { $value0 }); AI_MEMORY_GEMINI_DECISIONS_MODEL define el modelo del reranker gemini-decisions directo
 diag-rerank-timeout-secs-must-be-at-least = rerank_timeout_secs tiene que ser al menos 1 segundo (se recibió { $value0 }); AI_MEMORY_RERANK_TIMEOUT_SECS se lee en segundos
 diag-parsing-ai-memory-llm-headers-llm-headers = analizando AI_MEMORY_LLM_HEADERS / llm_headers
 diag-validating-llm-fallbacks = validando llm_fallbacks[{ $i }]

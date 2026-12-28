@@ -831,6 +831,7 @@ diag-rerank-candidate-chars-must-be-between = rerank_candidate_chars 必须在 1
 diag-messaging-inbox-capacity-must-be-between = messaging.inbox_capacity 必须在 1 到 { $max } 之间，当前为 { $value0 }
 diag-messaging-environment-invalid = messaging.environment: { $value0 }
 diag-rerank-candidate-window-requires-chars = rerank_candidate_window 需要 rerank_candidate_chars；请在设置 AI_MEMORY_RERANK_CANDIDATE_WINDOW 的同时设置 AI_MEMORY_RERANK_CANDIDATE_CHARS
+diag-gemini-decisions-model-must-be = gemini_decisions_model 必须是 Gemini Decisions 模型 ID，例如 `gemini-decision-2`：1 到 { $max } 个 ASCII 字母、数字、'.'、'-' 或 '_'（当前为 { $value0 }）；AI_MEMORY_GEMINI_DECISIONS_MODEL 设置直连 gemini-decisions 重排序器使用的模型
 diag-rerank-timeout-secs-must-be-at-least = rerank_timeout_secs 必须至少为 1 秒（当前为 { $value0 }）；AI_MEMORY_RERANK_TIMEOUT_SECS 以秒为单位
 diag-parsing-ai-memory-llm-headers-llm-headers = 解析 AI_MEMORY_LLM_HEADERS / llm_headers 时出错
 diag-validating-llm-fallbacks = 校验 llm_fallbacks[{ $i }] 时出错

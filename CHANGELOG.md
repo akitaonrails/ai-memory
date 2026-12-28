@@ -105,6 +105,14 @@ version in [`docs/changelog/`](docs/changelog/):
   `取消`. The `doctor` agent table now measures text in terminal columns, so
   Chinese text no longer misaligns it. The bundled web guides stay in English
   under `zh-CN`. (#3076, refs #2567)
+- Added `gemini_decisions_model` (env `AI_MEMORY_GEMINI_DECISIONS_MODEL`) to
+  choose the model the direct `reranker = "gemini-decisions"` sends to Google,
+  such as `gemini-decision-2`, without a `[rerank_endpoint]` table pointing at
+  Google's own URL. Unset keeps `gemini-decision-1`. A blank value or one with
+  characters no model ID uses refuses startup. With `[rerank_endpoint]`,
+  `rerank_endpoint.model` is still sent and the new key is ignored with a
+  startup warning, as it is under the other rerankers. Google asks to re-tune
+  thresholds when switching models, so re-tune `min_relevance` too. (#3422)
 
 ### Changed
 

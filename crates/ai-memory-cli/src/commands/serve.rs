@@ -4460,6 +4460,18 @@ fn configure_consolidator(
     {
         tracing::warn!("rerank_llm_format is set but reranker is not `llm`; it is ignored");
     }
+    if config.gemini_decisions_model.is_some() {
+        if reranker_backend != Some(RerankerBackend::GeminiDecisions) {
+            tracing::warn!(
+                "gemini_decisions_model is set but reranker is not `gemini-decisions`; it is ignored"
+            );
+        } else if rerank_endpoint.is_some() {
+            tracing::warn!(
+                "gemini_decisions_model is set but [rerank_endpoint] is configured; \
+                 rerank_endpoint.model is sent instead and gemini_decisions_model is ignored"
+            );
+        }
+    }
     // Only these two backends read past the 600-byte snippet budget. Every
     // other one would truncate a body prefix back to 600 bytes, so it would
     // judge the page's opening instead of the FTS window around the match.
@@ -4584,7 +4596,10 @@ fn configure_consolidator(
                 );
                 let adapter = ai_memory_llm::GeminiDecisionsReranker::new(
                     auth,
-                    ai_memory_llm::GEMINI_DECISIONS_DEFAULT_MODEL,
+                    config
+                        .gemini_decisions_model
+                        .as_deref()
+                        .unwrap_or(ai_memory_llm::GEMINI_DECISIONS_DEFAULT_MODEL),
                 )?
                 .with_timeout_secs(config.rerank_timeout_secs)
                 .with_health(provider_health.clone())
