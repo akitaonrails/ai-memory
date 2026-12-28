@@ -764,6 +764,11 @@ fn boundary_scrub_is_linear_on_one_long_line() {
         ("machine a.example\n  # c\n login d ", ""),
         ("\u{7}default login c password word ", ""),
         ("_auth=\"auth\":QUFB", ""),
+        // #3353: repeated glued key/value chains stay linear.
+        ("password:", "a"),
+        ("password=FAKEfake0123", ""),
+        ("DB_PWD=/a", ""),
+        ("token:", "a"),
     ] {
         let time = |bytes: usize, runs: usize| {
             let payload = format!("{}{tail}", unit.repeat(bytes / unit.len()));
@@ -820,4 +825,123 @@ fn nothing_the_3_8_4_release_redacted_is_left_visible() {
         checked += 1;
     }
     assert!(checked > 350, "only {checked} recorded cases");
+}
+
+/// #3353: unquoted key/value values stop before a glued recognised key so both
+/// secrets are redacted instead of the first value swallowing the second key.
+#[test]
+fn key_value_values_stop_before_a_glued_recognised_key() {
+    for (input, secrets, kept) in [
+        (
+            "password=FAKEfake0123456789onepassword: FAKEfake0123456789two end",
+            vec!["FAKEfake0123456789one", "FAKEfake0123456789two"],
+            vec![" end"],
+        ),
+        (
+            "password=FAKEfake0123456789onepassword:FAKEfake0123456789two end",
+            vec!["FAKEfake0123456789one", "FAKEfake0123456789two"],
+            vec![" end"],
+        ),
+        (
+            "password=FAKEfake0123456789onepassword=FAKEfake0123456789twopassword=FAKEfake0123456789three end",
+            vec![
+                "FAKEfake0123456789one",
+                "FAKEfake0123456789two",
+                "FAKEfake0123456789three",
+            ],
+            vec![" end"],
+        ),
+        (
+            "password=FAKEfake0123456789one.\x1b[0mpassword: FAKEfake0123456789two end",
+            vec!["FAKEfake0123456789one", "FAKEfake0123456789two"],
+            vec![" end"],
+        ),
+        (
+            "password=abc.\x1b[1;31mpassword: FAKEfake0123456789two end",
+            vec!["FAKEfake0123456789two"],
+            vec![" end"],
+        ),
+        (
+            "password=FAKEfake0123456789one\x1bPASSWORD: FAKEfake0123456789two end",
+            vec!["FAKEfake0123456789one", "FAKEfake0123456789two"],
+            vec![" end"],
+        ),
+        (
+            "OPENAI_API_KEY=FAKEfake0123456789onetoken: FAKEfake0123456789FAKEfake012345 end",
+            vec!["FAKEfake0123456789one", "FAKEfake0123456789FAKEfake012345"],
+            vec![" end"],
+        ),
+        (
+            "DB_PASS=FAKEfake0123456789onepassword: FAKEfake0123456789two end",
+            vec!["FAKEfake0123456789one", "FAKEfake0123456789two"],
+            vec![" end"],
+        ),
+        (
+            "password=FAKEfake0123456789oneDB_PASS= FAKEfake0123456789two end",
+            vec!["FAKEfake0123456789one", "FAKEfake0123456789two"],
+            vec![" end"],
+        ),
+        (
+            "Bearer FAKEfake0123456789oneDB_PASS=FAKEfake0123456789two end",
+            vec!["FAKEfake0123456789one", "FAKEfake0123456789two"],
+            vec![" end"],
+        ),
+        (
+            "api_key=FAKEfake0123456789oneBearer FAKEfake0123456789FAKEfake012345 end",
+            vec!["FAKEfake0123456789one", "FAKEfake0123456789FAKEfake012345"],
+            vec![" end"],
+        ),
+        (
+            "passphrase=AKIAFAKEFAKEFAKEFAKEMY_KEY=FAKEfake0123456789two end",
+            vec!["FAKEFAKEFAKEFAKE", "FAKEfake0123456789two"],
+            vec![" end"],
+        ),
+        (
+            "sk-leak-0123456789abcdef0123\x07password: FAKEfake0123456789two end",
+            vec!["0123456789abcdef0123", "FAKEfake0123456789two"],
+            vec![" end"],
+        ),
+        (
+            "OPENAI_API_KEY=FAKEfake0123456789one\"password\": \"FAKEfake0123456789two\" end",
+            vec!["FAKEfake0123456789one", "FAKEfake0123456789two"],
+            vec![" end"],
+        ),
+    ] {
+        let out = sanitize_external_text(input);
+        for secret in secrets {
+            assert!(!out.contains(secret), "{input:?} -> {out:?}");
+        }
+        for k in kept {
+            assert!(out.contains(k), "{input:?} -> {out:?}");
+        }
+        // Second scrub stays idempotent on redacted glued pairs.
+        assert_eq!(
+            sanitize_external_text(&out),
+            out,
+            "not idempotent for {input:?} -> {out:?}"
+        );
+    }
+
+    // False-cut controls: a single secret containing a key-shaped substring
+    // without a valid following secret stays redacted whole.
+    for (input, fragments) in [
+        (
+            "password=FAKEfake0123456789Password:123 end",
+            vec!["FAKEfake0123456789", "Password:123"],
+        ),
+        (
+            "OPENAI_API_KEY=FAKEfake0123456789token=xyz end",
+            vec!["FAKEfake0123456789", "token=xyz"],
+        ),
+        (
+            "OPENAI_API_KEY=FAKEfake0123456789password=true end",
+            vec!["FAKEfake0123456789", "password=true"],
+        ),
+    ] {
+        let out = sanitize_external_text(input);
+        for frag in fragments {
+            assert!(!out.contains(frag), "{input:?} -> {out:?}");
+        }
+        assert!(out.ends_with(" end"), "{input:?} -> {out:?}");
+    }
 }

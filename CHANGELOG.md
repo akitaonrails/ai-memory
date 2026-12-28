@@ -13,6 +13,14 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed key/value and token scrubbing in both `ai-memory-core` and
+  `ai-memory-client` swallowing a second recognised key glued directly after a
+  value (plain or after a stripped terminal escape such as
+  `password=…\x1b[0mpassword: …`), which left the second secret visible.
+  Unquoted values and open-ended token tails now stop before a glued recognised
+  key that starts another credential or marker, with shared vectors and 3.8.4
+  baseline regression cases covering both crates. (#3353)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
