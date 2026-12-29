@@ -7421,7 +7421,11 @@ async function postNativeStop(payload: Record<string, unknown>, text: string | u
     const child = spawn(NATIVE_HOOK, args, {
       stdio: ["pipe", "ignore", "ignore"],
       windowsHide: true,
-      env: { ...process.env, AI_MEMORY_AUTH_TOKEN: resolveToken() ?? "" },
+      env: {
+        ...process.env,
+        AI_MEMORY_AUTH_TOKEN: resolveToken() ?? "",
+        ...(isSubagentPayload(payload) ? { AI_MEMORY_SESSION_ORIGIN: "automation" } : {}),
+      },
       timeout: 5000,
     });
     child.on("error", () => { postHook("stop", payload); });
@@ -8194,11 +8198,21 @@ function postPreCompact(ctx: any): void {{
   postHook("pre-compact", sessionPayload(ctx));
 }}
 
+// A subagent session's prompt is the parent agent's brief, not the user's
+// words, so the session is stamped as automation and `harvest_prompts =
+// "interactive"` skips it. Only a session marked by `agent_id` is stamped: one
+// OMP process hosts the user's session and its subagents, so
+// `AI_MEMORY_SESSION_ORIGIN` cannot tell them apart.
+function isSubagentPayload(payload: Record<string, unknown>): boolean {{
+  return typeof payload.agent_id === "string" && payload.agent_id.length > 0;
+}}
+
 function postHook(event: string, payload: Record<string, unknown>): void {{
   const url = new URL(`${{SERVER}}/hook`);
   url.searchParams.set("event", event);
   url.searchParams.set("agent", AGENT);
   if (!applyMarkerParams(url, typeof payload.cwd === "string" ? payload.cwd : undefined)) return;
+  if (isSubagentPayload(payload)) url.searchParams.set("session_origin", "automation");
   const policy = capturePolicy(payload, typeof payload.cwd === "string" ? payload.cwd : undefined, event);
   if (policy.disposition === "drop") return;
   try {{
@@ -17639,6 +17653,10 @@ process.exit(0);
         };
         assert!(extension.contains("if (!id || agent?.kind !== \"sub\") return;"));
         assert!(extension.contains("...(agentID ? { agent_id: agentID } : {}),"));
+        let post = &extension[extension.find("function postHook(").unwrap()..];
+        assert!(post.contains(
+            "if (isSubagentPayload(payload)) url.searchParams.set(\"session_origin\", \"automation\");"
+        ));
         assert!(
             handler("before_agent_start")
                 .contains("if (!id || subagentSessions.has(id) || handoffChecked.has(id)) return;"),
@@ -18655,7 +18673,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 
 const project = process.argv[2]!;
 const claims: string[] = [];
-const hooks: { event: string; sessionID: unknown; agent_id: unknown }[] = [];
+const hooks: { event: string; sessionID: unknown; agent_id: unknown; origin: unknown }[] = [];
 const server = createServer((req, res) => {
   const url = new URL(req.url ?? "/", "http://127.0.0.1");
   let body = "";
@@ -18674,6 +18692,7 @@ const server = createServer((req, res) => {
         event: url.searchParams.get("event") ?? "",
         sessionID: payload.sessionID ?? null,
         agent_id: payload.agent_id ?? null,
+        origin: url.searchParams.get("session_origin"),
       });
     }
     res.writeHead(204);
@@ -18804,6 +18823,28 @@ process.stdout.write(JSON.stringify({ claims, delivered, hooks }) + "\n", (error
                 session("legacy").iter().all(|(_, marker)| marker.is_null()),
                 "{run}"
             );
+            // A subagent's prompt is the parent's brief: every event of its
+            // session stamps it as automation, so `harvest_prompts =
+            // "interactive"` skips it. Top-level sessions stay unstamped.
+            let origins = |id: &str| -> Vec<serde_json::Value> {
+                hooks
+                    .iter()
+                    .filter(|hook| hook["sessionID"] == id)
+                    .map(|hook| hook["origin"].clone())
+                    .collect()
+            };
+            for id in ["task", "clone", "revived"] {
+                assert!(
+                    origins(id).iter().all(|origin| origin == "automation"),
+                    "{id}: {run}"
+                );
+            }
+            for id in ["main", "legacy"] {
+                assert!(
+                    origins(id).iter().all(serde_json::Value::is_null),
+                    "a top-level session is the user's own: {id}: {run}"
+                );
+            }
         }
 
         /// Drives the rendered OpenCode V1 plugin in the order OpenCode 1.x
