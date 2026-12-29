@@ -100,7 +100,9 @@ ai-memory merge-project --workspace default --from-project-id <id> --into acme-a
 
 If the history crosses workspaces and the destination already has a project
 with the old name, the notice suggests a temporary rename before the move.
-This keeps that project's history separate.
+This also applies when the old name is a Git alias of the target. For example,
+moving `default/api` to `team/acme-api` can require a rename because the server
+also recognizes `github.com/acme/api` by the name `api`.
 
 Leave out `--confirm` to preview the merge. It keeps sessions, observations and
 page history, and it moves everything in the old project, so check the preview

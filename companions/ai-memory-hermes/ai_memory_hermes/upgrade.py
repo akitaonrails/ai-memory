@@ -13,7 +13,7 @@ import os
 import shlex
 
 from .client import AiMemoryClient
-from .scope import DEFAULT_PROJECT, DEFAULT_WORKSPACE, path_style_name
+from .scope import DEFAULT_PROJECT, DEFAULT_WORKSPACE, _accepted_remote, path_style_name
 
 
 def split_notice(
@@ -72,6 +72,12 @@ def split_notice(
         # The session-start capture may not have registered the target yet.
         taken = {str(row.get("project_name")) for row in client.projects(new_workspace)}
         taken.add(new_project)
+        # move-project resolves both Git keys, even though /projects lists
+        # only the stored name. Reserve the target's legacy basename too
+        # (github.com/acme/api is addressable as both acme-api and api).
+        if params.get("identity_src") == "git_remote" and identity and _accepted_remote(identity):
+            taken.add(path_style_name(identity))
+            taken.add(path_style_name(identity.rsplit("/", 1)[-1]))
         if old_project in taken:
             taken.update(project_ids)
             temporary = f"{old_project}-hermes-old"
