@@ -995,6 +995,56 @@ async fn message_pop_keeps_the_claimed_message_when_stdout_is_closed(
     assert!(!stderr.contains("panicked"), "{stderr}");
 }
 
+/// Non-broken-pipe stdout write failures (such as a full device) happen after
+/// the server has already claimed the message, so the CLI must still fall back
+/// to stderr, identify the claimed message and inbox, and preserve the OS error
+/// (#3476).
+#[cfg(target_os = "linux")]
+#[rstest::rstest]
+#[case::human(&[])]
+#[case::json(&["--json"])]
+#[tokio::test]
+async fn message_pop_keeps_the_claimed_message_when_stdout_is_full(#[case] output_flags: &[&str]) {
+    let mut message = message();
+    message["id"] = json!(ID);
+    message["body"] = json!("the only copy of this body");
+    let fixture = Fixture::json("/admin/messages/pop", json!({"message": message})).await;
+    let mut args = vec!["message", "pop", "--workspace", "ws", "--project", "proj"];
+    args.extend_from_slice(output_flags);
+
+    let root = tempfile::tempdir().unwrap();
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let output = tokio::time::timeout(
+        Duration::from_secs(30),
+        command(root.path(), &fixture.url, &args)
+            .env("RUST_LOG", "off")
+            .stdout(std::process::Stdio::from(full))
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+            .wait_with_output(),
+    )
+    .await
+    .expect("CLI exceeded the fixture deadline")
+    .unwrap();
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("the only copy of this body"), "{stderr}");
+    assert!(
+        stderr.contains(&format!("Message {ID} was claimed from ws/proj's inbox")),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("No space left on device") || stderr.contains("os error 28"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}
+
 /// A token or temporary password is shown once. When stdout is closed the
 /// command fails with the command that issues a new one, and never moves the
 /// secret to stderr (#3292).
