@@ -20,6 +20,10 @@ version in [`docs/changelog/`](docs/changelog/):
   are covered too. `"auth": true`, `"auth": "userOnly"` and `_auth=${NPM_AUTH}`
   stay as written. (#3279, #3351)
 
+- Fixed `ai-memory-wikisync` reusing an old ETag when a new page arrived
+  without one. After a server restore, `sync --check` could report that
+  the repository was up to date while it still held the wrong page. (#2421)
+
 - Refused Vertex AI credentials files whose `token_uri` points at a plain
   `http` host off loopback. The token exchange used to POST the refresh
   token, client secret or signed assertion to whatever endpoint the file named,

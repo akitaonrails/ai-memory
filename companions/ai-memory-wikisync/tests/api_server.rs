@@ -77,6 +77,8 @@ struct Fixture {
     unreachable: Option<&'static str>,
     /// Interrupt a single page read, including the readback after an import.
     fail_on_read: Option<(&'static str, usize)>,
+    /// Omit the validator on one full response, as an intermediary might.
+    omit_etag_on_read: Option<(&'static str, usize)>,
     /// Rewrite this page's body on its Nth read (1-based), to simulate an
     /// edit landing between a sync's classification and its write.
     edit_on_read: Option<(&'static str, usize)>,
@@ -132,6 +134,7 @@ impl Fixture {
             project_exists: true,
             unreachable: None,
             fail_on_read: None,
+            omit_etag_on_read: None,
             edit_on_read: None,
             edit_after_read: None,
             repository_edit_on_read: Mutex::new(None),
@@ -404,6 +407,9 @@ async fn page_handler(
             .into_response();
     }
     fixture.page_reads_200.fetch_add(1, Ordering::SeqCst);
+    if fixture.omit_etag_on_read == Some((path.as_str(), read_count)) {
+        return Json(document).into_response();
+    }
     (
         StatusCode::OK,
         [
@@ -847,6 +853,33 @@ async fn forced_export_keeps_the_etag_of_the_bytes_it_wrote() {
     *fixture.pages.lock().unwrap() = vec![original];
     run(&export, Mode::Apply).await.unwrap();
     assert_eq!(fs::read(dest.join(path)).unwrap(), original_bytes);
+}
+
+#[tokio::test]
+async fn an_export_without_an_etag_does_not_hide_a_restored_page() {
+    let path = "decisions/db.md";
+    let original = decision();
+    let mut fixture = Fixture::with_pages(vec![original.clone()]);
+    fixture.omit_etag_on_read = Some((path, 2));
+    let (addr, fixture) = serve(fixture).await;
+    let (_tmp, dest) = temp_dest();
+    let args = sync_args(addr, &dest, None);
+    run(&args.run, Mode::Apply).await.unwrap();
+    assert!(state::load(&dest).unwrap().pages[path].etag.is_some());
+
+    fixture.update(path, |page| page.body.push_str("New version\n"));
+    run(&args.run, Mode::Apply).await.unwrap();
+    let local = fs::read_to_string(dest.join(path)).unwrap();
+    assert!(local.ends_with("New version\n"));
+
+    // A stale If-None-Match would now get a 304 for the wrong local bytes.
+    *fixture.pages.lock().unwrap() = vec![original];
+    let check = bidi::run(&args, SyncMode::Check).await.unwrap();
+    assert_eq!(check.status(), CheckStatus::Drift);
+    assert!(state::load(&dest).unwrap().pages[path].etag.is_none());
+    sync(addr, &dest).await.unwrap();
+    assert_eq!(fs::read_to_string(dest.join(path)).unwrap(), DECISION_FILE);
+    assert!(state::load(&dest).unwrap().pages[path].etag.is_some());
 }
 
 #[tokio::test]
