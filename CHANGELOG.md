@@ -34,7 +34,7 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed `ai-memory run codex` adding `resume <linked-id>` to explicit
   `exec fork` and `e fork` commands and to the `agents`, `queue`,
   `migrate-rollouts` and `migrate-nfs-db` utilities. Forks keep the chosen
-  parent and now reject `--fresh`. Utilities run outside the linked session.
+  parent and now reject `--fresh`. Utilities run outside the linked session. (#3480)
 
 ## [3.8.5] - 2026-12-27
 
