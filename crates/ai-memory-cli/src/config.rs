@@ -1376,6 +1376,18 @@ impl RuntimeEnv {
         self
     }
 
+    /// This environment without `AI_MEMORY_AUTH_TOKEN`, both the typed value
+    /// and the captured variable `run` forwards to the harness.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn without_auth_token_for_tests(mut self) -> Self {
+        self.auth_token = None;
+        self.process_env
+            .0
+            .retain(|(key, _)| !env_name_matches(key, "AI_MEMORY_AUTH_TOKEN", cfg!(windows)));
+        self
+    }
+
     #[cfg(test)]
     pub fn with_server_url_for_tests(mut self, url: impl Into<String>) -> Self {
         self.server_url = Some(url.into());
@@ -3111,12 +3123,22 @@ pub enum RerankerBackend {
 impl Config {
     /// Load the merged configuration: defaults → file → env → CLI.
     ///
+    /// Test-only, and unlike `run()` it never adopts the contributor's
+    /// `AI_MEMORY_AUTH_TOKEN`. A test config can end up in a fixture file
+    /// that a failing assertion prints (an autowired MCP config carries the
+    /// bearer), so the real token must not get in. A test that needs a bearer
+    /// sets one with [`RuntimeEnv::with_auth_token_for_tests`].
+    ///
     /// # Errors
     /// Returns an error if the config file is malformed or any required
     /// field is missing.
     #[cfg(test)]
     pub fn load(config_path: Option<&Path>, cli_data_dir: Option<PathBuf>) -> Result<Self> {
-        Self::load_with_runtime_env(config_path, cli_data_dir, RuntimeEnv::from_process())
+        Self::load_with_runtime_env(
+            config_path,
+            cli_data_dir,
+            RuntimeEnv::from_process().without_auth_token_for_tests(),
+        )
     }
 
     pub(crate) fn load_with_runtime_env(
@@ -5809,6 +5831,67 @@ mod tests {
                 .to_string();
             assert!(err.contains("messaging.environment"), "{bad}: {err}");
         }
+    }
+
+    /// The test loader drops the contributor's bearer from both places it
+    /// would otherwise reach: the typed token and the captured environment.
+    /// Runs itself again in a child with the variable set, because setting it
+    /// in this process is `unsafe` and would leak into parallel tests.
+    #[test]
+    fn test_config_load_never_adopts_the_process_auth_token() {
+        const CHILD: &str = "TEST_CONFIG_LOAD_TOKEN_CHILD";
+        const CANARY: &str = "contributor-bearer-canary";
+        if std::env::var_os(CHILD).is_some() {
+            let tmp = TempDir::new().unwrap();
+            let cfg = Config::load(None, Some(tmp.path().to_path_buf())).unwrap();
+            assert_eq!(cfg.auth.bearer_token, None);
+            assert_eq!(cfg.runtime_env.var_os("AI_MEMORY_AUTH_TOKEN"), None);
+            // Control: the rest of the captured environment is still there.
+            assert_eq!(
+                cfg.runtime_env.var_os(CHILD).as_deref(),
+                Some(std::ffi::OsStr::new("1"))
+            );
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "config::tests::test_config_load_never_adopts_the_process_auth_token",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("AI_MEMORY_AUTH_TOKEN", CANARY)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "child failed:\nstdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// The production loader still adopts the variable: only the test
+    /// loader drops it.
+    #[test]
+    fn runtime_env_keeps_the_auth_token_until_a_test_drops_it() {
+        let env = RuntimeEnv::with_process_env_for_tests(&[
+            ("AI_MEMORY_AUTH_TOKEN", "operator-token"),
+            ("CODEX_HOME", "/codex"),
+        ])
+        .with_auth_token_for_tests("operator-token");
+        let tmp = TempDir::new().unwrap();
+        let cfg = Config::load_with_runtime_env(None, Some(tmp.path().to_path_buf()), env.clone())
+            .unwrap();
+        assert_eq!(cfg.auth.bearer_token.as_deref(), Some("operator-token"));
+
+        let dropped = env.without_auth_token_for_tests();
+        assert_eq!(dropped.auth_token, None);
+        assert_eq!(dropped.var_os("AI_MEMORY_AUTH_TOKEN"), None);
+        assert_eq!(
+            dropped.var_os("CODEX_HOME").as_deref(),
+            Some(std::ffi::OsStr::new("/codex"))
+        );
     }
 
     #[test]
