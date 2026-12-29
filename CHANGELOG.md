@@ -35,7 +35,7 @@ version in [`docs/changelog/`](docs/changelog/):
   error` and leaving the server stopped. `ai-memory setup`, when it updated a
   loaded LaunchAgent, and **Restart Server** in the menu bar app, after the
   data directory or the bundled binary changed, now wait for launchd to drop
-  the old agent before they load the new one. (#NNN)
+  the old agent before they load the new one. (#3442)
 
 ## [3.8.5] - 2026-12-27
 
