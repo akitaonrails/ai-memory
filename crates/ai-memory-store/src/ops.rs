@@ -4441,7 +4441,10 @@ pub fn insert_observation(
     conn: &mut Connection,
     obs: &NewObservation,
 ) -> StoreResult<ObservationId> {
-    insert_observation_row(conn, obs)
+    let tx = conn.transaction()?;
+    let id = insert_observation_row(&tx, obs)?;
+    tx.commit()?;
+    Ok(id)
 }
 
 /// Ingest-keys older than this are swept opportunistically on every keyed
