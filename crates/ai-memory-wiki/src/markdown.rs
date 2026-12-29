@@ -7,6 +7,7 @@
 //! writing through `serde-saphyr` directly keeps the round-trip predictable.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::ops::Range;
 
 use ai_memory_core::{DEFAULT_WORKSPACE_NAME, GLOBAL_SCOPE_PROJECT, LinkTarget, PagePath};
@@ -989,6 +990,7 @@ fn relative_href(page_dir: &[&str], target: &str) -> String {
 fn markdown_destination(href: &str) -> Option<String> {
     let mut depth = 0usize;
     let mut bare = !href.starts_with('<');
+    let mut destination = String::with_capacity(href.len());
     for c in href.chars() {
         match c {
             '(' => depth += 1,
@@ -1000,14 +1002,30 @@ fn markdown_destination(href: &str) -> Option<String> {
             c if c.is_ascii_control() => bare = false,
             _ => {}
         }
+        // CommonMark strips the brackets but leaves whitespace in the URI.
+        // OKF §6 requires percent encoding, even in a fragment. Keep the
+        // legacy spelling for controls, which the URL decoder rejects.
+        if c.is_whitespace() && !c.is_control() {
+            for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+                let _ = write!(destination, "%{byte:02X}");
+            }
+        } else {
+            destination.push(c);
+        }
     }
-    if bare && depth == 0 {
-        return Some(href.to_string());
+    let expanded = destination.len() > href.len();
+    if !bare || depth != 0 {
+        if href.contains(['<', '>']) {
+            return None;
+        }
+        destination.insert(0, '<');
+        destination.push('>');
     }
-    if href.contains(['<', '>']) {
+    // Reimport must still find the closing parenthesis within the scan window.
+    if expanded && destination.len() >= MAX_LINK_DESTINATION_BYTES {
         return None;
     }
-    Some(format!("<{href}>"))
+    Some(destination)
 }
 
 /// Escape characters that would prematurely close a Markdown link label
@@ -2952,7 +2970,7 @@ mod tests {
                 &path,
                 ("default", "proj")
             ),
-            "[My Section](<../decisions/b.md#my section>)"
+            "[My Section](<../decisions/b.md#my%20section>)"
         );
     }
 
@@ -3154,12 +3172,65 @@ mod tests {
         );
         assert_eq!(
             rewritten,
-            "See [decisions/my decision.md](<../decisions/my decision.md>)."
+            "See [decisions/my decision.md](<../decisions/my%20decision.md>)."
         );
 
         // Without spaces, no pointy brackets needed
         let plain = rewrite_local_wikilinks("See [[decisions/b.md]].", &path, ("default", "proj"));
         assert_eq!(plain, "See [decisions/b.md](../decisions/b.md).");
+    }
+
+    #[test]
+    fn rewrite_local_wikilinks_encodes_spaces_for_okf_readers() {
+        use ai_memory_core::okf::{OKF_VERSION, resolve_okf_path};
+
+        let path = PagePath::new("concepts/a.md").unwrap();
+        for (target, suffix) in [
+            ("decisions/my decision.md", ""),
+            ("decisions/draft (2).md", "#section%201"),
+            ("decisions/old\u{a0}plan.md", "#my heading"),
+            ("decisions/R&D 20%20.md", "#part two"),
+            ("decisions/plain.md", "#my heading"),
+        ] {
+            let body = format!("See [[{target}{suffix}]].");
+            let rewritten = rewrite_local_wikilinks(&body, &path, ("default", "proj"));
+            let destination = Parser::new_ext(&rewritten, markdown_options())
+                .find_map(|event| match event {
+                    Event::Start(Tag::Link { dest_url, .. }) => Some(dest_url),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(
+                resolve_okf_path(path.as_str(), &destination, Some(OKF_VERSION)).as_deref(),
+                Some(target),
+                "{rewritten}"
+            );
+            assert!(
+                destination.ends_with(&suffix.replace(' ', "%20")),
+                "{rewritten}"
+            );
+            assert_eq!(
+                extract_links(&rewritten, &path),
+                extract_links(&body, &path)
+            );
+        }
+    }
+
+    #[test]
+    fn rewrite_local_wikilinks_keeps_links_that_encoding_would_push_past_the_scan_limit() {
+        let page = PagePath::new("here.md").unwrap();
+        // The scan window must hold both the destination and the closing parenthesis.
+        for size in [MAX_LINK_DESTINATION_BYTES - 1, MAX_LINK_DESTINATION_BYTES] {
+            let fragment = "x".repeat(size - "<a%20b.md#>".len());
+            let body = format!("[[a b.md#{fragment}|Read]]");
+            let exported = rewrite_local_wikilinks(&body, &page, ("default", "proj"));
+            if size < MAX_LINK_DESTINATION_BYTES {
+                assert_eq!(exported, format!("[Read](<a%20b.md#{fragment}>)"));
+            } else {
+                assert_eq!(exported, body);
+            }
+            assert_eq!(linked(&exported), ["a b.md"]);
+        }
     }
 
     /// Link paths `md` yields when it sits at the wiki root, sorted.
