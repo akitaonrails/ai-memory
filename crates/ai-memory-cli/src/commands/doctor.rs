@@ -27,6 +27,7 @@ mod hermes;
 mod presentation;
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -339,23 +340,31 @@ pub(crate) fn build_rows(
 /// Enumerate local native sessions for `cwd` across every scanned harness.
 /// Read-only. A harness whose store is unreadable, absent, or unsupported
 /// simply contributes nothing — the command never invents a gap it cannot see.
-pub(crate) async fn scan_local(home: &Path, cwd: &Path, since_days: u32) -> Vec<LocalScan> {
+/// `env` is the environment `Config::load` captured.
+pub(crate) async fn scan_local(
+    home: &Path,
+    cwd: &Path,
+    since_days: u32,
+    env: &dyn Fn(&str) -> Option<OsString>,
+) -> Vec<LocalScan> {
     scan_local_with(home, cwd, since_days, |harness| {
-        relocated_session_dir(harness, home, cwd)
+        relocated_session_dir(harness, home, cwd, env)
     })
     .await
 }
 
-/// Where `harness` keeps its sessions when the environment relocates its home
+/// Where `harness` keeps its sessions when `env` relocates its home
 /// (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `KIMI_CODE_HOME`, …), via the same
 /// launch-plan resolver `ai-memory run` uses. `None` means the default
-/// `$HOME`-relative store.
+/// `$HOME`-relative store. `env` is the environment `Config::load` captured,
+/// never the live one (invariant 1).
 pub(crate) fn relocated_session_dir(
     harness: ManagedHarness,
     home: &Path,
     cwd: &Path,
+    env: &dyn Fn(&str) -> Option<OsString>,
 ) -> Option<PathBuf> {
-    relocated_session_dir_at(harness, home, cwd, |name: &str| std::env::var_os(name))
+    relocated_session_dir_at(harness, home, cwd, |name: &str| env(name))
 }
 
 /// [`relocated_session_dir`] with the environment passed in.
@@ -461,9 +470,13 @@ fn synthetic_read_probe(harness: ManagedHarness, probe_path: &Path) -> serde_jso
 /// a real `Read` tool call, just never sent anywhere. Every
 /// `CaptureDisposition` maps to its own distinct status string; none are
 /// folded together.
-fn native_memory_reports(home: &Path, cwd: &Path) -> Vec<NativeMemoryReport> {
+fn native_memory_reports(
+    home: &Path,
+    cwd: &Path,
+    env: &dyn Fn(&str) -> Option<OsString>,
+) -> Vec<NativeMemoryReport> {
     native_memory_reports_with(home, cwd, |harness, repo_root| {
-        relocated_session_dir(harness, home, repo_root)
+        relocated_session_dir(harness, home, repo_root, env)
     })
 }
 
@@ -522,10 +535,9 @@ fn native_memory_reports_with(
     reports
 }
 
-/// [`scan_local`] with the relocation lookup passed in. The lookup reads the
-/// process environment, so a test that plants a fixture under a temporary
-/// `$HOME` passes `|_| None`: otherwise a developer's `CLAUDE_CONFIG_DIR`
-/// wins over that `$HOME` and the fixture is never found.
+/// [`scan_local`] with the relocation lookup passed in. A test that plants a
+/// fixture under a temporary `$HOME` passes `|_| None`, so no relocation
+/// variable can move the store away from that `$HOME`.
 async fn scan_local_with(
     home: &Path,
     cwd: &Path,
@@ -752,7 +764,8 @@ pub async fn run(config: &Config, args: crate::cli::DoctorArgs) -> Result<()> {
     };
 
     let identity = read_identity(&ep).await;
-    let local = scan_local(&home, &cwd, args.since_days).await;
+    let env = |name: &str| config.runtime_env.var_os(name);
+    let local = scan_local(&home, &cwd, args.since_days, &env).await;
 
     let counts = captured
         .iter()
@@ -781,16 +794,14 @@ pub async fn run(config: &Config, args: crate::cli::DoctorArgs) -> Result<()> {
         })
     });
 
-    let native_memory = native_memory_reports(&home, &cwd);
+    let native_memory = native_memory_reports(&home, &cwd, &env);
     let codex_hooks = codex_hook_trust(&config.runtime_env, &cwd).await;
     let repo_root =
         ai_memory_consolidate::discover_main_repo_root(&cwd).unwrap_or_else(|_| cwd.clone());
     let agentmemory_residue = super::agentmemory_residue::scan(
         &home,
         &repo_root,
-        &super::agentmemory_residue::mcp_config_candidates(&repo_root, &|name| {
-            std::env::var_os(name)
-        }),
+        &super::agentmemory_residue::mcp_config_candidates(&repo_root, &env),
     );
 
     let plugins = plugin_reports(&home, &cwd, &|name| {
@@ -2231,6 +2242,74 @@ mod tests {
         let empty_home = tempfile::tempdir().unwrap();
         let none = scan_local_with(empty_home.path(), cwd.path(), 0, |_| None).await;
         assert!(none.is_empty(), "no stores should mean no scans: {none:?}");
+    }
+
+    /// `doctor` and `backfill` resolve a relocated store from the environment
+    /// `Config::load` captured, never from the live one: a store moved by the
+    /// passed `CLAUDE_CONFIG_DIR` is found, and with no relocation passed the
+    /// contributor's own `CLAUDE_CONFIG_DIR` cannot move the lookup away from
+    /// the fixture home.
+    #[tokio::test]
+    async fn session_store_lookups_read_the_captured_environment() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let home = root.join("home");
+        let cwd = root.join("repo");
+        let store = root.join("relocated-claude");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let session_dir = store
+            .join("projects")
+            .join(ai_memory_workstream::claude_project_dir_name(&cwd));
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let session_id = "11111111-2222-4333-8444-555555555555";
+        let header = serde_json::json!({"sessionId": session_id, "cwd": cwd});
+        std::fs::write(session_dir.join("sess.jsonl"), format!("{header}\n")).unwrap();
+        let captured =
+            |name: &str| (name == "CLAUDE_CONFIG_DIR").then(|| store.clone().into_os_string());
+        let nothing_captured = |_: &str| None;
+
+        assert_eq!(
+            relocated_session_dir(ManagedHarness::Claude, &home, &cwd, &captured),
+            Some(store.join("projects"))
+        );
+        assert_eq!(
+            super::super::backfill::import_session_dir(
+                &home,
+                &cwd,
+                ManagedHarness::Claude,
+                &captured
+            ),
+            Some(store.join("projects"))
+        );
+        assert_eq!(
+            relocated_session_dir(ManagedHarness::Claude, &home, &cwd, &nothing_captured),
+            None
+        );
+
+        let scans = scan_local(&home, &cwd, 0, &captured).await;
+        let claude = scans
+            .iter()
+            .find(|scan| scan.agent == AgentKind::ClaudeCode)
+            .unwrap_or_else(|| panic!("doctor must see the relocated store: {scans:?}"));
+        assert_eq!(claude.total, 1);
+        let (listed, _) =
+            super::super::backfill::collect_local_sessions(&home, &cwd, None, &captured).await;
+        assert!(
+            listed
+                .iter()
+                .any(|session| session.harness == ManagedHarness::Claude
+                    && session.native_session_id == session_id),
+            "{listed:?}"
+        );
+
+        // Control: without the captured relocation the store is invisible.
+        let unmoved = scan_local(&home, &cwd, 0, &nothing_captured).await;
+        assert!(
+            unmoved
+                .iter()
+                .all(|scan| scan.agent != AgentKind::ClaudeCode),
+            "{unmoved:?}"
+        );
     }
 
     /// `doctor` and `backfill` must find a Qwen Code store wherever `run`

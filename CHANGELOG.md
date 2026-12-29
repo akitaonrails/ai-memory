@@ -13,6 +13,14 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed `repair-backfill-timestamps` for Qwen Code stores that
+  `QWEN_RUNTIME_DIR`, `QWEN_HOME` or the settings' `advanced.runtimeOutputDir`
+  moved. `backfill` imported those sessions from the moved store, but the
+  repair looked for them under `~/.qwen` and reported every one as not
+  captured. It now reads each transcript from the store `backfill` imports it
+  from. `doctor`, `backfill` and the repair also resolve relocated stores from
+  the captured environment, not the live one. (#3511)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.

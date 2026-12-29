@@ -1180,8 +1180,10 @@ command repairs sessions a pre-fix `backfill` already wrote.
 The CLI is the only part that touches the filesystem: it re-reads the
 operator's local harness transcripts read-only (reusing `backfill`'s own
 session discovery, so it looks at exactly the sessions `backfill` itself
-would import for this checkout), and for each one computes the transcript's
-first and last event timestamp. It resolves each transcript's session id the
+would import for this checkout, and reads each one from the store `backfill`
+imports it from, including a Qwen Code store moved by `QWEN_RUNTIME_DIR`,
+`QWEN_HOME` or the settings' `advanced.runtimeOutputDir`), and for each one
+computes the transcript's first and last event timestamp. It resolves each transcript's session id the
 same way the hook router does (`SessionId::from_native`: a UUID native id
 as-is, any other native id hashed to a deterministic UUID v5), then posts the
 candidate `(session_id, started_at, ended_at)` list to
