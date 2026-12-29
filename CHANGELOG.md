@@ -31,6 +31,9 @@ version in [`docs/changelog/`](docs/changelog/):
   checkout's saved binding, and explains why that requires a reachable
   server. (#3349)
 
+- Fixed `bootstrap --resume` repeating completed work when the file system
+  listed unchanged docs or Rust modules in a different order. (#621)
+
 ## [3.8.5] - 2026-12-27
 
 ### Fixed
