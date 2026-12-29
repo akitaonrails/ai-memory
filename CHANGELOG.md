@@ -22,7 +22,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed `backup`, `backup-agents` and `export-okf` exiting with a panic after
   writing an archive if the reader closed stdout. An empty `backup-agents`
-  selection still signals the Docker wrapper to skip its file check.
+  selection still signals the Docker wrapper to skip its file check. (#3478)
 
 - Refused Vertex AI credentials files whose `token_uri` points at a plain
   `http` host off loopback. The token exchange used to POST the refresh
