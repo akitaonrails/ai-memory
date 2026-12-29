@@ -71,6 +71,58 @@ fn noisy_de_body() -> String {
 }
 
 #[tokio::test]
+async fn auxiliary_indexes_do_not_add_configured_stopwords_back() {
+    use super::{observe, scope, session};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = Store::open(tmp.path()).unwrap();
+    let (ws, proj) = scope(&store, "default", "app").await;
+    let sid = session(&store, ws, proj).await;
+    for (path, text) in [
+        ("notes/noise.md", "关于项目 من"),
+        ("notes/topic.md", "deploy"),
+    ] {
+        store
+            .writer
+            .upsert_page(page(ws, proj, path, "notes", text, Tier::Semantic))
+            .await
+            .unwrap();
+        observe(&store, ws, proj, sid, text).await;
+    }
+
+    store
+        .reader
+        .set_fts_stopwords(FtsStopwords::new(["关于", "من"]));
+    for word in ["关于", "من"] {
+        let query = format!("{word} deploy");
+        let pages = store
+            .reader
+            .search_pages(query.clone(), 10, None)
+            .await
+            .unwrap();
+        assert_eq!(pages.len(), 1, "{query}");
+        assert_eq!(pages[0].path.as_str(), "notes/topic.md");
+        let observations = store
+            .reader
+            .search_observations_for_project(ws, proj, query, 10)
+            .await
+            .unwrap();
+        assert_eq!(observations.len(), 1, "{word}");
+        assert!(observations[0].snippet.contains("deploy"));
+
+        // Explicit OR and queries made entirely of stopwords keep literal terms.
+        for (query, count) in [(format!("{word} OR deploy"), 2), (word.to_string(), 1)] {
+            let hits = store
+                .reader
+                .search_pages(query.clone(), 10, None)
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), count, "{query}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn configured_stopword_list_removes_noise_from_search_pages() {
     let tmp = tempfile::tempdir().unwrap();
     let mut store = Store::open(tmp.path()).unwrap();

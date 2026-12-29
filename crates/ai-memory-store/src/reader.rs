@@ -4011,7 +4011,7 @@ impl ReaderPool {
     ) -> StoreResult<Vec<PageHit>> {
         let caller = viewer.into();
         let fts_query = normalize_fts_query(&query, &self.fts_stopwords);
-        let cjk_query = prepare_cjk_fts5_query(&query);
+        let cjk_query = prepare_cjk_fts5_query(&query, &self.fts_stopwords);
         if fts_query.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
@@ -4211,7 +4211,7 @@ impl ReaderPool {
     ) -> StoreResult<Vec<PageHitWithMeta>> {
         let caller = viewer.into();
         let fts_query = normalize_fts_query(&query, &self.fts_stopwords);
-        let cjk_query = prepare_cjk_fts5_query(&query);
+        let cjk_query = prepare_cjk_fts5_query(&query, &self.fts_stopwords);
         if fts_query.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
@@ -4501,7 +4501,7 @@ impl ReaderPool {
             return Ok(Vec::new());
         }
         let fts_query = normalize_fts_query(&cleaned, &self.fts_stopwords);
-        let cjk_query = prepare_cjk_fts5_query(&cleaned);
+        let cjk_query = prepare_cjk_fts5_query(&cleaned, &self.fts_stopwords);
         if fts_query.is_empty() && cjk_query.is_none() {
             return Ok(Vec::new());
         }
@@ -4663,7 +4663,7 @@ impl ReaderPool {
         filter: PageFilter<'_>,
     ) -> StoreResult<Vec<(PageHit, PageAuthority)>> {
         let fts_query = normalize_fts_query(&query, &self.fts_stopwords);
-        let cjk_query = prepare_cjk_fts5_query(&query);
+        let cjk_query = prepare_cjk_fts5_query(&query, &self.fts_stopwords);
         if fts_query.is_empty() || candidate_limit == 0 {
             return Ok(Vec::new());
         }
@@ -4864,7 +4864,7 @@ impl ReaderPool {
         filter: PageFilter<'_>,
     ) -> StoreResult<Vec<(PageHit, PageAuthority)>> {
         let fts_query = normalize_fts_query(&query, &self.fts_stopwords);
-        let cjk_query = prepare_cjk_fts5_query(&query);
+        let cjk_query = prepare_cjk_fts5_query(&query, &self.fts_stopwords);
         if fts_query.is_empty() || candidate_limit == 0 {
             return Ok(Vec::new());
         }
@@ -5281,7 +5281,7 @@ impl ReaderPool {
         owner_filter: OwnerFilter,
     ) -> StoreResult<Vec<ObservationHit>> {
         let fts_query = normalize_fts_query(&query, &self.fts_stopwords);
-        let cjk_query = prepare_cjk_fts5_query(&query);
+        let cjk_query = prepare_cjk_fts5_query(&query, &self.fts_stopwords);
         if fts_query.is_empty() {
             return Ok(Vec::new());
         }
@@ -5537,7 +5537,7 @@ impl ReaderPool {
         filter: PageFilter<'_>,
     ) -> StoreResult<Vec<ObservationVote>> {
         let fts_query = normalize_fts_query(query, &self.fts_stopwords);
-        let cjk_query = prepare_cjk_fts5_query(query);
+        let cjk_query = prepare_cjk_fts5_query(query, &self.fts_stopwords);
         let candidate_limit = authority_candidate_limit(limit);
         if fts_query.is_empty() || candidate_limit == 0 {
             return Ok(Vec::new());
@@ -6485,7 +6485,10 @@ impl ReaderPool {
         session_id: SessionId,
         page: ObservationPage,
     ) -> StoreResult<ObservationPageResult> {
-        let cjk_query = page.query.as_deref().and_then(prepare_cjk_fts5_query);
+        let cjk_query = page
+            .query
+            .as_deref()
+            .and_then(|q| prepare_cjk_fts5_query(q, &self.fts_stopwords));
         let fts_query = page
             .query
             .as_deref()
