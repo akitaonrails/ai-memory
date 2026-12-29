@@ -72,7 +72,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   list included a number. The caller can replace or clear the field explicitly. (#3228)
 
 - Kept the shared tool list and cached capabilities when a caller requested
-  a refresh with an already aborted signal or an invalid timeout. (#1815)
+  a refresh with an already aborted signal or an invalid timeout. (#3487)
 
 - Checked pending calls against the refreshed tool list when
   `capabilities({ refresh: true })` replaced the session before dispatch.

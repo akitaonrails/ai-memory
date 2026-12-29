@@ -28,7 +28,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed the TypeScript SDK dropping its cached capabilities when a refresh
   was already canceled or had an invalid timeout. Unrelated calls could fail
-  if they had to repeat the handshake. (#1815)
+  if they had to repeat the handshake. (#3487)
 
 - Clarified failed launch probes for projects selected by ID. The error now
   names the project ID, says whether it came from `--project-id` or the
