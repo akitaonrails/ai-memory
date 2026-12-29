@@ -33,7 +33,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed `ai-memory-relay flush` removing queued events when the server
   returned an array in place of an acknowledgment or a result object.
-  The whole batch now stays pending for retry. (#1015)
+  The whole batch now stays pending for retry. (#3496)
 
 ## [3.8.5] - 2026-12-27
 
