@@ -71,6 +71,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   has an incompatible type. A body edit could erase every tag when a YAML
   list included a number. The caller can replace or clear the field explicitly. (#3228)
 
+- Kept the shared tool list and cached capabilities when a caller requested
+  a refresh with an already aborted signal or an invalid timeout. (#1815)
+
 - Checked pending calls against the refreshed tool list when
   `capabilities({ refresh: true })` replaced the session before dispatch.
   A conditional write could previously reach a server that ignored its guard. (#3185)

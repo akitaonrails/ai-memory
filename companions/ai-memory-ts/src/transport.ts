@@ -143,6 +143,14 @@ function validTimeout(value: unknown, field: string): number {
   return value;
 }
 
+/** Validate per-call options before changing shared state or sending a request. @internal */
+export function validateCallOptions(options: CallOptions): void {
+  if (options.signal?.aborted === true) {
+    throw new AbortError("aborted by the caller before the request was sent", false);
+  }
+  if (options.timeoutMs !== undefined) validTimeout(options.timeoutMs, "timeoutMs");
+}
+
 /** Parse a server URL into the base every route is appended to. */
 function parseServerUrl(raw: unknown): URL {
   if (typeof raw !== "string" || raw.trim() === "") {
@@ -314,15 +322,9 @@ export class Transport {
     init: RequestInitLite,
     options: CallOptions = {},
   ): Promise<RawResponse> {
+    validateCallOptions(options);
     const callerSignal = options.signal;
-    if (callerSignal?.aborted === true) {
-      // Nothing was sent, so the outcome is certain.
-      throw new AbortError("aborted by the caller before the request was sent", false);
-    }
-    const timeoutMs =
-      options.timeoutMs === undefined
-        ? this.#timeoutMs
-        : validTimeout(options.timeoutMs, "timeoutMs");
+    const timeoutMs = options.timeoutMs ?? this.#timeoutMs;
     const deadline = AbortSignal.timeout(timeoutMs);
     const signal =
       callerSignal === undefined ? deadline : AbortSignal.any([callerSignal, deadline]);

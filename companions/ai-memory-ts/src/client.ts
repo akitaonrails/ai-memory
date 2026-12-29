@@ -41,7 +41,7 @@ import {
 } from "./decode.js";
 import { ArgumentError, ProtocolError, ScopeError } from "./errors.js";
 import { validateScope, validateScopes, type Scope } from "./scope.js";
-import { Transport, type CallOptions, type ConnectionOptions } from "./transport.js";
+import { Transport, validateCallOptions, type CallOptions, type ConnectionOptions } from "./transport.js";
 import type {
   AcceptHandoffArgs,
   AcceptHandoffResult,
@@ -1072,6 +1072,8 @@ export class AiMemoryClient {
    */
   async capabilities(options: CapabilitiesOptions = {}): Promise<ServerCapabilities> {
     const { refresh, ...callOptions } = options;
+    // A rejected refresh must not make other callers repeat the handshake.
+    validateCallOptions(callOptions);
     if (refresh === true) {
       this.#core.forgetToolIndex();
       this.#capabilityCache = {};
