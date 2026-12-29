@@ -484,29 +484,37 @@ fn a_batch_failure_updates_all_sent_items_or_none() {
          BEGIN SELECT RAISE(ABORT, 'injected update failure'); END;",
     )
     .unwrap();
-    let counts = || {
-        db.query_row(
-            "SELECT COUNT(*), SUM(attempts), COUNT(last_error) FROM pending",
-            [],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            },
-        )
-        .unwrap()
+    let pending = || -> Vec<(String, i64, Option<String>)> {
+        db.prepare("SELECT event_id, attempts, last_error FROM pending ORDER BY event_id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
     };
     let error = relay::flush(&dir, &FlushOptions::default()).unwrap_err();
     assert!(error.to_string().contains("injected update failure"));
     // Stamping the two heads before sending stays durable even when
     // recording the failure after the request has to roll back.
-    assert_eq!(counts(), (3, 2, 0));
+    assert_eq!(
+        pending(),
+        [
+            ("e-1".into(), 1, None),
+            ("e-2".into(), 1, None),
+            ("e-3".into(), 0, None),
+        ]
+    );
 
     db.execute_batch("DROP TRIGGER interrupt_failure").unwrap();
     assert_eq!(flush(&dir).exit_code(), 2);
-    assert_eq!(counts(), (3, 4, 2));
+    assert_eq!(
+        pending(),
+        [
+            ("e-1".into(), 2, Some("http 500".into())),
+            ("e-2".into(), 2, Some("http 500".into())),
+            ("e-3".into(), 0, None),
+        ]
+    );
 }
 
 #[test]
