@@ -116,7 +116,7 @@ interprets character references.
 | `generated.at` | the page version's `updated_at` (or preserved valid RFC 3339 / bare `YYYY-MM-DD` timestamp on imported concepts) |
 | `verified` | optional `{ by, at }` or `[{ by, at }, ...]` verification events (§5.2); `okf::derive_trust_tier` counts only current events (`verified.at >= generated.at`) and grants `human-reviewed` solely to `human:<id>` (`team:`, `process:`, and `<producer>/<version>` cap at `machine-confirmed`, §5.3) |
 | `sources` | session provenance: pages already stamped with `session_id`/`agent` get `[{resource: "ai-memory://session/<uuid>", author: "process:<agent>"}]`, the `process:<id>` actor form (§7), since a per-harness semantic version can't be reliably derived |
-| `stale_after` | existing `expires_at` (TTL), when present: an RFC 3339 value verbatim, or a bare `YYYY-MM-DD` `expires_at` rendered as the end of that day in UTC (`2026-10-01T23:59:59.999999Z`) so TTL sweeps and OKF consumers agree (since OKF v0.3 §5 reads a bare `YYYY-MM-DD` timestamp as `00:00:00Z` start of day); standalone/imported bare-date `stale_after` values are valid and preserved verbatim |
+| `stale_after` | existing `expires_at` (TTL), when present: an RFC 3339 value verbatim, other accepted times in UTC, or a bare `YYYY-MM-DD` `expires_at` rendered as the end of that day in UTC (`2026-10-01T23:59:59.999999Z`) so TTL sweeps and OKF consumers agree (since OKF v0.3 §5 reads a bare `YYYY-MM-DD` timestamp as `00:00:00Z` start of day); standalone/imported bare-date `stale_after` values are valid and preserved verbatim |
 | `status` | `deprecated` when TTL-expired or retired; otherwise omitted (spec default `stable`) |
 | `superseded_by` | optional §5.4 / §6.2 relative path (`/`-prefixed from bundle root or concept-directory-relative) naming the replacement concept for a `deprecated` page; validated against `..` bundle-root escapes |
 
@@ -227,12 +227,12 @@ once the store is clean. `conform_frontmatter` applies the same repair,
 so any later rewrite of an affected page (a restore, a hand edit, a
 `reindex`) heals it too.
 
-- **Date-only `stale_after`.** Builds before the fix copied a bare
-  `expires_at` date into `stale_after` verbatim. `serve` rewrites a
-  `stale_after` that equals its date-only `expires_at` to the instant the
-  TTL names (`2026-10-01` → `2026-10-01T23:59:59.999999Z`); a
-  `stale_after` that differs from `expires_at` was not derived by
-  ai-memory and is left alone.
+- **Copied `stale_after` values.** Older builds copied some `expires_at`
+  values that OKF reads differently or rejects. On startup, `serve` repairs
+  exact copies in the latest page and its file. A bare date becomes the
+  end of that day in UTC. A time such as `2099-06-10T12:30:00-0300` becomes
+  `2099-06-10T15:30:00Z`. The original `expires_at` and any separately
+  authored `stale_after` stay unchanged.
 
 ## Reconcile-delete safety net (opt-in, #929)
 
