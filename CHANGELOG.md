@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed search results for groups with spaces inside the parentheses.
   `alpha NOT ( beta OR gamma )` now excludes the same pages as
-  `alpha NOT (beta OR gamma)`.
+  `alpha NOT (beta OR gamma)`. (#3477)
 
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
