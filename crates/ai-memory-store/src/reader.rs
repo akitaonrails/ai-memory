@@ -751,6 +751,17 @@ pub(crate) const OBSERVATION_ROWID_SPAN_SQL: &str = "SELECT \
      (SELECT MAX(rowid) FROM observations INDEXED BY idx_observations_project \
       WHERE project_id = ?1)";
 
+fn observation_rowid_span(
+    tx: &rusqlite::Transaction<'_>,
+    project_id: ProjectId,
+) -> rusqlite::Result<Option<(i64, i64)>> {
+    tx.query_row(OBSERVATION_ROWID_SPAN_SQL, [project_id.as_bytes()], |row| {
+        let lo: Option<i64> = row.get(0)?;
+        let hi: Option<i64> = row.get(1)?;
+        Ok(lo.zip(hi))
+    })
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PageAuthority {
     factor: f64,
@@ -5286,11 +5297,17 @@ impl ReaderPool {
             return Ok(Vec::new());
         }
         self.with_conn(move |conn| {
+            // Keep the bounds and both FTS queries in one snapshot. Another
+            // project can write inside the span, so keep the scope predicates.
+            let tx = conn.unchecked_transaction()?;
+            let Some((first_rowid, last_rowid)) = observation_rowid_span(&tx, project_id)? else {
+                return Ok(Vec::new());
+            };
             let owner_clause = match &owner_filter {
                 OwnerFilter::Any => "",
                 OwnerFilter::User(_) => {
                     " AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = observations.session_id \
-                       AND (s.actor_user IS NULL OR s.actor_user = ?5))"
+                       AND (s.actor_user IS NULL OR s.actor_user = ?7))"
                 }
                 OwnerFilter::Unattributed => {
                     " AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = observations.session_id \
@@ -5299,14 +5316,15 @@ impl ReaderPool {
             };
             let excerpt = FtsSnippet::new(&fts_query, 24);
             let snippet_sql = excerpt.sql("observations_fts");
-            let mut stmt = conn.prepare(&format!(
+            let mut stmt = tx.prepare(&format!(
                 "SELECT observations.id, observations.session_id, observations.kind, \
                         observations.title, \
                         {snippet_sql} AS snip, \
                         observations_fts.rank, observations.created_at \
                  FROM observations_fts \
-                 JOIN observations ON observations.rowid = observations_fts.rowid \
+                 CROSS JOIN observations ON observations.rowid = observations_fts.rowid \
                  WHERE observations_fts MATCH ?1 \
+                   AND observations_fts.rowid BETWEEN ?5 AND ?6 \
                    AND observations.workspace_id = ?2 \
                    AND observations.project_id = ?3{owner_clause} \
                  ORDER BY observations_fts.rank \
@@ -5316,7 +5334,7 @@ impl ReaderPool {
                 OwnerFilter::User(user) => Some(user.as_str()),
                 OwnerFilter::Any | OwnerFilter::Unattributed => None,
             };
-            let mut sql_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(5);
+            let mut sql_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(7);
             let ws_bytes = workspace_id.as_bytes();
             let proj_bytes = project_id.as_bytes();
             #[allow(clippy::cast_possible_wrap)]
@@ -5325,6 +5343,8 @@ impl ReaderPool {
             sql_params.push(&ws_bytes);
             sql_params.push(&proj_bytes);
             sql_params.push(&limit);
+            sql_params.push(&first_rowid);
+            sql_params.push(&last_rowid);
             if let Some(actor) = &actor {
                 sql_params.push(actor);
             }
@@ -5365,22 +5385,25 @@ impl ReaderPool {
             }
             let mut cjk_hits = Vec::new();
             if let Some(cjk_query) = cjk_query {
-                let mut stmt = conn.prepare(&format!(
+                let mut stmt = tx.prepare(&format!(
                     "SELECT observations.id, observations.session_id, observations.kind, \
                             observations.title, substr(observations.body, 1, 240), \
                             observations_cjk_fts.rank, observations.created_at \
                      FROM observations_cjk_fts \
-                     JOIN observations ON observations.rowid = observations_cjk_fts.rowid \
+                     CROSS JOIN observations ON observations.rowid = observations_cjk_fts.rowid \
                      WHERE observations_cjk_fts MATCH ?1 \
+                       AND observations_cjk_fts.rowid BETWEEN ?5 AND ?6 \
                        AND observations.workspace_id = ?2 \
                        AND observations.project_id = ?3{owner_clause} \
                      ORDER BY observations_cjk_fts.rank LIMIT ?4",
                 ))?;
-                let mut sql_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(5);
+                let mut sql_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(7);
                 sql_params.push(&cjk_query);
                 sql_params.push(&ws_bytes);
                 sql_params.push(&proj_bytes);
                 sql_params.push(&limit);
+                sql_params.push(&first_rowid);
+                sql_params.push(&last_rowid);
                 if let Some(actor) = &actor {
                     sql_params.push(actor);
                 }
@@ -5591,14 +5614,7 @@ impl ReaderPool {
             // span bounds the index scan to the stretch of the log where
             // this project wrote; the scope predicates below still decide
             // membership inside it.
-            let span: Option<(i64, i64)> = tx
-                .query_row(
-                    OBSERVATION_ROWID_SPAN_SQL,
-                    params![project_id.as_bytes()],
-                    |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
-                )
-                .map(|(lo, hi)| lo.zip(hi))?;
-            let Some((first_rowid, last_rowid)) = span else {
+            let Some((first_rowid, last_rowid)) = observation_rowid_span(&tx, project_id)? else {
                 return Ok(Vec::new());
             };
             // Best-ranked observation first, grouped by session in first-seen
@@ -20250,6 +20266,99 @@ mod tests {
         assert_eq!(totals(&before), (0, 0, 0, 0));
         assert_eq!(totals(&after), (1, 1, 160, 1));
         assert_eq!(after.calls[0].call_id, "concurrent");
+    }
+
+    /// Matches logged by other projects outside the target's rowid range
+    /// should not multiply work on a raw fallback. Count SQLite VM steps
+    /// so the test does not depend on wall time or machine load.
+    #[tokio::test]
+    async fn raw_fallback_skips_matches_outside_the_project_span() {
+        use crate::integration::{scope, session};
+        use ai_memory_core::{NewObservation, ObservationKind};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let (ws, target) = scope(&store, "default", "target").await;
+        let (_, peer) = scope(&store, "default", "peer").await;
+        let target_sid = session(&store, ws, target).await;
+        let peer_sid = session(&store, ws, peer).await;
+        let mut conn = rusqlite::Connection::open(store.db_path()).unwrap();
+        let mut insert = |project_id| {
+            let sid = if project_id == target {
+                target_sid
+            } else {
+                peer_sid
+            };
+            crate::ops::insert_observation(
+                &mut conn,
+                &NewObservation {
+                    occurred_at: None,
+                    session_id: sid,
+                    workspace_id: ws,
+                    project_id,
+                    kind: ObservationKind::UserPrompt,
+                    extension: None,
+                    source_event: None,
+                    title: "prompt".into(),
+                    body: "pangolin 银行转账".into(),
+                    importance: 5,
+                    file_path: None,
+                    trust_class: None,
+                },
+            )
+            .unwrap()
+        };
+        let first = insert(target);
+        insert(peer);
+        let last = insert(target);
+
+        let steps = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&steps);
+        let mut reader = super::checkout(&store.reader.inner).unwrap();
+        reader
+            .0
+            .progress_handler(
+                1,
+                Some(move || {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            )
+            .unwrap();
+        super::checkin(&store.reader.inner, reader);
+
+        let measure = async || {
+            steps.store(0, Ordering::Relaxed);
+            for query in ["pangolin", "行转"] {
+                let hits = store
+                    .reader
+                    .search_observations_for_project_as(
+                        ws,
+                        target,
+                        query.into(),
+                        5,
+                        super::OwnerFilter::User("user:alice".into()),
+                    )
+                    .await
+                    .unwrap();
+                let ids: Vec<_> = hits.iter().map(|hit| hit.id).collect();
+                assert_eq!(ids.len(), 2);
+                assert!(ids.contains(&first) && ids.contains(&last));
+            }
+            steps.load(Ordering::Relaxed)
+        };
+        let before = measure().await;
+        for _ in 0..128 {
+            insert(peer);
+        }
+        let after = measure().await;
+        println!("raw fallback VM steps: {before} -> {after}");
+        assert!(
+            before > 0 && after > 0 && after < 3 * before,
+            "VM steps: {before} -> {after}"
+        );
     }
 
     #[tokio::test]

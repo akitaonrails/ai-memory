@@ -31,6 +31,10 @@ version in [`docs/changelog/`](docs/changelog/):
   checkout's saved binding, and explains why that requires a reachable
   server. (#3349)
 
+- Sped up raw observation searches when no wiki page matches. Both the
+  primary and CJK indexes now skip matches before the project's first
+  observation and after its last. (#3368)
+
 ## [3.8.5] - 2026-12-27
 
 ### Fixed
