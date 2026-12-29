@@ -44,7 +44,7 @@ pub async fn run(config: &Config, args: ExportOkfArgs) -> Result<()> {
         bytes = size,
         "OKF bundle exported"
     );
-    println!(
+    crate::terminal::outln!(
         "{}",
         i18n.format(
             "cli-export-okf-exported-okf-bundle-to-size-bytes",
@@ -53,6 +53,6 @@ pub async fn run(config: &Config, args: ExportOkfArgs) -> Result<()> {
                 ("value1", format!("{}", size))
             ]
         )
-    );
+    )?;
     Ok(())
 }

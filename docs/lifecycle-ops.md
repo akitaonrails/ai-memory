@@ -1498,6 +1498,11 @@ non-empty archive file exists on the host, failing loudly if a remote
 selection so the wrapper exits `0` without creating a host archive; archive-writing
 runs and older images still enforce the host file check).
 
+For `backup`, `backup-agents` and `export-okf`, the archive goes to `--to`.
+A pipe reader that stops reading the report on stdout early leaves the
+command's exit status intact, including the empty selection above. Download
+and file errors still fail the command.
+
 This tarball is an online **data snapshot**, not a complete host image. It
 intentionally excludes `auth-tokens/`, the hook-side `auth-token` and
 `auth-header` files, `raw/`, logs, models, and a config passed from outside the

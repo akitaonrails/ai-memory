@@ -20,6 +20,10 @@ version in [`docs/changelog/`](docs/changelog/):
   are covered too. `"auth": true`, `"auth": "userOnly"` and `_auth=${NPM_AUTH}`
   stay as written. (#3279, #3351)
 
+- Fixed `backup`, `backup-agents` and `export-okf` exiting with a panic after
+  writing an archive if the reader closed stdout. An empty `backup-agents`
+  selection still signals the Docker wrapper to skip its file check.
+
 - Refused Vertex AI credentials files whose `token_uri` points at a plain
   `http` host off loopback. The token exchange used to POST the refresh
   token, client secret or signed assertion to whatever endpoint the file named,
