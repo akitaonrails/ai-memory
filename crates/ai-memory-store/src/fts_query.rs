@@ -771,6 +771,11 @@ fn prepare_fts5_token(token: &str) -> Vec<String> {
     // them before the column checks below, which look at the token's start.
     let open = token.len() - token.trim_start_matches('(').len();
     let close = token.len() - token.trim_end_matches(')').len();
+    // With spaces inside a group, the parentheses can be tokens of their
+    // own. Quoting them as search terms loses the scope of AND and NOT.
+    if !token.is_empty() && (open == token.len() || close == token.len()) {
+        return vec![token.to_owned()];
+    }
     if (open > 0 || close > 0) && open + close < token.len() {
         let mut parts = prepare_fts5_token(&token[open..token.len() - close]);
         if let Some(first) = parts.first_mut() {
@@ -915,7 +920,7 @@ mod tests {
         super::prepare_fts5_query(raw, &FtsStopwords::default())
     }
 
-    /// `NOT(beta)` is valid FTS5, so it has to exclude like `NOT (beta)` does.
+    /// Spaces on either side of a group delimiter must preserve its scope.
     #[test]
     fn operators_touching_a_parenthesis_keep_their_meaning() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
@@ -939,6 +944,10 @@ mod tests {
             ("\"alpha\" NOT(beta)", vec![2]),
             ("alpha AND(beta)", vec![1]),
             ("alpha OR(beta)", vec![1, 2, 3]),
+            ("alpha NOT ( gamma OR beta )", vec![2]),
+            ("alpha NOT ( gamma OR beta)", vec![2]),
+            ("alpha NOT (gamma OR beta )", vec![2]),
+            ("alpha AND (( body:gamma OR body:beta ))", vec![1]),
         ] {
             assert_eq!(hits(raw), expected, "{raw}");
         }
