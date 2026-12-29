@@ -1,9 +1,9 @@
 //! Clone-local export state: one JSON file under the destination.
 //!
 //! The state file is the only thing wikisync writes besides page bodies. It
-//! records, per exported page, the hash of the exact bytes last written and
-//! the server ETag observed at that write, so later runs can revalidate with
-//! `If-None-Match` and detect local edits with a three-way comparison. If an
+//! records hashes of the exported bytes and the parsed frontmatter, along
+//! with the server version ID and ETag. Later runs can revalidate a page
+//! with `If-None-Match` and detect edits with a three-way comparison. If an
 //! import's readback fails, the state records the submitted hash and the
 //! acknowledged server version until a later sync reconciles them. No token,
 //! server credential, or page frontmatter ever lands in it.
@@ -52,6 +52,10 @@ pub struct PageState {
     /// SHA-256 of the file bytes last synced, or submitted on import when
     /// `pending_readback` is set.
     pub hash: String,
+    /// Hash of the parsed server frontmatter, including keys omitted from
+    /// Git. Absent in older state and while an import awaits readback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frontmatter_hash: Option<String>,
     /// Server ETag captured at that write, for `If-None-Match` revalidation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
@@ -67,6 +71,14 @@ pub struct PageState {
     /// The original file hash still detects local edits, including YAML formatting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_export_hash: Option<String>,
+}
+
+impl PageState {
+    /// Refresh an old entry once to pick up its missing frontmatter hash.
+    pub(crate) fn revalidation_etag(&self) -> Option<&str> {
+        self.frontmatter_hash.as_ref()?;
+        self.etag.as_deref()
+    }
 }
 
 /// Which server scope a baseline was recorded from (#1708).
@@ -330,6 +342,7 @@ mod tests {
 
     fn page(hash: &str, etag: Option<&str>) -> PageState {
         PageState {
+            frontmatter_hash: None,
             hash: hash.to_string(),
             etag: etag.map(str::to_owned),
             page_id: None,

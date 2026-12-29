@@ -38,6 +38,7 @@ struct FixturePage {
     tier: String,
     pinned: bool,
     frontmatter: serde_json::Value,
+    backlinks: Vec<serde_json::Value>,
 }
 
 impl FixturePage {
@@ -51,6 +52,7 @@ impl FixturePage {
             tier: "semantic".to_string(),
             pinned: false,
             frontmatter: json!({}),
+            backlinks: Vec::new(),
         }
     }
 }
@@ -376,7 +378,7 @@ async fn page_handler(
         "frontmatter": frontmatter,
         "body_markdown": page.body,
         "links": [],
-        "backlinks": [],
+        "backlinks": page.backlinks,
     });
     if fixture.old_server {
         document.as_object_mut().unwrap().remove("id");
@@ -2610,6 +2612,84 @@ async fn sync_treats_server_only_metadata_edits_as_delete_conflicts() {
 }
 
 #[tokio::test]
+async fn a_legacy_baseline_picks_up_the_frontmatter_hash_on_the_next_apply() {
+    let page = decision();
+    let path = page.path.clone();
+    let (addr, fixture) = serve(Fixture::with_pages(vec![page])).await;
+    let (_tmp, dest) = temp_dest();
+    sync(addr, &dest).await.unwrap();
+    let mut saved = state::load(&dest).unwrap();
+    let entry = saved.pages.get_mut(&path).unwrap();
+    assert!(entry.etag.is_some());
+    entry.frontmatter_hash = None;
+    state::save(&dest, &saved).unwrap();
+
+    sync(addr, &dest).await.unwrap();
+    assert!(
+        state::load(&dest).unwrap().pages[&path]
+            .frontmatter_hash
+            .is_some()
+    );
+    assert!(fixture.mcp_calls.lock().unwrap().is_empty());
+    sync(addr, &dest).await.unwrap();
+    assert_eq!(fixture.page_reads_304.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_repository_delete_conflicts_with_a_frontmatter_edit_before_reindexing() {
+    for from_export in [false, true] {
+        let mut page = decision();
+        page.pinned = false;
+        page.frontmatter["abstract"] = json!("Original abstract");
+        let path = page.path.clone();
+        let (addr, fixture) = serve(Fixture::with_pages(vec![page])).await;
+        let (_tmp, dest) = temp_dest();
+        if from_export {
+            run(&args(addr, &dest, &["decisions"]), Mode::Apply)
+                .await
+                .unwrap();
+        } else {
+            sync(addr, &dest).await.unwrap();
+        }
+        let file = dest.join(&path);
+        let original = fs::read(&file).unwrap();
+        let base = state::load(&dest).unwrap();
+
+        // The watcher has not advanced the ID. An abstract does not appear
+        // in the Git projection, so its bytes still match the baseline.
+        fixture.pages.lock().unwrap()[0].frontmatter["abstract"] = json!("Wiki edit");
+        fs::remove_file(&file).unwrap();
+        let delete = deleting_args(addr, &dest, None);
+        let check = bidi::run(&delete, SyncMode::Check).await.unwrap();
+        assert_eq!(check.status(), CheckStatus::Blocked);
+        bidi::run(&delete, SyncMode::Apply)
+            .await
+            .expect_err("conflict");
+        assert!(fixture.mcp_calls.lock().unwrap().is_empty());
+        assert_eq!(state::load(&dest).unwrap(), base);
+        assert_eq!(
+            fixture.page(&path).unwrap().frontmatter["abstract"],
+            "Wiki edit"
+        );
+
+        bidi::run(
+            &deleting_args(addr, &dest, Some(Prefer::Server)),
+            SyncMode::Apply,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read(&file).unwrap(), original);
+        // A new backlink changes the ETag without editing this page.
+        fixture.pages.lock().unwrap()[0]
+            .backlinks
+            .push(json!({"path": "notes/link.md"}));
+        fs::remove_file(&file).unwrap();
+        bidi::run(&delete, SyncMode::Apply).await.unwrap();
+        assert_eq!(fixture.mcp_deletes.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
 async fn sync_never_deletes_a_pinned_page_without_prefer_repo() {
     let mut file_only = decision();
     file_only.pinned = false;
@@ -2746,6 +2826,7 @@ async fn sync_upgrades_a_slice_one_export_without_importing() {
             etag: None,
             page_id: None,
             pending_readback: false,
+            frontmatter_hash: None,
             pending_export_hash: None,
         },
     );
@@ -2787,6 +2868,7 @@ async fn an_old_export_of_a_derived_title_does_not_pin_it_on_the_first_edit() {
             etag: None,
             page_id: Some(version),
             pending_readback: false,
+            frontmatter_hash: None,
             pending_export_hash: None,
         },
     );
