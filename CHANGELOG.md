@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed `ai-memory lint` panicking after the server had finished a lint
   pass when a downstream reader closed the report pipe early. Other
-  output errors now return a regular command failure.
+  output errors now return a regular command failure. (#3490)
 
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
