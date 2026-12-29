@@ -31,6 +31,11 @@ version in [`docs/changelog/`](docs/changelog/):
   checkout's saved binding, and explains why that requires a reachable
   server. (#3349)
 
+- Fixed `ai-memory run codex` adding `resume <linked-id>` to explicit
+  `exec fork` and `e fork` commands and to the `agents`, `queue`,
+  `migrate-rollouts` and `migrate-nfs-db` utilities. Forks keep the chosen
+  parent and now reject `--fresh`. Utilities run outside the linked session.
+
 ## [3.8.5] - 2026-12-27
 
 ### Fixed
