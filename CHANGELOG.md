@@ -28,7 +28,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed `bootstrap` dropping the newest commits first when the input
   budget could fit only part of the history. It now keeps the most
-  recent commits that fit. (#19)
+  recent commits that fit. (#3474)
 
 - Clarified failed launch probes for projects selected by ID. The error now
   names the project ID, says whether it came from `--project-id` or the
