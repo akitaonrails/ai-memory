@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed the project dashboard showing the wrong response page after Back or
   Forward between tabs. Changing the sort order could also bring back a
-  search you had left. (#2864)
+  search you had left. (#3470)
 
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
