@@ -31,6 +31,11 @@ version in [`docs/changelog/`](docs/changelog/):
   checkout's saved binding, and explains why that requires a reachable
   server. (#3349)
 
+- Fixed Claude Code sessions being recorded with the model `<synthetic>` when
+  the last answer in the transcript was a notice from Claude Code itself, such
+  as an API error. The session now keeps the last model that used tokens.
+  (#NNN)
+
 ## [3.8.5] - 2026-12-27
 
 ### Fixed
