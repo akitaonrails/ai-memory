@@ -26,6 +26,9 @@ version in [`docs/changelog/`](docs/changelog/):
   in clear text. `https` endpoints and loopback `http` endpoints still work,
   and a file without `token_uri` still uses Google's default. (#3354)
 
+- Fixed the web UI adding a wiki path to the recipient of an email link
+  written as `<dev@example.org>`. (#603)
+
 - Clarified failed launch probes for projects selected by ID. The error now
   names the project ID, says whether it came from `--project-id` or the
   checkout's saved binding, and explains why that requires a reachable
