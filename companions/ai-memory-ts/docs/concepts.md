@@ -115,6 +115,12 @@ in git first, so a root operator can restore it with
 `<checkpoint>~1` when `preCheckpoint` is `null`
 ([programmatic-memory.md](../../../docs/programmatic-memory.md#lifecycle-from-code)).
 
+## Token usage
+
+`api.usage` and `api.sessionUsage` ignore `null` values in filters loaded
+from JSON. For example, `{ model: "alpha", search: null }` matches calls
+for that model. Pass `search: "null"` to search for the word itself.
+
 ## Search
 
 `query` has three forms:

@@ -301,6 +301,25 @@ describe("dashboard data", () => {
     await assert.rejects(memory.api.sessionUsage(".."), ArgumentError);
   });
 
+  it("omits null usage filters but keeps a literal search and a zero offset", async () => {
+    const { server, memory } = setup();
+    server.routes.set(`GET ${BASE}/usage`, () => json(report));
+    server.routes.set(`GET ${BASE}/sessions/${SESSION}/usage`, () => json(report));
+    const empty = {
+      search: null, sort: null, signalsOnly: null, offset: null, model: null, agent: null,
+      session: null, from: null, until: null, turn: null, tool: null,
+    };
+    // @ts-expect-error A JavaScript caller can load unset filters from JSON.
+    await memory.api.usage(empty);
+    assert.equal(server.requests[0]?.query.size, 0);
+    // @ts-expect-error A session report can use the same partially filled filters.
+    await memory.api.sessionUsage(SESSION, { ...empty, search: "null", offset: 0 });
+    assert.deepEqual(Object.fromEntries(server.requests[1]?.query ?? []), {
+      calls_q: "null",
+      calls_offset: "0",
+    });
+  });
+
   it("usage refuses a report without its calls list", async () => {
     const { server, memory } = setup();
     server.routes.set(`GET ${BASE}/usage`, () => json({ ...report, calls: undefined }));

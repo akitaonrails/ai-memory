@@ -436,17 +436,18 @@ export class ApiNamespace {
 }
 
 function usageQuery(a: ApiUsageArgs): Record<string, string | undefined> {
+  // Filters loaded from JSON can be null. URLSearchParams would send the word "null".
   return {
-    calls_q: a.search,
-    calls_sort: a.sort,
+    calls_q: a.search ?? undefined,
+    calls_sort: a.sort ?? undefined,
     calls_signal: a.signalsOnly === true ? "signals" : undefined,
-    calls_offset: numberParam(a.offset),
-    calls_model: a.model,
-    calls_agent: a.agent,
-    calls_session: a.session,
-    calls_from: a.from,
-    calls_until: a.until,
-    calls_turn: a.turn,
-    calls_tool: a.tool,
+    calls_offset: numberParam(a.offset ?? undefined),
+    calls_model: a.model ?? undefined,
+    calls_agent: a.agent ?? undefined,
+    calls_session: a.session ?? undefined,
+    calls_from: a.from ?? undefined,
+    calls_until: a.until ?? undefined,
+    calls_turn: a.turn ?? undefined,
+    calls_tool: a.tool ?? undefined,
   };
 }

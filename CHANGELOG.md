@@ -20,10 +20,6 @@ version in [`docs/changelog/`](docs/changelog/):
   are covered too. `"auth": true`, `"auth": "userOnly"` and `_auth=${NPM_AUTH}`
   stay as written. (#3279, #3351)
 
-- Fixed the TypeScript SDK's `api.observations` returning an empty timeline
-  for `query: null`. Null filters and paging options from JavaScript now
-  use the server defaults. (#3357)
-
 - Refused Vertex AI credentials files whose `token_uri` points at a plain
   `http` host off loopback. The token exchange used to POST the refresh
   token, client secret or signed assertion to whatever endpoint the file named,
@@ -34,6 +30,10 @@ version in [`docs/changelog/`](docs/changelog/):
   names the project ID, says whether it came from `--project-id` or the
   checkout's saved binding, and explains why that requires a reachable
   server. (#3349)
+
+- Fixed the TypeScript SDK sending `null` filters from JavaScript as the
+  word `null` in observation and token usage queries. Unset filters and
+  paging options now use server defaults. (#3357)
 
 ## [3.8.5] - 2026-12-27
 
