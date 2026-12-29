@@ -34,7 +34,7 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed Claude Code sessions being recorded with the model `<synthetic>` when
   the last answer in the transcript was a notice from Claude Code itself, such
   as an API error. The session now keeps the last model that used tokens.
-  (#NNN)
+  (#3443)
 
 ## [3.8.5] - 2026-12-27
 
