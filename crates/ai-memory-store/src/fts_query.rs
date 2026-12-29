@@ -682,26 +682,26 @@ const MAX_FTS_QUERY_BYTES: usize = 4_096;
 /// of the token searchable. Past [`MAX_FTS_QUERY_BYTES`] the text is cut on a
 /// UTF-8 boundary; a cut that lands inside a phrase or paren leaves invalid
 /// FTS5 syntax, which [`fts5_query_parses`] already degrades to the quoted
-/// bag of words. Operators touching a parenthesis are spaced out here too (see
-/// [`space_operators`]). Borrows when none applies, so the common query path
-/// allocates nothing.
+/// bag of words. Operators touching a parenthesis or a quoted phrase
+/// are spaced out here too (see [`space_operators`]). Plain text stays borrowed.
 fn bounded_query_text(raw: &str) -> Cow<'_, str> {
     let bounded = &raw[..raw.floor_char_boundary(MAX_FTS_QUERY_BYTES)];
     let has_nul = bounded.contains('\0');
-    if !has_nul && !bounded.contains(['(', ')']) {
+    if !has_nul && !bounded.contains(['(', ')', '"']) {
         return Cow::Borrowed(bounded);
     }
     Cow::Owned(space_operators(&bounded.replace('\0', " ")))
 }
 
-/// Put a space between a boolean operator and the parenthesis it touches.
+/// Separate a boolean operator from an adjacent parenthesis or quoted phrase.
 ///
 /// FTS5 reads `alpha NOT(beta)` as `alpha NOT (beta)`, but this module splits
 /// on whitespace and would quote `NOT(beta` as a search term, turning the
 /// exclusion into an `OR`. Quoted phrases are left alone.
 fn space_operators(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
-    for (index, part) in raw.split('"').enumerate() {
+    let mut parts = raw.split('"').enumerate().peekable();
+    while let Some((index, part)) = parts.next() {
         if index > 0 {
             out.push('"');
         }
@@ -715,11 +715,13 @@ fn space_operators(raw: &str) -> String {
                 .into_iter()
                 .find(|op| piece.trim_end_matches(['(', ')']).trim_end() == *op);
             if let Some(operator) = operator {
-                if out.ends_with(')') {
+                if out.ends_with([')', '"']) {
                     out.push(' ');
                 }
                 out.push_str(operator);
-                if piece.ends_with('(') {
+                // With no trailing delimiter the operator ends this unquoted
+                // segment. A following segment starts with an opening quote.
+                if piece.ends_with('(') || (piece == operator && parts.peek().is_some()) {
                     out.push(' ');
                 }
                 out.push_str(&piece[operator.len()..]);
@@ -941,6 +943,26 @@ mod tests {
             ("alpha OR(beta)", vec![1, 2, 3]),
         ] {
             assert_eq!(hits(raw), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn boolean_operators_can_touch_quoted_phrases() {
+        for (raw, spaced) in [
+            (r#"alpha NOT"beta""#, r#"alpha NOT "beta""#),
+            (r#""alpha"NOT beta"#, r#""alpha" NOT beta"#),
+            (r#""alpha"AND"beta gamma""#, r#""alpha" AND "beta gamma""#),
+            (r#"alpha OR"be"*"#, r#"alpha OR "be"*"#),
+            (r#"body:"alpha"NOT beta"#, r#"body:"alpha" NOT beta"#),
+        ] {
+            assert_eq!(prepare_fts5_query(raw), prepare_fts5_query(spaced), "{raw}");
+        }
+        for raw in [
+            r#""alpha NOT beta""#,
+            r#""alpha ""NOT"" beta""#,
+            r#"KNOT"x""#,
+        ] {
+            assert_eq!(space_operators(raw), raw);
         }
     }
 
