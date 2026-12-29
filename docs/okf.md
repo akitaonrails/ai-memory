@@ -20,7 +20,9 @@ the files ai-memory already stores its memory in.
 
 Local wikilinks become ordinary Markdown links in an exported bundle,
 including links that explicitly name the bundle's workspace and project.
-Labels with brackets or backslashes remain valid link text. Reindexing
+Labels with brackets or backslashes remain valid link text. In both the
+web UI and the export, `[[notes/team|<dev@example.org>]]` links to the team
+page. The angle brackets and email address are part of the label. Reindexing
 the extracted concept files preserves their link targets. On a nested page,
 a link to a page in the same directory or below starts with `./` and any
 other climbs with `../`, so it names the same page whether a reader resolves

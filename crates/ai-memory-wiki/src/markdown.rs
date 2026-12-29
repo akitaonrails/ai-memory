@@ -1010,9 +1010,8 @@ fn markdown_destination(href: &str) -> Option<String> {
     Some(format!("<{href}>"))
 }
 
-/// Escape characters that would prematurely close a Markdown link label
-/// (`[<label>](<href>)`): brackets, the backslash, and parentheses — an
-/// unescaped `)` inside the label closes the link early.
+/// Keep the label inside the page link. In particular, an email address or
+/// URL in angle brackets would otherwise start a second link inside it.
 fn escape_markdown_link_label(label: &str) -> String {
     label
         .replace('\\', r"\\")
@@ -1020,6 +1019,8 @@ fn escape_markdown_link_label(label: &str) -> String {
         .replace(']', r"\]")
         .replace('(', r"\(")
         .replace(')', r"\)")
+        .replace('<', r"\<")
+        .replace('>', r"\>")
 }
 
 /// Split the inner text of a `[[target|label]]` wikilink at its first `|`.
@@ -2720,6 +2721,23 @@ mod tests {
         }
         for target in CODE_FORMS_CODE {
             assert!(retargeted.contains(&format!("[[{target}]]")), "{target}");
+        }
+    }
+
+    #[test]
+    fn wikilink_label_does_not_add_an_autolink_on_export() {
+        let page = PagePath::new("notes/contact.md").unwrap();
+        for label in ["<dev@example.org>", "Team <https://example.org>"] {
+            let body = format!("[[notes/team|{label}]]");
+            let exported = rewrite_local_wikilinks(&body, &page, ("default", "proj"));
+            let links = Parser::new_ext(&exported, markdown_options())
+                .filter_map(|event| match event {
+                    Event::Start(Tag::Link { dest_url, .. }) => Some(dest_url.to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(links, ["./team.md"], "{exported}");
+            assert_eq!(extract_links(&exported, &page), extract_links(&body, &page));
         }
     }
 

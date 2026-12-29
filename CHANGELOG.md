@@ -31,6 +31,9 @@ version in [`docs/changelog/`](docs/changelog/):
   checkout's saved binding, and explains why that requires a reachable
   server. (#3349)
 
+- Fixed wikilink labels such as `<dev@example.org>` opening an email or
+  web link instead of the wiki page in the web UI and OKF exports. (#960)
+
 ## [3.8.5] - 2026-12-27
 
 ### Fixed
