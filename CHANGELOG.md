@@ -31,6 +31,10 @@ version in [`docs/changelog/`](docs/changelog/):
   checkout's saved binding, and explains why that requires a reachable
   server. (#3349)
 
+- Fixed `backfill --force --session` failing to close a session after a
+  new prompt was appended. Repeating the same import still adds no
+  observations, even when two prompts share a timestamp.
+
 ## [3.8.5] - 2026-12-27
 
 ### Fixed
