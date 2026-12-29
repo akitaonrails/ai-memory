@@ -33,7 +33,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed `backfill --force --session` failing to close a session after a
   new prompt was appended. Repeating the same import still adds no
-  observations, even when two prompts share a timestamp.
+  observations, even when two prompts share a timestamp. (#3494)
 
 ## [3.8.5] - 2026-12-27
 
