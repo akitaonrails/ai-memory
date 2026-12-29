@@ -31,6 +31,12 @@ version in [`docs/changelog/`](docs/changelog/):
   checkout's saved binding, and explains why that requires a reachable
   server. (#3349)
 
+- Fixed macOS server updates failing with `Bootstrap failed: 5: Input/output
+  error` and leaving the server stopped. `ai-memory setup`, when it updated a
+  loaded LaunchAgent, and **Restart Server** in the menu bar app, after the
+  data directory or the bundled binary changed, now wait for launchd to drop
+  the old agent before they load the new one. (#NNN)
+
 ## [3.8.5] - 2026-12-27
 
 ### Fixed
