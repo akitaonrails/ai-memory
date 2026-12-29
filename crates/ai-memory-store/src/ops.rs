@@ -4437,6 +4437,11 @@ pub fn repair_session_times(
 
 /// Append a single observation. Caller is expected to have already
 /// inserted the parent session via [`begin_session`].
+///
+/// Runs in one transaction so the observation row, its primary FTS index
+/// (maintained by trigger) and the auxiliary CJK index commit or roll back
+/// together, preserving the invariant that indexes share the data's
+/// transaction.
 pub fn insert_observation(
     conn: &mut Connection,
     obs: &NewObservation,
