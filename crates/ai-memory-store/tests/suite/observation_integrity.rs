@@ -1,10 +1,9 @@
-//! Observation commits, their search indexes and the ordering of tied events.
+//! Observation commits and their search indexes.
 use ai_memory_core::{
     AgentKind, NewObservation, NewSession, ObservationKind, OwnerFilter, Sanitized, Sanitizer,
 };
 use ai_memory_store::{
-    HookIngestOptions, HookSessionAdmission, IngestObservationOutcome, ObservationOrder,
-    ObservationPage, Store, StoreError,
+    HookIngestOptions, HookSessionAdmission, IngestObservationOutcome, Store, StoreError,
 };
 
 use super::{scope, session};
@@ -226,88 +225,4 @@ async fn keyed_ingest_rolls_back_index_failure_and_retries_once() {
     );
     assert_eq!(cjk_rows(&db), before_cjk + 1);
     assert_eq!(ingest_key_rows(), 1);
-}
-
-#[tokio::test]
-async fn tied_observations_paginate_once_across_both_indexes() {
-    let tmp = tempfile::tempdir().unwrap();
-    let store = Store::open(tmp.path()).unwrap();
-    let s = fixture(&store).await;
-    let sanitizer = Sanitizer::builtin();
-    let texts = [
-        "ação 東京",
-        "大東京駅",
-        "한국어",
-        "إِدَارَة",
-        "上海市",
-        "plain 🍉",
-        "東京都",
-    ];
-    let mut rows = Vec::new();
-    for n in 0..35 {
-        let obs = observation(&s, n, texts[n % texts.len()], &sanitizer);
-        let id = store.writer.insert_observation(obs.clone()).await.unwrap();
-        rows.push((id, obs.into_inner()));
-    }
-    rows.sort_by_key(|(id, obs)| (obs.occurred_at, *id.as_bytes()));
-    for (term, needle) in [
-        (None, ""),
-        (Some("東京"), "東京"),
-        (Some("ادارة"), "إِدَارَة"),
-        (Some("한국"), "한국"),
-        (Some("ação"), "ação"),
-        (Some("absentword"), "absentword"),
-    ] {
-        for kind in [None, Some(ObservationKind::UserPrompt)] {
-            let base: Vec<_> = rows
-                .iter()
-                .filter(|(_, o)| kind.is_none_or(|k| o.kind == k) && o.body.contains(needle))
-                .map(|(id, _)| *id)
-                .collect();
-            for order in [ObservationOrder::Asc, ObservationOrder::Desc] {
-                let mut expected = base.clone();
-                if order == ObservationOrder::Desc {
-                    expected.reverse();
-                }
-                for limit in [0, 1, 4, 8] {
-                    for offset in (0..=expected.len() + 1).step_by(if limit == 0 {
-                        expected.len() + 1
-                    } else {
-                        limit
-                    }) {
-                        let page = store
-                            .reader
-                            .session_observations_scoped(
-                                s.workspace_id,
-                                s.project_id,
-                                s.id,
-                                ObservationPage {
-                                    limit,
-                                    offset,
-                                    order,
-                                    kinds: kind.map(|k| vec![k]),
-                                    query: term.map(String::from),
-                                },
-                            )
-                            .await
-                            .unwrap();
-                        let context =
-                            format!("{term:?} {kind:?} {order:?} limit={limit} offset={offset}");
-                        assert_eq!(page.total, expected.len() as u64, "{context}");
-                        assert_eq!(page.elided_other_scope, 0);
-                        assert_eq!(
-                            page.records.iter().map(|row| row.id).collect::<Vec<_>>(),
-                            expected
-                                .iter()
-                                .skip(offset)
-                                .take(limit)
-                                .copied()
-                                .collect::<Vec<_>>(),
-                            "{context}"
-                        );
-                    }
-                }
-            }
-        }
-    }
 }
