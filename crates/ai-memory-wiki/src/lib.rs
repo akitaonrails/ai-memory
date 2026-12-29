@@ -33,7 +33,7 @@ pub use markdown::{
     delink_wikilinks, derive_title, emit, extract_links, extract_relation_links, html_comment_step,
     literal_ranges, markdown_options, normalize_wikilink_path, parse, push_wikilink,
     resolve_markdown_link_path, retarget_title_wikilinks, rewrite_local_wikilinks,
-    rewrite_wikilink_targets, split_wikilink_label,
+    rewrite_wikilink_targets, split_wikilink_label, title_lines,
 };
 pub use migrations::run_pending as run_wiki_migrations;
 pub use okf_index::{okf_directory_listing, regenerate_okf_bundle_index, render_okf_bundle_index};
