@@ -96,6 +96,7 @@ fn read_only_diff() -> git2::DiffOptions {
 fn workdir_filtered_blob_oid(
     repo: &git2::Repository,
     index: Option<&git2::Index>,
+    recorded_tree: &git2::Tree<'_>,
     rel_path: &str,
     file_path: &Path,
 ) -> Option<git2::Oid> {
@@ -107,16 +108,30 @@ fn workdir_filtered_blob_oid(
         .include_ignored(true)
         .show_binary(true)
         .update_index(false);
-    let Ok(diff) = repo.diff_index_to_workdir(index, Some(&mut opts)) else {
+    // Keep the index fast path for ordinary tracked files. An untracked copy
+    // has no index blob to normalize against, and assume-unchanged or
+    // skip-worktree can hide edits to a file that is present on disk.
+    let target = Path::new(rel_path);
+    let entry = index
+        .and_then(|idx| idx.get_path(target, 0))
+        .filter(|entry| {
+            entry.flags & git2::IndexEntryFlag::VALID.bits() == 0
+                && entry.flags_extended & GIT_IDXENTRY_SKIP_WORKTREE == 0
+        });
+    let diff = if entry.is_some() {
+        repo.diff_index_to_workdir(index, Some(&mut opts))
+    } else {
+        repo.diff_tree_to_workdir(Some(recorded_tree), Some(&mut opts))
+    };
+    let Ok(diff) = diff else {
         return git2::Oid::hash_file(git2::ObjectType::Blob, file_path).ok();
     };
     if diff.deltas().len() == 0 {
-        return index
-            .and_then(|idx| idx.get_path(Path::new(rel_path), 0))
-            .map(|entry| entry.id)
+        return entry
+            .map(|e| e.id)
+            .or_else(|| recorded_tree.get_path(target).ok().map(|e| e.id()))
             .or_else(|| git2::Oid::hash_file(git2::ObjectType::Blob, file_path).ok());
     }
-    let target = Path::new(rel_path);
     for idx in 0..diff.deltas().len() {
         let Some(delta) = diff.get_delta(idx) else {
             continue;
@@ -212,7 +227,13 @@ pub fn inspect_source_files_in_repo(
                                 return None;
                             }
                         }
-                        workdir_filtered_blob_oid(&repo, index.as_ref(), rel_path, &file_path)
+                        workdir_filtered_blob_oid(
+                            &repo,
+                            index.as_ref(),
+                            &recorded_tree,
+                            rel_path,
+                            &file_path,
+                        )
                     }
                     Err(err)
                         if matches!(

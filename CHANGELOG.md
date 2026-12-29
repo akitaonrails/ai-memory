@@ -26,6 +26,10 @@ version in [`docs/changelog/`](docs/changelog/):
   in clear text. `https` endpoints and loopback `http` endpoints still work,
   and a file without `token_uri` still uses Google's default. (#3354)
 
+- Fixed `lint` reporting a clean CRLF source as `code_stale` after
+  `git rm --cached` and missing edits to files still on disk when
+  Git's index marks them `assume-unchanged` or `skip-worktree`.
+
 - Clarified failed launch probes for projects selected by ID. The error now
   names the project ID, says whether it came from `--project-id` or the
   checkout's saved binding, and explains why that requires a reachable
