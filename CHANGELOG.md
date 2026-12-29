@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed SRT imports dropping literal times such as `<12:15>` and leaving
   strikethrough markup in the middle of words. WebVTT cues still omit
-  inline timestamps.
+  inline timestamps. (#3488)
 
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
