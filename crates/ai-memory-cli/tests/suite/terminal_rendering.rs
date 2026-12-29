@@ -967,6 +967,23 @@ async fn check_diff_accepts_a_closed_stdout(#[case] output_flags: &[&str]) {
     assert!(output.stderr.is_empty(), "{output:?}");
 }
 
+#[rstest::rstest]
+#[case::saved(&[])]
+#[case::preview(&["--dry-run"])]
+#[tokio::test]
+async fn lint_accepts_a_closed_stdout(#[case] flags: &[&str]) {
+    let fixture = Fixture::json(
+        "/admin/lint",
+        json!({"findings": [{"kind": "broken_link", "severity": "warning"}]}),
+    )
+    .await;
+    let mut args = vec!["lint", "--workspace", "ws", "--project", "proj", "--no-llm"];
+    args.extend_from_slice(flags);
+    let output = run_with_closed_stdout(&fixture.url, &args).await;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
 /// A popped message is already claimed and there is no unclaim, so a closed
 /// stdout must neither panic (exit 101) nor pass for success: the output goes
 /// to stderr and the command fails naming the claimed id (#3292).
