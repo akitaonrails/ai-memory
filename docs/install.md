@@ -4276,7 +4276,7 @@ remote or uses a custom host/port.
 | `CLAUDE.md` / `AGENTS.md` (project rules) | never dropped |
 | `README.md` at the repo root | very-late |
 | `docs/**/*.md` | late |
-| Substantive git commits (body >120 chars OR conventional-commit prefix) | mid |
+| Substantive Git commits (at least 120 bytes of summary and body combined, or a recognized conventional commit prefix) | mid, oldest first |
 | Module-level `//!` doc-comments in `**/*.rs` | first to drop |
 
 **Flags:**
