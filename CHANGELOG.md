@@ -20,6 +20,11 @@ version in [`docs/changelog/`](docs/changelog/):
   are covered too. `"auth": true`, `"auth": "userOnly"` and `_auth=${NPM_AUTH}`
   stay as written. (#3279, #3351)
 
+- Fixed `ai-memory-importer agentmemory-export --replay-observations`
+  reporting a successful replay without mentioning events the server
+  dropped. The manifest now records outcomes by session and the CLI
+  warns about drops, as it does for external conversations. (#2659)
+
 - Refused Vertex AI credentials files whose `token_uri` points at a plain
   `http` host off loopback. The token exchange used to POST the refresh
   token, client secret or signed assertion to whatever endpoint the file named,

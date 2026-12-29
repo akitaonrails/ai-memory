@@ -163,7 +163,13 @@ Compressed observations are dropped by default; the session summaries carry
 their value. `--replay-observations` replays each session's observations
 through `/hook/batch` as one `external-import` session (`source_event`
 `agentmemory-observation`, at most 254 per session), so the server sanitizer
-applies a second time. Graph nodes and edges, actions, signals, routines,
+applies a second time. In the manifest, each `hook_sessions` entry counts
+all acknowledgments in `accepted_events`, including any events the server
+dropped. Check `outcomes` to see how many it stored, recognized as replays,
+or dropped. The CLI prints totals across sessions and warns about drops.
+Older servers that send only a count leave `outcomes` absent.
+
+Graph nodes and edges, actions, signals, routines,
 sentinels, sketches, checkpoints, facets, access logs and any key a newer
 export adds are not imported; the manifest counts each under `dropped`. An
 export page whose `pagination.hasMore` is true needs `--allow-partial`.
