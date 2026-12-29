@@ -3957,26 +3957,13 @@ mod tests {
         let (_eval_dir, script) = write_eval_script("#!/bin/sh\nsleep 5\n");
         let mut cfg = eval_cfg(script);
         cfg.timeout_secs = 1;
-        let mut proposal = proposal("_rules/test.md", "rule", 0.9);
-        proposal.body_markdown = "x".repeat(10 * 1024 * 1024);
-        let mut proposals = vec![proposal];
-        let mut rejected = Vec::new();
-        let mut warnings = Vec::new();
-
+        // Fill the pipe, but keep JSON encoding and proposal hashing out of the
+        // timer. The preceding test covers rejection at the gate boundary.
+        let stdin = vec![b'x'; 10 * 1024 * 1024];
         let started = std::time::Instant::now();
-        apply_eval_gate_with_before_bodies(
-            &cfg,
-            &Sanitizer::builtin(),
-            &mut proposals,
-            &mut rejected,
-            &mut warnings,
-            &BTreeMap::new(),
-        )
-        .await;
-
-        assert!(proposals.is_empty());
-        assert_eq!(rejected[0].reason, "eval_gate_timeout");
+        let result = run_eval_for_proposal(&cfg, stdin).await;
         let elapsed = started.elapsed();
+        assert!(matches!(result, Err(EvalRunError::Timeout)), "{result:?}");
         let max_elapsed = if cfg!(windows) {
             Duration::from_secs(10)
         } else {
