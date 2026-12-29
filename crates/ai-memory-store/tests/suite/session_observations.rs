@@ -835,23 +835,31 @@ async fn search_matches_stay_in_scope_when_other_scopes_share_the_cjk_term() {
     let store = Store::open(tmp.path()).unwrap();
     let (ws, proj_a) = super::scope(&store, "scope-test", "a").await;
     let (_, proj_b) = super::scope(&store, "scope-test", "b").await;
+    let (other_ws, other_proj) = super::scope(&store, "other-scope", "a").await;
     let target = super::session(&store, ws, proj_a).await;
     let sibling = super::session(&store, ws, proj_a).await;
     let foreign = super::session(&store, ws, proj_b).await;
     let sanitizer = Sanitizer::builtin();
     let rows = [
-        (proj_a, target, "target orchardtoken 東京", NOW + 1),
-        (proj_a, target, "target orchardtoken", NOW + 2),
-        (proj_a, target, "target 大阪", NOW + 3),
-        (proj_a, sibling, "sibling orchardtoken 東京", NOW + 4),
-        (proj_b, foreign, "foreign orchardtoken 東京", NOW + 5),
-        (proj_b, target, "crossed orchardtoken 東京", NOW + 6),
+        (ws, proj_a, target, "target orchardtoken 東京", NOW + 1),
+        (ws, proj_a, target, "target orchardtoken", NOW + 2),
+        (ws, proj_a, target, "target 大阪", NOW + 3),
+        (ws, proj_a, sibling, "sibling orchardtoken 東京", NOW + 4),
+        (ws, proj_b, foreign, "foreign orchardtoken 東京", NOW + 5),
+        (ws, proj_b, target, "crossed orchardtoken 東京", NOW + 6),
+        (
+            other_ws,
+            other_proj,
+            target,
+            "other workspace orchardtoken 東京",
+            NOW + 7,
+        ),
     ];
     let mut ids = Vec::new();
-    for (project_id, session_id, body, occurred_at) in rows {
+    for (workspace_id, project_id, session_id, body, occurred_at) in rows {
         let obs = Sanitized::new(
             NewObservation {
-                workspace_id: ws,
+                workspace_id,
                 project_id,
                 session_id,
                 occurred_at: Some(occurred_at),
@@ -891,6 +899,208 @@ async fn search_matches_stay_in_scope_when_other_scopes_share_the_cjk_term() {
         let want: Vec<_> = expected.iter().map(|index| ids[*index]).collect();
         assert_eq!(got, want, "{term}");
         assert_eq!(result.total, expected.len() as u64, "{term}");
-        assert_eq!(result.elided_other_scope, 1, "{term}");
+        assert_eq!(result.elided_other_scope, 2, "{term}");
+    }
+}
+
+#[tokio::test]
+async fn large_session_search_takes_the_fts_first_fallback_route() {
+    use ai_memory_core::{NewObservation, Sanitized, Sanitizer};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (ws, proj) = super::scope(&store, "large-session", "adaptive").await;
+    let target = super::session(&store, ws, proj).await;
+    let sanitizer = Sanitizer::builtin();
+    let mut rows = Vec::new();
+    for n in 0..140usize {
+        let kind = if n % 3 == 0 {
+            ObservationKind::PostToolUse
+        } else {
+            ObservationKind::UserPrompt
+        };
+        let rare = if n % 17 == 3 { " raretoken" } else { "" };
+        let body = format!("entry {n} commonterm{rare}");
+        let occurred_at = NOW + 10 + n as i64;
+        let obs = Sanitized::new(
+            NewObservation {
+                workspace_id: ws,
+                project_id: proj,
+                session_id: target,
+                occurred_at: Some(occurred_at),
+                kind,
+                title: format!("entry {n}"),
+                body: body.clone(),
+                extension: None,
+                source_event: None,
+                importance: 5,
+                file_path: None,
+                trust_class: None,
+            },
+            &sanitizer,
+        );
+        let id = store.writer.insert_observation(obs).await.unwrap();
+        rows.push((id, body, kind, occurred_at));
+    }
+    rows.sort_by_key(|(id, _, _, occurred_at)| (*occurred_at, *id.as_bytes()));
+    for (term, needle) in [
+        (Some("commonterm"), "commonterm"),
+        (Some("raretoken"), "raretoken"),
+        (Some("absentwordzz"), "absentwordzz"),
+        (None, ""),
+    ] {
+        for kind in [None, Some(ObservationKind::UserPrompt)] {
+            let base: Vec<_> = rows
+                .iter()
+                .filter(|(_, body, row_kind, _)| {
+                    kind.is_none_or(|k| *row_kind == k) && body.contains(needle)
+                })
+                .map(|(id, _, _, _)| *id)
+                .collect();
+            for order in [ObservationOrder::Asc, ObservationOrder::Desc] {
+                let mut expected = base.clone();
+                if order == ObservationOrder::Desc {
+                    expected.reverse();
+                }
+                for (limit, offset) in [(0, 0), (1, 0), (7, 3), (25, 120), (50, 139)] {
+                    let page = store
+                        .reader
+                        .session_observations_scoped(
+                            ws,
+                            proj,
+                            target,
+                            ObservationPage {
+                                limit,
+                                offset,
+                                order,
+                                kinds: kind.map(|k| vec![k]),
+                                query: term.map(String::from),
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    let context =
+                        format!("{term:?} {kind:?} {order:?} limit={limit} offset={offset}");
+                    assert_eq!(page.total, expected.len() as u64, "{context}");
+                    assert_eq!(page.elided_other_scope, 0, "{context}");
+                    let want: Vec<_> = if offset >= expected.len() {
+                        Vec::new()
+                    } else {
+                        expected.iter().skip(offset).take(limit).copied().collect()
+                    };
+                    let got: Vec<_> = page.records.iter().map(|row| row.id).collect();
+                    assert_eq!(got, want, "{context}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn tied_observations_paginate_once_across_both_indexes() {
+    use ai_memory_core::{NewObservation, Sanitized, Sanitizer};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (ws, proj) = super::scope(&store, "tied", "observations").await;
+    let target = super::session(&store, ws, proj).await;
+    let sanitizer = Sanitizer::builtin();
+    let texts = [
+        "ação 東京",
+        "大東京駅",
+        "한국어",
+        "إِدَارَة",
+        "上海市",
+        "plain 🍉",
+        "東京都",
+    ];
+    let mut rows = Vec::new();
+    for n in 0..35usize {
+        let kind = if n % 2 == 0 {
+            ObservationKind::UserPrompt
+        } else {
+            ObservationKind::PostToolUse
+        };
+        let occurred_at = NOW + (n % 3) as i64;
+        let body = format!("{} {n}", texts[n % texts.len()]);
+        let obs = Sanitized::new(
+            NewObservation {
+                workspace_id: ws,
+                project_id: proj,
+                session_id: target,
+                occurred_at: Some(occurred_at),
+                kind,
+                title: format!("entry {n}"),
+                body: body.clone(),
+                extension: None,
+                source_event: None,
+                importance: 5,
+                file_path: None,
+                trust_class: None,
+            },
+            &sanitizer,
+        );
+        let id = store.writer.insert_observation(obs).await.unwrap();
+        rows.push((id, body, kind, occurred_at));
+    }
+    rows.sort_by_key(|(id, _, _, occurred_at)| (*occurred_at, *id.as_bytes()));
+    for (term, needle) in [
+        (None, ""),
+        (Some("東京"), "東京"),
+        (Some("ادارة"), "إِدَارَة"),
+        (Some("한국"), "한국"),
+        (Some("ação"), "ação"),
+        (Some("absentword"), "absentword"),
+    ] {
+        for kind in [None, Some(ObservationKind::UserPrompt)] {
+            let base: Vec<_> = rows
+                .iter()
+                .filter(|(_, body, row_kind, _)| {
+                    kind.is_none_or(|k| *row_kind == k) && body.contains(needle)
+                })
+                .map(|(id, _, _, _)| *id)
+                .collect();
+            for order in [ObservationOrder::Asc, ObservationOrder::Desc] {
+                let mut expected = base.clone();
+                if order == ObservationOrder::Desc {
+                    expected.reverse();
+                }
+                for limit in [0, 1, 4, 8] {
+                    for offset in (0..=expected.len() + 1).step_by(if limit == 0 {
+                        expected.len() + 1
+                    } else {
+                        limit
+                    }) {
+                        let page = store
+                            .reader
+                            .session_observations_scoped(
+                                ws,
+                                proj,
+                                target,
+                                ObservationPage {
+                                    limit,
+                                    offset,
+                                    order,
+                                    kinds: kind.map(|k| vec![k]),
+                                    query: term.map(String::from),
+                                },
+                            )
+                            .await
+                            .unwrap();
+                        let context =
+                            format!("{term:?} {kind:?} {order:?} limit={limit} offset={offset}");
+                        assert_eq!(page.total, expected.len() as u64, "{context}");
+                        assert_eq!(page.elided_other_scope, 0, "{context}");
+                        let want: Vec<_> = if offset >= expected.len() {
+                            Vec::new()
+                        } else {
+                            expected.iter().skip(offset).take(limit).copied().collect()
+                        };
+                        let got: Vec<_> = page.records.iter().map(|row| row.id).collect();
+                        assert_eq!(got, want, "{context}");
+                    }
+                }
+            }
+        }
     }
 }

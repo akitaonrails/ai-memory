@@ -15,8 +15,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed session observation search scanning every matching observation across
   all scopes before filtering by session, which made a small session page take
-  tens of milliseconds on a large store. FTS terms are now probed per session
-  row through the session index. (#3462)
+  tens of milliseconds on a large store. Small sessions (up to 128 rows) now
+  probe FTS terms per session row through the session index, while larger
+  sessions keep the FTS-first join so a rare term stays proportional to the
+  matches. (#3462)
 
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
