@@ -32,7 +32,7 @@ version in [`docs/changelog/`](docs/changelog/):
   server. (#3349)
 
 - Fixed wikilink labels such as `<dev@example.org>` opening an email or
-  web link instead of the wiki page in the web UI and OKF exports. (#960)
+  web link instead of the wiki page in the web UI and OKF exports. (#3497)
 
 ## [3.8.5] - 2026-12-27
 
