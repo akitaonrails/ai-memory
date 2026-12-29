@@ -510,6 +510,91 @@ fn assert_success(output: &std::process::Output, what: &str) {
     );
 }
 
+// Match the child's physical working directory on macOS (/private/var),
+// without introducing a verbatim path prefix on Windows.
+fn working_dir_path(dir: &Path) -> PathBuf {
+    if cfg!(unix) {
+        dir.canonicalize().unwrap()
+    } else {
+        dir.to_path_buf()
+    }
+}
+
+#[test]
+fn backup_agents_archives_a_shared_home_skill_once() {
+    let _guard = cli_test_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let home = working_dir_path(temp.path());
+    let skill = home.join(".agents/skills/demo/SKILL.md");
+    let rules = home.join("AGENTS.md");
+    fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    for agents in ["codex", "qwen,antigravity"] {
+        // Antigravity discovers the project skill before Qwen finds the global one.
+        fs::write(&skill, "# Shared").unwrap();
+        fs::write(&rules, "# Project only").unwrap();
+        let archive = home.join("backup.tar.gz");
+        let backup = command_with_env(&home, &home)
+            .args(backup_agents_args(&archive, agents))
+            .output()
+            .unwrap();
+        assert_success(&backup, agents);
+        fs::remove_file(&skill).unwrap();
+        fs::remove_file(&rules).unwrap();
+        let restore = command_with_env(&home, &home)
+            .args(restore_agents_args(&archive, agents))
+            .output()
+            .unwrap();
+        assert_success(&restore, agents);
+        assert_eq!(fs::read_to_string(&skill).unwrap(), "# Shared");
+        assert_eq!(fs::read_to_string(&rules).unwrap(), "# Project only");
+        let entries = read_archive_entries_bytes(&archive);
+        assert!(
+            !entries
+                .iter()
+                .any(|(path, _)| path.starts_with("project/") && path.ends_with("SKILL.md"))
+        );
+    }
+}
+
+#[test]
+fn backup_agents_preserves_separate_skills_with_the_same_relative_path() {
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let path = ".agents/skills/demo/SKILL.md";
+    for (root, text) in [(home.path(), "# Global"), (project.path(), "# Project")] {
+        let file = root.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    }
+    let archive = home.path().join("backup.tar.gz");
+    let backup = command_with_env(home.path(), project.path())
+        .args(backup_agents_args(&archive, "codex"))
+        .output()
+        .unwrap();
+    assert_success(&backup, "backup");
+    let dest = tempfile::tempdir().unwrap();
+    let shared = working_dir_path(dest.path());
+    let conflict = command_with_env(&shared, &shared)
+        .args(restore_agents_args(&archive, "codex"))
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("more than one asset"));
+    assert!(!shared.join(path).exists());
+    let separate = tempfile::tempdir().unwrap();
+    let restore = command_with_env(&shared, separate.path())
+        .args(restore_agents_args(&archive, "codex"))
+        .output()
+        .unwrap();
+    assert_success(&restore, "restore");
+    assert_eq!(fs::read_to_string(shared.join(path)).unwrap(), "# Global");
+    assert_eq!(
+        fs::read_to_string(separate.path().join(path)).unwrap(),
+        "# Project"
+    );
+}
+
 #[test]
 fn claude_mcp_follows_claude_config_dir_on_backup_and_restore() {
     let _guard = cli_test_lock();
