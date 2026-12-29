@@ -33,7 +33,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed `ai-memory-importer agentmemory-vault` turning Obsidian table links
   such as `[[beta\|Beta]]` into plain text. A rerun repairs the links on
-  unchanged pages imported by earlier versions. (#3204, #2748)
+  unchanged pages imported by earlier versions. (#3451)
 
 ## [3.8.5] - 2026-12-27
 
