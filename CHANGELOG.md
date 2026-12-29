@@ -22,7 +22,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed CJK and Arabic searches returning pages and observations that
   matched only a configured stopword. The auxiliary index now applies
-  the same stopword list as the primary search. (#953)
+  the same stopword list as the primary search. (#3447)
 
 - Refused Vertex AI credentials files whose `token_uri` points at a plain
   `http` host off loopback. The token exchange used to POST the refresh
