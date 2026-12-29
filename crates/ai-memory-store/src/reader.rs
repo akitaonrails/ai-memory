@@ -3496,6 +3496,64 @@ pub struct AnswerEvidenceMeta {
     pub supersedes: Option<PageId>,
 }
 
+/// Build the source and predicate shared by the session observation count and
+/// page queries. The correlated `EXISTS` probes keep FTS work bounded to the
+/// session's rows, and the index hint stops the planner from scanning the
+/// project when `sqlite_stat1` is absent or another session matches the term.
+fn session_observations_source_and_predicate(
+    sql_params: &mut Vec<Value>,
+    fts_query: Option<String>,
+    cjk_query: Option<String>,
+    kinds: &[&'static str],
+) -> (String, String) {
+    let source = String::from("FROM observations INDEXED BY idx_observations_session");
+    let mut predicate = String::from(
+        " WHERE observations.session_id = ?1 \
+           AND observations.workspace_id = ?2 \
+           AND observations.project_id = ?3",
+    );
+    if let Some(q) = fts_query {
+        if let Some(cjk_query) = cjk_query {
+            predicate.push_str(
+                " AND ( \
+                    EXISTS ( \
+                        SELECT 1 FROM observations_fts \
+                        WHERE observations_fts.rowid = observations.rowid \
+                          AND observations_fts MATCH ?4 \
+                    ) OR EXISTS ( \
+                        SELECT 1 FROM observations_cjk_fts \
+                        WHERE observations_cjk_fts.rowid = observations.rowid \
+                          AND observations_cjk_fts MATCH ?5 \
+                    ) \
+                 )",
+            );
+            sql_params.push(Value::Text(q));
+            sql_params.push(Value::Text(cjk_query));
+        } else {
+            predicate.push_str(
+                " AND EXISTS ( \
+                    SELECT 1 FROM observations_fts \
+                    WHERE observations_fts.rowid = observations.rowid \
+                      AND observations_fts MATCH ? \
+                 )",
+            );
+            sql_params.push(Value::Text(q));
+        }
+    }
+    if !kinds.is_empty() {
+        predicate.push_str(" AND observations.kind IN (");
+        for (idx, kind) in kinds.iter().enumerate() {
+            if idx > 0 {
+                predicate.push_str(", ");
+            }
+            predicate.push('?');
+            sql_params.push(Value::Text((*kind).to_string()));
+        }
+        predicate.push(')');
+    }
+    (source, predicate)
+}
+
 impl ReaderPool {
     /// Fetch metadata only for page IDs already admitted by authorized retrieval.
     ///
@@ -6510,43 +6568,12 @@ impl ReaderPool {
             sql_params.push(Value::Blob(session_id.as_bytes().to_vec()));
             sql_params.push(Value::Blob(workspace_id.as_bytes().to_vec()));
             sql_params.push(Value::Blob(project_id.as_bytes().to_vec()));
-            let mut source = String::from("FROM observations");
-            let mut predicate = String::from(
-                " WHERE observations.session_id = ?1 \
-                   AND observations.workspace_id = ?2 \
-                   AND observations.project_id = ?3",
+            let (source, predicate) = session_observations_source_and_predicate(
+                &mut sql_params,
+                fts_query,
+                cjk_query,
+                &kinds,
             );
-            if let Some(q) = fts_query {
-                if let Some(cjk_query) = cjk_query {
-                    source.push_str(
-                        " JOIN ( \
-                            SELECT rowid FROM observations_fts WHERE observations_fts MATCH ?4 \
-                            UNION \
-                            SELECT rowid FROM observations_cjk_fts \
-                              WHERE observations_cjk_fts MATCH ?5 \
-                         ) AS matched_fts ON matched_fts.rowid = observations.rowid",
-                    );
-                    sql_params.push(Value::Text(q));
-                    sql_params.push(Value::Text(cjk_query));
-                } else {
-                    source.push_str(
-                        " JOIN observations_fts ON observations_fts.rowid = observations.rowid",
-                    );
-                    predicate.push_str(" AND observations_fts MATCH ?");
-                    sql_params.push(Value::Text(q));
-                }
-            }
-            if !kinds.is_empty() {
-                predicate.push_str(" AND observations.kind IN (");
-                for (idx, kind) in kinds.iter().enumerate() {
-                    if idx > 0 {
-                        predicate.push_str(", ");
-                    }
-                    predicate.push('?');
-                    sql_params.push(Value::Text((*kind).to_string()));
-                }
-                predicate.push(')');
-            }
 
             let total: i64 = tx.query_row(
                 &format!("SELECT COUNT(*) {source}{predicate}"),
@@ -21007,6 +21034,88 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn session_observation_search_plan_probes_session_index_through_correlated_exists() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+        let (ws, proj, sid) = (WorkspaceId::new(), ProjectId::new(), SessionId::new());
+        let cases = [
+            ("plain", "\"orchardtoken\"", None, Vec::new()),
+            ("plain-kinds", "\"orchardtoken\"", None, vec!["user-prompt"]),
+            ("cjk", "\"東京\"", Some("\"東京\""), Vec::new()),
+        ];
+        for (label, fts, cjk, kinds) in cases {
+            let mut params = vec![
+                rusqlite::types::Value::Blob(sid.as_bytes().to_vec()),
+                rusqlite::types::Value::Blob(ws.as_bytes().to_vec()),
+                rusqlite::types::Value::Blob(proj.as_bytes().to_vec()),
+            ];
+            let (source, predicate) = super::session_observations_source_and_predicate(
+                &mut params,
+                Some(fts.to_owned()),
+                cjk.map(str::to_owned),
+                &kinds,
+            );
+            for (suffix, sql, extra) in [
+                ("count", format!("SELECT COUNT(*) {source}{predicate}"), 0),
+                (
+                    "page",
+                    format!(
+                        "SELECT observations.id {source}{predicate} \
+                         ORDER BY observations.created_at ASC, observations.id ASC \
+                         LIMIT ? OFFSET ?"
+                    ),
+                    2,
+                ),
+            ] {
+                let mut bound = params.clone();
+                for _ in 0..extra {
+                    bound.push(rusqlite::types::Value::Integer(1));
+                }
+                let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+                let details = stmt
+                    .query_map(rusqlite::params_from_iter(bound.iter()), |row| {
+                        row.get::<_, String>(3)
+                    })
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                let plan = details.join("\n");
+                let correlated = details
+                    .iter()
+                    .filter(|detail| detail.contains("CORRELATED SCALAR SUBQUERY"))
+                    .count();
+                let exists_probes = details
+                    .iter()
+                    .filter(|detail| {
+                        detail.contains("EXISTS")
+                            && (detail.contains("observations_fts")
+                                || detail.contains("observations_cjk_fts"))
+                    })
+                    .count();
+                assert!(
+                    plan.contains("SEARCH observations USING INDEX idx_observations_session"),
+                    "{label} {suffix}: filter must walk the session index first:\n{plan}"
+                );
+                let required_probes = if label == "cjk" { 2 } else { 1 };
+                assert!(
+                    correlated >= required_probes || exists_probes >= required_probes,
+                    "{label} {suffix}: FTS must be probed per session row:\n{plan}"
+                );
+                assert!(
+                    !plan.contains("MERGE (UNION)") && !plan.contains("CO-ROUTINE"),
+                    "{label} {suffix}: FTS matches must not be unioned as the outer loop:\n{plan}"
+                );
+                assert!(
+                    !details.iter().any(|detail| detail == "SCAN observations"
+                        || detail.starts_with("SCAN observations ")),
+                    "{label} {suffix}: plan scans the observations table:\n{plan}"
+                );
             }
         }
     }

@@ -13,6 +13,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed session observation search scanning every matching observation across
+  all scopes before filtering by session, which made a small session page take
+  tens of milliseconds on a large store. FTS terms are now probed per session
+  row through the session index. (#3462)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.

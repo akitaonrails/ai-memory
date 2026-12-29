@@ -826,3 +826,71 @@ async fn consolidation_queue_counts_states_and_bounds_times() {
         }
     );
 }
+
+#[tokio::test]
+async fn search_matches_stay_in_scope_when_other_scopes_share_the_cjk_term() {
+    use ai_memory_core::{NewObservation, Sanitized, Sanitizer};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (ws, proj_a) = super::scope(&store, "scope-test", "a").await;
+    let (_, proj_b) = super::scope(&store, "scope-test", "b").await;
+    let target = super::session(&store, ws, proj_a).await;
+    let sibling = super::session(&store, ws, proj_a).await;
+    let foreign = super::session(&store, ws, proj_b).await;
+    let sanitizer = Sanitizer::builtin();
+    let rows = [
+        (proj_a, target, "target orchardtoken 東京", NOW + 1),
+        (proj_a, target, "target orchardtoken", NOW + 2),
+        (proj_a, target, "target 大阪", NOW + 3),
+        (proj_a, sibling, "sibling orchardtoken 東京", NOW + 4),
+        (proj_b, foreign, "foreign orchardtoken 東京", NOW + 5),
+        (proj_b, target, "crossed orchardtoken 東京", NOW + 6),
+    ];
+    let mut ids = Vec::new();
+    for (project_id, session_id, body, occurred_at) in rows {
+        let obs = Sanitized::new(
+            NewObservation {
+                workspace_id: ws,
+                project_id,
+                session_id,
+                occurred_at: Some(occurred_at),
+                kind: ObservationKind::UserPrompt,
+                title: "probe".into(),
+                body: body.into(),
+                extension: None,
+                source_event: None,
+                importance: 5,
+                file_path: None,
+                trust_class: None,
+            },
+            &sanitizer,
+        );
+        ids.push(store.writer.insert_observation(obs).await.unwrap());
+    }
+    for (term, expected) in [
+        ("東京", vec![0usize]),
+        ("orchardtoken", vec![0, 1]),
+        ("大阪", vec![2]),
+        ("absenttokenzz", vec![]),
+    ] {
+        let result = store
+            .reader
+            .session_observations_scoped(
+                ws,
+                proj_a,
+                target,
+                ObservationPage {
+                    query: Some(term.into()),
+                    ..page(50)
+                },
+            )
+            .await
+            .unwrap();
+        let got: Vec<_> = result.records.iter().map(|record| record.id).collect();
+        let want: Vec<_> = expected.iter().map(|index| ids[*index]).collect();
+        assert_eq!(got, want, "{term}");
+        assert_eq!(result.total, expected.len() as u64, "{term}");
+        assert_eq!(result.elided_other_scope, 1, "{term}");
+    }
+}
