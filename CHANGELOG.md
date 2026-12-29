@@ -31,6 +31,10 @@ version in [`docs/changelog/`](docs/changelog/):
   checkout's saved binding, and explains why that requires a reachable
   server. (#3349)
 
+- Fixed `ai-memory-importer agentmemory-vault` turning Obsidian table links
+  such as `[[beta\|Beta]]` into plain text. A rerun repairs the links on
+  unchanged pages imported by earlier versions. (#3204, #2748)
+
 ## [3.8.5] - 2026-12-27
 
 ### Fixed
