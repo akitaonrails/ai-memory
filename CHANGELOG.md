@@ -31,9 +31,9 @@ version in [`docs/changelog/`](docs/changelog/):
   checkout's saved binding, and explains why that requires a reachable
   server. (#3349)
 
-- Fixed Codex token counts when a rollout contains a usage record with
-  no numeric counters. An empty record could make the next response
-  count earlier tokens again or hide the last measured session total. (#3377)
+- Fixed Codex token counts when a rollout has no numeric `input_tokens`
+  in a usage record. Even a record with an output count could make the next
+  response count earlier input again or hide the last session total. (#3377)
 
 ## [3.8.5] - 2026-12-27
 

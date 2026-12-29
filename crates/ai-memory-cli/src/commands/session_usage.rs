@@ -614,8 +614,8 @@ pub fn extract_codex_usage(transcript_path: &Path) -> Option<SessionUsage> {
     None
 }
 
-// A missing measurement must not reset the live delta baseline or mask
-// the last cumulative total. An explicit numeric zero is still a reading.
+// Codex includes cached tokens in input_tokens. An output-only record
+// cannot establish the input baseline or its cached split. Zero is valid.
 fn codex_counters<'a>(
     record: &'a serde_json::Value,
     paths: [&str; 2],
@@ -624,14 +624,9 @@ fn codex_counters<'a>(
         .into_iter()
         .filter_map(|path| record.pointer(path))
         .find(|usage| {
-            [
-                "input_tokens",
-                "cached_input_tokens",
-                "output_tokens",
-                "cache_write_input_tokens",
-            ]
-            .into_iter()
-            .any(|key| usage.get(key).is_some_and(serde_json::Value::is_u64))
+            usage
+                .get("input_tokens")
+                .is_some_and(serde_json::Value::is_u64)
         })
 }
 
@@ -1194,9 +1189,15 @@ mod tests {
     }
 
     #[test]
-    fn codex_empty_checkpoints_do_not_reset_live_deltas_or_hide_the_last_total() {
+    fn codex_missing_input_does_not_reset_live_deltas_or_hide_the_last_total() {
         use serde_json::json;
-        for empty in [json!(null), json!({}), json!({"input_tokens": "unknown"})] {
+        for empty in [
+            json!(null),
+            json!({}),
+            json!({"input_tokens": "unknown"}),
+            json!({"output_tokens": 12}),
+            json!({"input_tokens": null, "cached_input_tokens": 20, "output_tokens": 12}),
+        ] {
             let tmp = tempfile::tempdir().unwrap();
             let path = tmp.path().join("rollout.jsonl");
             let modern = json!({"type":"event_msg","payload":{
@@ -1236,28 +1237,34 @@ mod tests {
     }
 
     #[test]
-    fn codex_null_last_usage_uses_the_delta_and_numeric_zero_is_a_checkpoint() {
+    fn codex_partial_last_usage_uses_the_delta_and_numeric_zero_is_a_checkpoint() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("rollout.jsonl");
-        let record = serde_json::json!({"type":"event_msg","payload":{"type":"token_count","info":{
-            "total_token_usage":{"input_tokens":150,"cached_input_tokens":30},
-            "last_token_usage":null
-        }}});
-        std::fs::write(
-            &path,
-            format!("{}\n{record}\n", codex_record(100, 0, 0, 20)),
-        )
-        .unwrap();
-        let batch = extract_live_calls(
-            &path,
-            ai_memory_core::AgentKind::Codex,
-            tmp.path(),
-            "fixture",
-        )
-        .unwrap();
-        assert_eq!(batch.calls.len(), 2);
-        assert_eq!(batch.calls[1].input_tokens, 40);
-        assert_eq!(batch.calls[1].cache_read_tokens, 10);
+        for last in [
+            serde_json::Value::Null,
+            serde_json::json!({"output_tokens": 5}),
+        ] {
+            let record = serde_json::json!({"type":"event_msg","payload":{"type":"token_count","info":{
+                "total_token_usage":{"input_tokens":150,"cached_input_tokens":30,"output_tokens":5},
+                "last_token_usage":last
+            }}});
+            std::fs::write(
+                &path,
+                format!("{}\n{record}\n", codex_record(100, 0, 0, 20)),
+            )
+            .unwrap();
+            let batch = extract_live_calls(
+                &path,
+                ai_memory_core::AgentKind::Codex,
+                tmp.path(),
+                "fixture",
+            )
+            .unwrap();
+            assert_eq!(batch.calls.len(), 2);
+            assert_eq!(batch.calls[1].input_tokens, 40);
+            assert_eq!(batch.calls[1].cache_read_tokens, 10);
+            assert_eq!(batch.calls[1].output_tokens, 5);
+        }
         std::fs::write(&path, codex_record(0, 0, 0, 0)).unwrap();
         assert_eq!(extract_codex_usage(&path).unwrap().input_tokens, 0);
     }
