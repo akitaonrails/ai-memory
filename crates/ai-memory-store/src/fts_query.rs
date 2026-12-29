@@ -920,7 +920,7 @@ mod tests {
         super::prepare_fts5_query(raw, &FtsStopwords::default())
     }
 
-    /// Spaces on either side of a group delimiter must preserve its scope.
+    /// `NOT(beta)` is valid FTS5, so it has to exclude like `NOT (beta)` does.
     #[test]
     fn operators_touching_a_parenthesis_keep_their_meaning() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
