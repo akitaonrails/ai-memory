@@ -28,7 +28,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed the TypeScript SDK's `api.handoffs` repeating the first page or
   returning handoffs from other sessions when callers reused MCP options.
-  It now rejects `after` and `acceptedBySession` before sending a request. (#2733)
+  It now rejects `after` and `acceptedBySession` before sending a request. (#3458)
 
 - Clarified failed launch probes for projects selected by ID. The error now
   names the project ID, says whether it came from `--project-id` or the
