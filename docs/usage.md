@@ -1277,7 +1277,9 @@ Responses are deduplicated by their native identity, so a partial update raises
 the stored counters instead of adding the same response again. Fresh input
 excludes cache reads. Search, signal filtering and recent ordering query all
 captured responses before fifty-row pages are selected. Page links keep those
-filters, and search results and totals stay separate. Responses link to their
+filters, and search results and totals stay separate. When you use Back or
+Forward between project tabs, the response filters and results follow the
+search and page in the restored URL. Responses link to their
 session and show model, input, output, cache and total tokens. The panel flags
 contexts of at least 100,000 tokens, outputs of at least 20,000 tokens, and
 responses above three times the project's captured-response average once five

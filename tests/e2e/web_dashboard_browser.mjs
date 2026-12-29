@@ -487,6 +487,20 @@ async function main() {
       await tab('agents');await tab('tokens');
       await cdp.reload();assert.equal(await cdp.evaluate('document.querySelectorAll("[data-call-row]").length'),7);
       assert.equal(await cdp.evaluate('document.getElementById("call-sort").value'),'recent');
+      // Two visits to the same tab can have different searches in browser history.
+      await tab('agents');await tab('tokens');
+      await cdp.evaluate(`document.getElementById('call-filter').value='unique-tiny-model';document.getElementById('call-sort').value='tokens';document.getElementById('call-query').requestSubmit()`);
+      await until(()=>cdp.evaluate('document.querySelectorAll("[data-call-row]").length===1'),'The new search did not reset pagination');
+      await cdp.evaluate('history.go(-2)');
+      await until(()=>cdp.evaluate('new URL(location.href).searchParams.get("calls_offset")==="50"&&!document.getElementById("call-query").hasAttribute("aria-busy")'),'Back did not restore the second page URL');
+      assert.equal(await cdp.evaluate('document.querySelectorAll("[data-call-row]").length'),7,'Back showed the wrong response page');
+      assert.equal(await cdp.evaluate('document.getElementById("call-filter").value'),'','Back kept the newer response filter');
+      assert.equal(await cdp.evaluate('document.getElementById("call-sort").value'),'recent');
+      await cdp.evaluate('history.go(2)');
+      await until(()=>cdp.evaluate('new URL(location.href).searchParams.get("calls_q")==="unique-tiny-model"&&!document.getElementById("call-query").hasAttribute("aria-busy")'),'Forward did not restore the search URL');
+      assert.equal(await cdp.evaluate('document.querySelectorAll("[data-call-row]").length'),1,'Forward showed the wrong response page');
+      assert.equal(await cdp.evaluate('document.getElementById("call-filter").value'),'unique-tiny-model','Forward lost the newer response filter');
+      assert.equal(await cdp.evaluate('document.getElementById("call-sort").value'),'tokens');
       await cdp.goto(href+'/s/'+sid+'?limit=1&calls_q=unique-tiny-model','#token-usage');
       assert.equal(await cdp.evaluate('document.querySelectorAll("[data-call-row]").length'),1);
       assert(await cdp.evaluate('document.querySelector("[data-call-row]").textContent.includes("tiny-newest")'));
