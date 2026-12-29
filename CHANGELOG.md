@@ -21,7 +21,7 @@ version in [`docs/changelog/`](docs/changelog/):
   stay as written. (#3279, #3351)
 
 - Fixed slow `ai-memory-relay flush` failures on large batches. The relay
-  now records a batch error in one SQLite commit instead of up to 256.
+  now records a batch error in one SQLite commit instead of up to 256. (#3449)
 
 - Refused Vertex AI credentials files whose `token_uri` points at a plain
   `http` host off loopback. The token exchange used to POST the refresh
