@@ -458,6 +458,58 @@ fn an_unauthenticated_rejection_keeps_everything_pending() {
 }
 
 #[test]
+fn a_batch_failure_updates_all_sent_items_or_none() {
+    let root = fixture("batch-failure");
+    let server = stub(vec![
+        Reply::Json(500, "{}".into()),
+        Reply::Json(500, "{}".into()),
+    ]);
+    let dir = bind(&root, &server.url());
+    enqueue(
+        &dir,
+        &root,
+        "in.json",
+        serde_json::json!([
+            event("e-1", "codex", "session-start", "s-1"),
+            event("e-2", "codex", "session-start", "s-2"),
+            event("e-3", "codex", "session-end", "s-2"),
+        ]),
+    )
+    .unwrap();
+
+    let db = rusqlite::Connection::open(dir.join(fsguard::DB_FILE)).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER interrupt_failure BEFORE UPDATE OF last_error ON pending
+         WHEN NEW.event_id = 'e-2'
+         BEGIN SELECT RAISE(ABORT, 'injected update failure'); END;",
+    )
+    .unwrap();
+    let counts = || {
+        db.query_row(
+            "SELECT COUNT(*), SUM(attempts), COUNT(last_error) FROM pending",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    let error = relay::flush(&dir, &FlushOptions::default()).unwrap_err();
+    assert!(error.to_string().contains("injected update failure"));
+    // Stamping the two heads before sending stays durable even when
+    // recording the failure after the request has to roll back.
+    assert_eq!(counts(), (3, 2, 0));
+
+    db.execute_batch("DROP TRIGGER interrupt_failure").unwrap();
+    assert_eq!(flush(&dir).exit_code(), 2);
+    assert_eq!(counts(), (3, 4, 2));
+}
+
+#[test]
 fn a_body_bearing_status_that_is_not_200_or_429_is_never_parsed_as_an_ack() {
     // A 413 whose body happens to be a well-formed ack must still release
     // nothing: only 200 and 429 carry a meaningful acknowledgement.
