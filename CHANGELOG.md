@@ -32,7 +32,7 @@ version in [`docs/changelog/`](docs/changelog/):
   server. (#3349)
 
 - Fixed `bootstrap --resume` repeating completed work when the file system
-  listed unchanged docs or Rust modules in a different order. (#621)
+  listed unchanged docs or Rust modules in a different order. (#3468)
 
 ## [3.8.5] - 2026-12-27
 
