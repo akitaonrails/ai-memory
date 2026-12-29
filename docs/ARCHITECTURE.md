@@ -1638,7 +1638,8 @@ enabled = false                  # true: skip low-information session pages from
                                  # never delete); zero-LLM. false = no filtering.
 # min_chars = 16                 # near-empty floor (non-whitespace chars)
 # min_entropy_bits_per_char = 2.0
-# max_repetition_ratio = 0.7     # 1 - distinct/total tokens above this ⇒ skip
+# max_repetition_ratio = 0.7     # 1 - distinct/total tokens above this ⇒ skip,
+                                 # if the text has fewer than 32 distinct tokens
 # repetition_min_tokens = 6      # repetition check applies only above this
 
 [retrieval]                       # ranking signals; observation_stream and tool_result_weight are on by default
