@@ -31,6 +31,10 @@ version in [`docs/changelog/`](docs/changelog/):
   checkout's saved binding, and explains why that requires a reachable
   server. (#3349)
 
+- Documented how to count session pages with missing vectors per question
+  in a retained retrieval benchmark, even when the query's vector stream
+  ran. (#1854)
+
 ## [3.8.5] - 2026-12-27
 
 ### Fixed
