@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed `backup-agents` archiving the same file twice when both scopes
   found it. Running the backup from the home directory could produce
-  an archive that `restore-agents` refused there. (#2472, #3334)
+  an archive that `restore-agents` refused there. (#3452)
 
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
