@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed the TypeScript SDK's `pages.write` silently ignoring a non-boolean
   `createOnly` value. Passing `"true"` could overwrite an existing page.
-  The SDK now raises `ArgumentError` before sending a request. (#2298)
+  The SDK now raises `ArgumentError` before sending a request. (#3448)
 
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker

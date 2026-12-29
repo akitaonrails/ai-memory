@@ -62,7 +62,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Rejected non-boolean `createOnly` values in `pages.write` before sending
   a request. A string such as `"true"` could let a write replace an existing
-  page. (#2298)
+  page. (#3448)
 
 - `pages.update` now refuses to drop a relation name or a source-file key
   that a write cannot carry, such as `depends_on` or a `lines` range. It
