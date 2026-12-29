@@ -363,6 +363,9 @@ export class PagesNamespace {
     const scope = this.#core.scope(a.scope, where);
     requireText(a.path, "path", where);
     if (typeof a.body !== "string") throw new ArgumentError(`${where}: body must be a string`);
+    if (a.createOnly !== undefined && typeof a.createOnly !== "boolean") {
+      throw new ArgumentError(`${where}: createOnly must be a boolean`);
+    }
     if (a.expectedPageId !== undefined && a.createOnly === true) {
       throw new ArgumentError(`${where}: expectedPageId and createOnly cannot be combined`);
     }

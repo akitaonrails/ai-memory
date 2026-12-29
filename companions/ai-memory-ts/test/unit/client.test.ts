@@ -190,6 +190,19 @@ describe("pages", () => {
     assert.equal(server.requests.length, before);
   });
 
+  it("write rejects a non-boolean createOnly before sending any request", async () => {
+    const { server, memory } = setup();
+    server.tools.set("memory_write_page", () => payloads.write);
+    const page = { path: "notes/a.md", body: "replacement" };
+    for (const createOnly of ["true", 1, null]) {
+      await assert.rejects(memory.pages.write({ ...page, createOnly } as never), ArgumentError);
+    }
+    assert.equal(server.requests.length, 0);
+
+    await memory.pages.write({ ...page, createOnly: false });
+    assert.deepEqual(server.lastArgs(), { ...SCOPE, ...page });
+  });
+
   it("write surfaces a precondition failure with both ids", async () => {
     const { server, memory } = setup();
     server.tools.set(

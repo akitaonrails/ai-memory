@@ -101,6 +101,8 @@ await memory.pages.write({ path: page.path, body: newBody, expectedPageId: page.
 If the page changed in between, the server writes nothing and the SDK raises
 `PreconditionFailedError` with `expectedPageId` and `currentPageId`. Re-read
 and decide. `createOnly: true` writes only when no page exists at the path.
+Pass a boolean for `createOnly`. A string such as `"true"` raises
+`ArgumentError` before the SDK sends a request.
 `pages.delete({ path, expectedPageId })` deletes only the version you read.
 [`examples/conditional-update.ts`](../examples/conditional-update.ts) shows a
 bounded retry loop.

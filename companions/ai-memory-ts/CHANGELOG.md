@@ -60,6 +60,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Rejected non-boolean `createOnly` values in `pages.write` before sending
+  a request. A string such as `"true"` could let a write replace an existing
+  page. (#2298)
+
 - `pages.update` now refuses to drop a relation name or a source-file key
   that a write cannot carry, such as `depends_on` or a `lines` range. It
   raises `ProtocolError` unless the change replaces or clears the field. (#3328)
