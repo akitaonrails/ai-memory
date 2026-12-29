@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use crate::ack::{self, BatchAck};
+use crate::ack;
 use crate::fsguard;
 use crate::http::{self, BatchItem, Sender, Token};
 use crate::identity::{self, InputEvent, MAX_BATCH_ITEMS, ValidEvent};
@@ -417,7 +417,7 @@ fn flush_locked(dir: &Path, options: &FlushOptions) -> Result<Report> {
             break;
         }
 
-        let parsed: BatchAck = match serde_json::from_slice(&delivery.body) {
+        let parsed = match ack::parse(&delivery.body) {
             Ok(parsed) => parsed,
             Err(_) => {
                 for item in &batch.items {

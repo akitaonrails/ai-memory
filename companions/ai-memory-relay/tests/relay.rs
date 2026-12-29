@@ -2390,8 +2390,14 @@ fn sparse_drop_ack_dequeues_and_records_outcomes() {
 }
 
 #[test]
-fn malformed_results_keep_every_item_pending() {
+fn malformed_acks_keep_every_item_pending() {
     let cases = [
+        // Serde can decode structs positionally. Neither array names the
+        // fields the relay needs before it can release a queued event.
+        r#"[2]"#,
+        r#"{"accepted":2,"results":[{"index":0,"outcome":"stored"},[1,"replayed"]]}"#,
+        r#"{"accepted":0,"accepted":2}"#,
+        r#"{"accepted":1,"results":[{"index":1,"index":0,"outcome":"stored"}]}"#,
         r#"{"accepted":2,"results":[]}"#,
         r#"{"accepted":2,"results":null}"#,
         r#"{"accepted":2,"results":[{"index":0,"outcome":"stored"},{"index":1}]}"#,
@@ -2434,7 +2440,7 @@ fn malformed_results_keep_every_item_pending() {
 fn old_server_and_future_outcome_strings_are_unknown() {
     for body in [
         r#"{"accepted":1}"#,
-        r#"{"accepted":1,"results":[{"index":0,"outcome":"future_outcome"}]}"#,
+        r#"{"accepted":1,"results":[{"index":0,"outcome":"future_outcome","extra":1}],"future":true}"#,
     ] {
         let root = fixture("unknown-outcome");
         let server = stub(vec![Reply::Json(200, body.into())]);
