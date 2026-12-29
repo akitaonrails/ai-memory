@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed `workstream-search` dropping words such as `title:` inside quoted
   phrases. Searching for `"title: release notes"` used to match events
-  containing only `release notes`. (#1406, #2278)
+  containing only `release notes`. (#3446)
 
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
