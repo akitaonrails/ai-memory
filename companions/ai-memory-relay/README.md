@@ -109,6 +109,11 @@ digest is also compared with the one those rules give the new input. Reusing
 that identity with different content rejects the entire input array. Two equal
 bodies with different event IDs remain separate events.
 
+If the connection drops while reading an HTTP 200 acknowledgment, the relay
+retries the same batch and keys up to twice within the existing time limits.
+A complete but malformed acknowledgment stops the flush. A 429 still stops
+the flush even if its body is cut short.
+
 Only the oldest pending event from each session enters a batch. The next event
 for that session is eligible after acknowledgement. This keeps `session-end`
 behind earlier events while allowing other sessions to proceed. Order is the

@@ -101,6 +101,8 @@ fn pending_count(dir: &Path) -> i64 {
 enum Reply {
     /// Status plus a JSON body.
     Json(u16, String),
+    /// Send a valid JSON prefix, then disconnect before the HTTP body ends.
+    Truncated(u16),
     /// `200 {"accepted": <however many items arrived>}`. Used where the test is
     /// about batching, not about a specific ack shape.
     AcceptAll,
@@ -179,6 +181,14 @@ fn stub(replies: Vec<Reply>) -> Stub {
             }
             match reply {
                 Reply::Json(status, payload) => respond(&mut socket, status, &payload),
+                Reply::Truncated(status) => {
+                    let body = r#"{"accepted":1}"#;
+                    let _ = write!(
+                        socket,
+                        "HTTP/1.1 {status} Status\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len() + 1
+                    );
+                }
                 Reply::AcceptAll => {
                     respond(&mut socket, 200, &format!(r#"{{"accepted":{items}}}"#))
                 }
@@ -396,6 +406,40 @@ fn a_lost_response_keeps_the_batch_and_retries_the_same_ingest_key() {
         sent.windows(2).all(|pair| pair[0] == pair[1]),
         "the retry must carry the identical ingest key: {sent:?}"
     );
+}
+
+#[test]
+fn a_lost_ack_body_retries_only_on_http_200() {
+    for (case, reply, retry) in [
+        ("short-200", Reply::Truncated(200), true),
+        ("short-429", Reply::Truncated(429), false),
+        ("short-500", Reply::Truncated(500), false),
+        ("bad-json", Reply::Json(200, "{".into()), false),
+    ] {
+        let root = fixture(case);
+        let server = stub(vec![reply, Reply::AcceptAll]);
+        let dir = bind(&root, &server.url());
+        enqueue(
+            &dir,
+            &root,
+            "in.json",
+            serde_json::json!([event("e-1", "codex", "session-start", "s-1")]),
+        )
+        .unwrap();
+
+        let mut report = flush(&dir);
+        if !retry {
+            assert_eq!(report.exit_code(), 2, "{case}: {report:?}");
+            assert_eq!(server.bodies().len(), 1, "{case}");
+            assert_eq!(pending_count(&dir), 1, "{case}");
+            report = flush(&dir);
+        }
+        assert_eq!(report.exit_code(), 0, "{case}: {report:?}");
+        assert_eq!(pending_count(&dir), 0, "{case}");
+        let sent = server.bodies();
+        assert_eq!(sent.len(), 2, "{case}");
+        assert_eq!(sent[0], sent[1], "{case}");
+    }
 }
 
 #[test]
