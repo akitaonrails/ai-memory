@@ -13,6 +13,17 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added `[run] jail_bearer_token_file` to configure a dedicated
+  least-privilege bearer token file (for example an `aim_` API key) that
+  `ai-memory run` injects as `AI_MEMORY_AUTH_TOKEN` when re-execing inside
+  `ai-jail` (explicit `--jail` or an accepted `--yolo` jail offer), removing
+  the need for a shell wrapper while keeping `[auth].bearer_token_file` for
+  admin commands and unjailed sessions. Relative paths resolve against the data
+  dir like `[auth].bearer_token_file`. Explicit `AI_MEMORY_AUTH_TOKEN` always
+  wins, `AI_MEMORY_SERVER_URL` from the environment disables it so the key is
+  never sent to another server, and launches fail closed if the file is
+  missing/blank, points to `[auth].bearer_token_file`, or holds the same
+  secret as `[auth]`.
 - Added `[run] launch_probe_timeout_ms` (env
   `AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS`) to set how long a managed launch
   waits for the server's `/healthz` answer. The default stays 2000 ms; 100 to

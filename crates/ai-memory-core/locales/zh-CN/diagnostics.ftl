@@ -552,7 +552,10 @@ diag-enable-in-the-jail-enter-as-marked = 在沙箱中启用（Enter = 按当前
 diag-waiting-for-the-ai-jail-checklist = 等待 ai-jail 核对清单时出错
 diag-reading-the-ai-jail-checklist-from-stdin = 从 stdin 读取 ai-jail 核对清单时出错
 diag-resolving-the-current-executable-for-the-ai = 为在 ai-jail 中重新执行解析当前可执行文件时出错
-diag-jail-cannot-forward-the-server-bearer-loaded = --jail 无法将从配置加载的服务器 bearer 转发到受管 harness；请为此次启动使用最小权限的 AI_MEMORY_AUTH_TOKEN，或不使用 --jail 运行
+diag-jail-cannot-forward-the-server-bearer-loaded = --jail 无法将从配置加载的服务器 bearer 转发到受管 harness；请配置 [run].jail_bearer_token_file，为此次启动传递最小权限的 AI_MEMORY_AUTH_TOKEN，或不使用 --jail 运行
+diag-jail-bearer-token-file-same-file = [run].jail_bearer_token_file（{ $path }）不能指向与 [auth].bearer_token_file 相同的文件；请为 --jail 使用单独的最小权限令牌（例如 aim_ API 密钥）
+diag-jail-bearer-token-file-missing = [run].jail_bearer_token_file（{ $path }）缺失、不可读或为空；请修复该文件、设置 AI_MEMORY_AUTH_TOKEN，或不使用 --jail 运行
+diag-jail-bearer-token-file-same-bearer = [run].jail_bearer_token_file（{ $path }）包含与 [auth] 相同的 bearer；请为 --jail 使用单独的最小权限令牌（例如 aim_ API 密钥）
 diag-re-executing-under = 在 { $value0 } 下重新执行时出错
 diag-spawning = 启动进程 { $value0 } 时出错
 diag-reading-native-session = 读取原生会话 { $linked } 时出错

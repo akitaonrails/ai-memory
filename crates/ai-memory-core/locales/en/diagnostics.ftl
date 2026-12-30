@@ -544,7 +544,10 @@ diag-enable-in-the-jail-enter-as-marked = Enable in the jail (Enter = as marked;
 diag-waiting-for-the-ai-jail-checklist = waiting for the ai-jail checklist
 diag-reading-the-ai-jail-checklist-from-stdin = reading the ai-jail checklist from stdin
 diag-resolving-the-current-executable-for-the-ai = resolving the current executable for the ai-jail re-exec
-diag-jail-cannot-forward-the-server-bearer-loaded = --jail cannot forward the server bearer loaded from config into the managed harness; use a least-privilege AI_MEMORY_AUTH_TOKEN for this launch, or run without --jail
+diag-jail-cannot-forward-the-server-bearer-loaded = --jail cannot forward the server bearer loaded from config into the managed harness; configure [run].jail_bearer_token_file, pass a least-privilege AI_MEMORY_AUTH_TOKEN for this launch, or run without --jail
+diag-jail-bearer-token-file-same-file = [run].jail_bearer_token_file ({ $path }) must not point to the same file as [auth].bearer_token_file; use a separate least-privilege token (such as an aim_ API key) for --jail
+diag-jail-bearer-token-file-missing = [run].jail_bearer_token_file ({ $path }) is missing, unreadable, or empty; fix the file, set AI_MEMORY_AUTH_TOKEN, or run without --jail
+diag-jail-bearer-token-file-same-bearer = [run].jail_bearer_token_file ({ $path }) holds the same bearer as [auth]; use a separate least-privilege token (such as an aim_ API key) for --jail
 diag-re-executing-under = re-executing under { $value0 }
 diag-spawning = spawning { $value0 }
 diag-reading-native-session = reading native session { $linked }
