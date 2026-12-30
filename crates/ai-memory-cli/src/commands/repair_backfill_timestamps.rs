@@ -153,10 +153,8 @@ fn format_us(us: i64) -> String {
 }
 
 /// Build one candidate per local session with a readable transcript
-/// timestamp. `session_dir` is resolved once per harness (it only depends on
-/// the harness, not the session), not once per session, and from the store
-/// `backfill` imported the session from, with `env` the environment
-/// `Config::load` captured.
+/// timestamp. Resolve the store once per harness with the same home and
+/// checkout roots used by discovery, including Qwen Code's settings.
 async fn build_candidates(
     home: &Path,
     cwd: &Path,
