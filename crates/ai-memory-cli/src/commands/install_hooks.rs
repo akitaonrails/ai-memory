@@ -6371,7 +6371,7 @@ function gitRepoProject(cwd: string): string | undefined {
 fn add_hook_spooling(source: String) -> Result<String> {
     const FETCH_BLOCK: &str = r#"      try {
         await fetch(item.url, {
-          proxy: false,
+          ...fetchProxyOption(item.url),
           method: "POST",
           headers: { "Content-Type": "application/json", ...authHeaders() },
           body: JSON.stringify(item.payload),
@@ -6382,7 +6382,7 @@ fn add_hook_spooling(source: String) -> Result<String> {
       }"#;
     const FETCH_REPLACEMENT: &str = r#"      try {
         const resp = await fetch(item.url, {
-          proxy: false,
+          ...fetchProxyOption(item.url),
           redirect: "error",
           method: "POST",
           headers: { "Content-Type": "application/json", ...authHeaders() },
@@ -6558,7 +6558,7 @@ async function drainHookQueue(): Promise<void> {{
       if (!item) break;
       try {{
         await fetch(item.url, {{
-          proxy: false,
+          ...fetchProxyOption(item.url),
           method: "POST",
           headers: {{ "Content-Type": "application/json", ...authHeaders() }},
           body: JSON.stringify(item.payload),
@@ -6827,7 +6827,7 @@ async function fetchHandoff(cwd: string, id: string | undefined): Promise<string
     // The body goes into the system prompt, so a redirect is refused: a
     // gateway's login page must never arrive as the handoff.
     const response = await fetch(url, {{
-      proxy: false,
+      ...fetchProxyOption(url),
       redirect: "error",
       headers: authHeaders(),
       signal: timeoutSignal(1000),
@@ -6869,7 +6869,7 @@ async function fetchRecap(cwd: string, id: string, anchor = false): Promise<stri
   if (!applyMarkerParams(url, cwd)) return undefined;
   try {{
     const response = await fetch(url, {{
-      proxy: false,
+      ...fetchProxyOption(url),
       redirect: "error",
       headers: authHeaders(),
       signal: timeoutSignal(1000),
@@ -7832,7 +7832,7 @@ async function mcpRpc(method: string, params?: unknown, ctx?: any, signal?: Abor
   // Like the hook client, the bridge never follows a redirect: a 307 or 308
   // would replay the request body and session headers to the redirect target.
   const response = await fetch(MCP_SERVER, {
-    proxy: false,
+    ...fetchProxyOption(MCP_SERVER),
     redirect: "error",
     method: "POST",
     headers: mcpHeaders(ctx),
@@ -7848,7 +7848,7 @@ async function mcpRpc(method: string, params?: unknown, ctx?: any, signal?: Abor
 
 async function mcpNotify(method: string, params?: unknown, ctx?: any, signal?: AbortSignal): Promise<void> {
   const response = await fetch(MCP_SERVER, {
-    proxy: false,
+    ...fetchProxyOption(MCP_SERVER),
     redirect: "error",
     method: "POST",
     headers: mcpHeaders(ctx),
@@ -8050,7 +8050,7 @@ async function drainHookQueue(): Promise<void> {{
       if (!item) break;
       try {{
         await fetch(item.url, {{
-          proxy: false,
+          ...fetchProxyOption(item.url),
           method: "POST",
           headers: {{ "Content-Type": "application/json", ...authHeaders() }},
           body: JSON.stringify(item.payload),
@@ -8233,7 +8233,7 @@ async function fetchHandoff(cwd: string, id: string | undefined): Promise<string
     // The body becomes the agent's context, so a redirect is refused: a
     // gateway's login page must never arrive as the handoff.
     const response = await fetch(url, {{
-      proxy: false,
+      ...fetchProxyOption(url),
       redirect: "error",
       headers: authHeaders(),
       signal: timeoutSignal(1000),

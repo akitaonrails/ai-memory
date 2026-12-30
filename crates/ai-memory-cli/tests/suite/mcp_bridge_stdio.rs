@@ -413,6 +413,126 @@ async fn a_proxy_in_the_environment_is_not_used_for_the_server() {
     server.abort();
 }
 
+/// A non-loopback server (LAN, Tailscale, public) routes through the
+/// environment HTTP proxy when configured, so `ai-memory run --jail` can keep
+/// the network filtered (`--request-file` with `private_host`) instead of
+/// falling back to unrestricted `--network`. `memory.remote.invalid` has no
+/// direct route or DNS record, so both `wait_for_server` and the upstream HTTP
+/// transport must honor `HTTP_PROXY`.
+#[tokio::test]
+async fn a_proxy_in_the_environment_is_used_for_a_remote_server() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (upstream_url, server) = upstream().await;
+    let upstream_addr = upstream_url
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap()
+        .to_owned();
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!("http://{}", proxy_listener.local_addr().unwrap());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = hits.clone();
+    // Minimal HTTP forward proxy: rewrites the absolute-form request target to
+    // origin-form and pipes the connection to the local mock MCP server.
+    let proxy = tokio::spawn(async move {
+        while let Ok((mut client, _)) = proxy_listener.accept().await {
+            let hits_bg = hits_bg.clone();
+            let upstream_addr = upstream_addr.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                let mut buf = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                let header_end = loop {
+                    let n = match client.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let first_line_end = buf.windows(2).position(|w| w == b"\r\n").unwrap_or(0);
+                let first_line = String::from_utf8_lossy(&buf[..first_line_end]);
+                let mut parts = first_line.splitn(3, ' ');
+                let (Some(method), Some(target), Some(version)) =
+                    (parts.next(), parts.next(), parts.next())
+                else {
+                    return;
+                };
+                let origin_target = target
+                    .strip_prefix("http://memory.remote.invalid:49374")
+                    .unwrap_or(target);
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let Ok(mut backend) = tokio::net::TcpStream::connect(&upstream_addr).await else {
+                    return;
+                };
+                let rewritten = format!("{method} {origin_target} {version}");
+                let headers = String::from_utf8_lossy(&buf[first_line_end..header_end]).replace(
+                    "host: memory.remote.invalid:49374",
+                    &format!("host: {upstream_addr}"),
+                );
+                let _ = backend.write_all(rewritten.as_bytes()).await;
+                let _ = backend.write_all(headers.as_bytes()).await;
+                let _ = backend.write_all(&buf[header_end..]).await;
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut backend).await;
+            });
+        }
+    });
+
+    let home = tempfile::tempdir().unwrap();
+    let mut child = spawn_bridge(
+        "http://memory.remote.invalid:49374/mcp",
+        home.path(),
+        &[
+            ("HTTP_PROXY", &proxy_url),
+            ("http_proxy", &proxy_url),
+            ("NO_PROXY", ""),
+            ("no_proxy", ""),
+        ],
+    );
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+
+    send(
+        &mut stdin,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+               "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                          "clientInfo": {"name": "remote-proxy-e2e", "version": "0"}}}),
+    )
+    .await;
+    let init = reply(&mut stdout, json!(1)).await;
+    assert!(init.get("result").is_some(), "{init}");
+    send(
+        &mut stdin,
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+    )
+    .await;
+    send(
+        &mut stdin,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+    )
+    .await;
+    let tools = reply(&mut stdout, json!(2)).await;
+    assert_eq!(
+        tools["result"]["tools"][0]["name"],
+        json!("probe_tool"),
+        "{tools}"
+    );
+    assert!(
+        hits.load(Ordering::SeqCst) > 0,
+        "remote MCP bridge traffic must have traversed HTTP_PROXY"
+    );
+
+    drop(stdin);
+    let _ = child.wait().await;
+    proxy.abort();
+    server.abort();
+}
+
 /// #1960: neither the `ai-memory starting` line every command logs nor a thin
 /// client's unreachable-server error prints the `user:pass@` userinfo a
 /// configured server URL may carry.

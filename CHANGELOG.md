@@ -13,6 +13,20 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added scoped `--request-file` support for remote servers in
+  `ai-memory run --jail` when the installed ai-jail advertises `request_file`
+  and `private_host`. Instead of falling back to unrestricted `--network`,
+  ai-memory writes an owner-only manifest under `<data_dir>/jail-requests/`
+  requesting only `<host>:<port>` (plus a host-proxy `secret` for
+  `AI_MEMORY_AUTH_TOKEN` on plain HTTP when `secret_private_http` is supported,
+  omitting `--env AI_MEMORY_AUTH_TOKEN` from the sandbox). On an
+  already-onboarded project with a pending request, preflight stops before
+  launch and prints the exact `ai-jail configure --harness … --request-file …`
+  command. To keep filtered-egress jails working end-to-end, ai-memory's HTTP
+  clients (native hooks, CLI thin clients, `mcp-bridge`, generated TypeScript
+  plugins, and legacy shell hooks) now bypass environment proxies only for
+  loopback URLs while honoring `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` /
+  `NO_PROXY` for remote targets.
 - Added `[run] launch_probe_timeout_ms` (env
   `AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS`) to set how long a managed launch
   waits for the server's `/healthz` answer. The default stays 2000 ms; 100 to

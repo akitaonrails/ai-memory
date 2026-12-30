@@ -404,7 +404,7 @@ function postPreCompact(event: any, ctx: any): void {{
     // A redirect rejects and spools the event: followed, a gateway's login
     // page would count as a delivery.
     const request = fetch(url, {{
-      proxy: false,
+      ...fetchProxyOption(url),
       redirect: "error",
       method: "POST",
       headers: {{ "Content-Type": "application/json", ...authHeaders() }},
@@ -444,7 +444,7 @@ async function fetchHandoff(event: any, ctx: any): Promise<string | undefined> {
     // The body is prepended to the prompt, so a redirect is refused: a
     // gateway's login page must never arrive as the handoff.
     const response = await fetch(url, {{
-      proxy: false,
+      ...fetchProxyOption(url),
       redirect: "error",
       headers: authHeaders(),
       signal: timeoutSignal(1000),

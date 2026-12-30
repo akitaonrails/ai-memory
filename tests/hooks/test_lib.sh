@@ -2179,6 +2179,44 @@ assert_eq "no proxy: every curl branch was exercised" "yes" \
     "$([ "$(awk 'END { print NR + 0 }' "$NOPROXY_LOG")" -ge 8 ] && printf 'yes' || printf 'no')"
 assert_eq "no proxy: no request could reach an environment proxy" "0" \
     "$(grep -c PROXYABLE "$NOPROXY_LOG")"
+
+# A non-loopback server (Tailscale, LAN, public HTTPS) must stay able to reach
+# ai-jail's filtered HTTP proxy, so curl must NOT pass `--noproxy '*'` for
+# remote URLs while loopback (above) keeps bypassing it.
+REMOTE_NOPROXY_LOG="$AI_MEMORY_DATA_DIR/remote-noproxy.log"
+: >"$REMOTE_NOPROXY_LOG"
+curl() {
+    _tnp=PROXYABLE
+    _tdata=""
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --noproxy) shift; [ "$#" -gt 0 ] || break
+                [ "$1" = '*' ] && _tnp=noproxy ;;
+            -H|-X|-w|-o) shift ;;
+            --data-binary) shift; [ "$#" -gt 0 ] || break; _tdata="$1" ;;
+        esac
+        shift
+    done
+    [ "$_tdata" = "@-" ] && cat >/dev/null
+    printf '%s\n' "$_tnp" >>"$REMOTE_NOPROXY_LOG"
+    printf '200'
+    return 0
+}
+ai_memory_get_handoff "https://memory.tail00000.ts.net:49374/handoff?agent=cursor&cwd=%2Fwork" >/dev/null 2>&1 || true
+printf '%s' '{"e":"remote"}' \
+    | ai_memory_post_hook "http://192.168.0.90:49374/hook?event=stop&agent=cursor" >/dev/null 2>&1
+ai_memory_spool_event "https://memory.tail00000.ts.net:49374/hook?event=stop&agent=cursor" '{"e":"r1"}'
+ai_memory_drain_spool 64 >/dev/null 2>&1
+# Spoofed loopback-prefix hostname and userinfo must NOT be treated as loopback.
+printf '%s' '{"e":"spoof-host"}' \
+    | ai_memory_post_hook "http://127.0.0.1.evil.example/hook?event=stop&agent=cursor" >/dev/null 2>&1
+printf '%s' '{"e":"spoof-userinfo"}' \
+    | ai_memory_post_hook "http://127.0.0.1@evil.example/hook?event=stop&agent=cursor" >/dev/null 2>&1
+unset -f curl
+assert_eq "remote proxy: every remote curl call stays proxyable" "5" \
+    "$(grep -c PROXYABLE "$REMOTE_NOPROXY_LOG")"
+assert_eq "remote proxy: no remote request forces --noproxy '*'" "0" \
+    "$(grep -c noproxy "$REMOTE_NOPROXY_LOG")"
 unset AI_MEMORY_DATA_DIR
 
 # The PowerShell helper builds its request headers in one hashtable per call

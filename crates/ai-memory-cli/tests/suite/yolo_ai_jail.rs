@@ -311,14 +311,15 @@ fn real_ai_jail_3_accepts_the_contract_launch_without_any_pending_request() {
         return;
     };
     let support = ai_jail_support(&ai_jail).expect("ai-jail --help");
-    if ai_jail_contract(&ai_jail, &support).is_none() {
+    let Some(contract) = ai_jail_contract(&ai_jail, &support) else {
         eprintln!("skipping: installed ai-jail predates the 3.0.1 wrapper contract");
         return;
-    }
+    };
     let exe = std::env::current_exe().expect("test binary path");
     let flags = contract_flags(
         "claude",
-        ServerReach::Loopback { port: 49374 },
+        &ServerReach::Loopback { port: 49374 },
+        None,
         &["AI_MEMORY_SERVER_URL"],
         &[],
         &[],
@@ -373,6 +374,59 @@ fn real_ai_jail_3_accepts_the_contract_launch_without_any_pending_request() {
             0,
             "{} was written",
             dir.display()
+        );
+    }
+
+    // Remote server: real ai-jail must accept our generated `--request-file`
+    // manifest in both `--dry-run` and `status --json`, surfacing the
+    // `private_host` request as pending on a fresh project without erroring.
+    if let Some(plan) = ai_memory_workstream::remote_request_plan(
+        &contract,
+        &ai_memory_workstream::server_reach("https://memory.example.internal:49374"),
+        true,
+    ) {
+        let req_path = root.join("remote-request.json");
+        std::fs::write(&req_path, &plan.manifest_json).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&req_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let remote_flags = contract_flags(
+            "claude",
+            &ai_memory_workstream::server_reach("https://memory.example.internal:49374"),
+            Some(&req_path),
+            &["AI_MEMORY_SERVER_URL"],
+            &[],
+            &[],
+        );
+        let remote_dry_run: Vec<OsString> = std::iter::once(OsString::from("--dry-run"))
+            .chain(contract_invocation(&remote_flags, &exe, &forwarded()))
+            .collect();
+        let output = in_fresh_home(&remote_dry_run);
+        assert!(
+            output.status.success(),
+            "ai-jail --dry-run rejected the remote --request-file launch:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let output = in_fresh_home(&contract_status_invocation(
+            &remote_flags,
+            &exe,
+            &forwarded(),
+        ));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let status = parse_status(&stdout).unwrap_or_else(|| panic!("status --json: {stdout}"));
+        assert_eq!(
+            status_refusal(&status),
+            None,
+            "fresh project with pending request must still leave review to onboarding: {status:?}"
+        );
+        let raw: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(
+            raw["requests"]["pending"].as_array().map(Vec::len),
+            Some(1),
+            "{stdout}"
         );
     }
 }

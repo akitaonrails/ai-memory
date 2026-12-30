@@ -1559,6 +1559,125 @@ async fn drifted_ai_jail_access_stops_before_the_launch_with_the_reason() {
     handle.abort();
 }
 
+/// With ai-jail 3.0.1+ and a remote server, `ai-memory run --jail` writes a
+/// scoped `--request-file` (`private_host`, plus `secret` on plain HTTP when
+/// `secret_private_http` is advertised) instead of falling back to `--network`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ai_jail_3_uses_request_file_for_remote_servers_instead_of_network() {
+    if skip_inside_ai_jail() {
+        return;
+    }
+    // 1) Remote HTTPS: private_host only, no --network, AI_MEMORY_AUTH_TOKEN kept in --env.
+    let fixture = Fixture::new("", true, None).with_contract(STATUS_REVIEWED);
+    let mut cmd = command(
+        &fixture,
+        "https://memory.tail00000.ts.net:49374",
+        &["run", "--no-autowire", "claude", "--jail"],
+    );
+    cmd.env("AI_MEMORY_AUTH_TOKEN", "aim_e2e_https_token");
+    let output = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output())
+        .await
+        .expect("ai-memory run finished")
+        .expect("spawn ai-memory");
+    assert!(output.status.success(), "{}", stderr(&output));
+    let argv = fixture
+        .jail_argv()
+        .unwrap_or_else(|| panic!("ai-jail was never exec'd:\n{}", stderr(&output)));
+    let (flags, _) = split_at_separator(&argv);
+    assert!(!flags.iter().any(|f| f == "--network"), "{flags:?}");
+    assert!(
+        flags
+            .windows(2)
+            .any(|p| p == ["--env", "AI_MEMORY_AUTH_TOKEN"]),
+        "HTTPS remote must keep --env AI_MEMORY_AUTH_TOKEN: {flags:?}"
+    );
+    let req_path = flags
+        .windows(2)
+        .find(|p| p[0] == "--request-file")
+        .map(|p| std::path::PathBuf::from(&p[1]))
+        .expect("--request-file passed");
+    let manifest_raw = fs::read_to_string(&req_path).unwrap();
+    assert!(!manifest_raw.contains("aim_e2e_https_token"));
+    let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
+    assert_eq!(manifest["version"], 1);
+    assert_eq!(manifest["requester"], "ai-memory");
+    assert_eq!(manifest["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(manifest["requests"][0]["kind"], "private_host");
+    assert_eq!(
+        manifest["requests"][0]["value"],
+        "memory.tail00000.ts.net:49374"
+    );
+    assert!(
+        stderr(&output)
+            .contains("memory server memory.tail00000.ts.net:49374 through filtered proxy"),
+        "{}",
+        stderr(&output)
+    );
+
+    // 2) Remote plain HTTP with token: private_host + secret, no --network,
+    //    AI_MEMORY_AUTH_TOKEN omitted from --env.
+    let fixture_http = Fixture::new("", true, None).with_contract(STATUS_REVIEWED);
+    let mut cmd = command(
+        &fixture_http,
+        "http://192.168.0.90:49374",
+        &["run", "--no-autowire", "claude", "--jail"],
+    );
+    cmd.env("AI_MEMORY_AUTH_TOKEN", "aim_e2e_http_token");
+    let output = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output())
+        .await
+        .expect("ai-memory run finished")
+        .expect("spawn ai-memory");
+    assert!(output.status.success(), "{}", stderr(&output));
+    let argv = fixture_http
+        .jail_argv()
+        .unwrap_or_else(|| panic!("ai-jail was never exec'd:\n{}", stderr(&output)));
+    let (flags, _) = split_at_separator(&argv);
+    assert!(!flags.iter().any(|f| f == "--network"), "{flags:?}");
+    assert!(
+        !flags
+            .windows(2)
+            .any(|p| p == ["--env", "AI_MEMORY_AUTH_TOKEN"]),
+        "plain HTTP remote with secret must omit --env AI_MEMORY_AUTH_TOKEN: {flags:?}"
+    );
+    let req_path = flags
+        .windows(2)
+        .find(|p| p[0] == "--request-file")
+        .map(|p| std::path::PathBuf::from(&p[1]))
+        .expect("--request-file passed");
+    let manifest_raw = fs::read_to_string(&req_path).unwrap();
+    assert!(!manifest_raw.contains("aim_e2e_http_token"));
+    let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
+    assert_eq!(manifest["requests"].as_array().unwrap().len(), 2);
+    assert_eq!(manifest["requests"][0]["kind"], "private_host");
+    assert_eq!(manifest["requests"][1]["kind"], "secret");
+    assert_eq!(manifest["requests"][1]["value"], "AI_MEMORY_AUTH_TOKEN");
+    assert_eq!(manifest["requests"][1]["host"], "192.168.0.90");
+
+    // 3) Existing profile with pending request stops before launch quoting
+    //    `ai-jail configure --harness claude --request-file <path>`.
+    let pending_status = STATUS_REVIEWED.replace(
+        r#""blockers":[]"#,
+        r#""blockers":[{"code":"required_grant_not_approved","message":"One or more wrapper requests are pending approval"}]"#,
+    );
+    let fixture_pending = Fixture::new("", true, None).with_contract(&pending_status);
+    let output = run(
+        &fixture_pending,
+        "https://memory.tail00000.ts.net:49374",
+        &["run", "--no-autowire", "claude", "--jail"],
+    )
+    .await;
+    assert!(!output.status.success());
+    let text = stderr(&output);
+    assert!(
+        text.contains("configure --harness claude --request-file"),
+        "{text}"
+    );
+    assert!(
+        fixture_pending.jail_argv().is_none(),
+        "nothing was launched"
+    );
+}
+
 /// Regression test for #2795: interrupting `ai-memory run --jail` with `SIGINT`
 /// or `SIGTERM` (when `ai-jail` / `bwrap --die-with-parent` immediately
 /// `SIGKILL`s its inner jailed child before `/finish` or `/cancel` can run), as
