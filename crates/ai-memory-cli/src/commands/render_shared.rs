@@ -3879,12 +3879,10 @@ function authHeaders(): Record<string, string> {
 "#
 }
 
-/// `timeoutSignal`, shared by every generated TypeScript integration: a
-/// request deadline composed with `hookAbort`. A host that tears its capture
-/// state down aborts `hookAbort` once its final deliveries had their drain
-/// budget (OpenCode 2 on each location's unload), so whatever is still in
-/// flight fails over to the spool at once instead of each waiting out its own
-/// timeout. The module-level integrations never abort it.
+/// `timeoutSignal` and `fetchProxyOption`, shared by every generated
+/// TypeScript integration: a request deadline composed with `hookAbort`, plus
+/// loopback-only proxy bypass so filtered-egress sandboxes (ai-jail) reach
+/// remote servers via `HTTP_PROXY` / `HTTPS_PROXY` while loopback stays direct.
 pub(crate) fn ts_timeout_signal() -> &'static str {
     r#"const hookAbort = new AbortController();
 
@@ -3894,6 +3892,28 @@ function timeoutSignal(ms: number): AbortSignal | undefined {
   const anyFactory = (AbortSignal as unknown as { any?: (signals: AbortSignal[]) => AbortSignal }).any;
   if (!factory) return hookAbort.signal;
   return anyFactory ? anyFactory([hookAbort.signal, factory(ms)]) : factory(ms);
+}
+
+// Loopback requests bypass HTTP(S)_PROXY / ALL_PROXY because sandboxes such as
+// ai-jail export a proxy with an empty NO_PROXY; non-loopback requests keep
+// environment proxies enabled so filtered-egress jails reach remote servers.
+function isLoopbackUrl(raw: URL | string): boolean {
+  try {
+    const parsed = raw instanceof URL ? raw : new URL(raw);
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.username || parsed.password) {
+      return false;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (host === "localhost" || host === "::1" || host === "[::1]") return true;
+    const octets = host.split(".");
+    return octets.length === 4 && octets[0] === "127" && octets.every((o) => /^\d{1,3}$/.test(o) && Number(o) <= 255);
+  } catch {
+    return false;
+  }
+}
+
+function fetchProxyOption(raw: URL | string): { proxy?: false } {
+  return isLoopbackUrl(raw) ? { proxy: false } : {};
 }
 "#
 }
@@ -4068,11 +4088,12 @@ async function drainHookSpool(): Promise<void> {
       };
       if (entry.token) headers["Authorization"] = `Bearer ${entry.token}`;
       // Bun reads HTTP(S)_PROXY and ALL_PROXY even for a loopback URL;
-      // `proxy: false` connects directly. Node's fetch ignores the key.
+      // `fetchProxyOption` bypasses proxies on loopback while letting remote
+      // targets use a sandbox's filtered proxy. Node's fetch ignores `proxy`.
       // A redirect is refused, not followed: a gateway's login page answers
       // 200, and the entry would be deleted as delivered.
       const resp = await fetch(entry.url, {
-        proxy: false,
+        ...fetchProxyOption(entry.url),
         redirect: "error",
         method: "POST",
         headers,
@@ -4205,10 +4226,15 @@ fn assert_every_ts_request_carries_client_marker(name: &str, source: &str) {
         );
         // Bun's fetch sends even a loopback request through an environment
         // proxy, which a sandbox with an empty NO_PROXY (ai-jail) answers
-        // with a 4xx; the native hook and the shell bundle skip proxies too.
+        // with a 4xx; non-loopback targets stay proxyable so filtered-egress
+        // jails reach remote servers through the sandbox proxy.
         assert!(
-            call.contains("proxy: false,"),
-            "{name}: a fetch that can reach an environment proxy:\n{call}"
+            call.contains("...fetchProxyOption("),
+            "{name}: a fetch that skips fetchProxyOption:\n{call}"
+        );
+        assert!(
+            !call.contains("proxy: false,"),
+            "{name}: unconditional proxy: false breaks remote filtered-egress jails:\n{call}"
         );
         // A followed redirect lets a gateway's login page count as a
         // delivery (deleting a spooled event) or arrive as the handoff, and a
@@ -4320,6 +4346,51 @@ try {
         assert!(
             output.status.success(),
             "spool runtime evidence failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn generated_ts_fetch_proxy_option_bypasses_only_loopback() {
+        let Some(()) = node_strip_types_available() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let module = temp.path().join("fetch-proxy.mts");
+        const HARNESS: &str = r#"
+import assert from "node:assert/strict";
+
+for (const loopback of [
+  "http://127.0.0.1:49374/hook",
+  "http://127.0.0.2:8080/hook",
+  "http://localhost:49374/handoff",
+  "https://LOCALHOST/mcp",
+  "http://[::1]:49374/hook",
+  new URL("http://127.0.0.1:49374/hook"),
+]) {
+  assert.deepEqual(fetchProxyOption(loopback), { proxy: false }, String(loopback));
+}
+for (const remote of [
+  "https://memory.tail00000.ts.net:49374/hook",
+  "http://192.168.0.90:49374/handoff",
+  "http://127.0.0.1.evil.example/hook",
+  "http://127.0.0.1@evil.example/hook",
+  "http://localhost.evil.example/hook",
+  "http://localhost.:49374/hook",
+  "not a url",
+]) {
+  assert.deepEqual(fetchProxyOption(remote), {}, String(remote));
+}
+"#;
+        fs::write(&module, format!("{}\n{HARNESS}", ts_timeout_signal())).unwrap();
+        let output = Command::new("node")
+            .arg("--experimental-strip-types")
+            .arg(&module)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "fetchProxyOption runtime evidence failed:\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
     }

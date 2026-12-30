@@ -491,14 +491,23 @@ with an automatic harness keeps the flag launch, because the server picks the
 harness after the re-exec decision. Otherwise the launch is the §2/§5 one.
 
 **Launch.** `ai-jail --harness H <reach> --agent-state --no-save-config
---env NAME… <toggles> <folders> -- ai-memory run …`. Every part is a
-command-line grant, which ai-jail applies without a prompt:
+--env NAME… <toggles> <folders> -- ai-memory run …`. Harness state, routing
+variables, and toggles stay on the command line (applied without extra
+prompts), while a remote server uses a scoped `--request-file` when supported:
 
-- *No request file.* The contract's `--request-file` was tried first and
-  dropped: ai-jail asks a separate yes/no for every request, so eight
-  forwarded variables meant eight prompts before the agent started. The same
-  names passed as `--env NAME` need none. ai-jail's own first-run review
-  (network, credentials, SSH) stays the one place the user decides.
+- *Minimal request file for remote servers only.* Putting every forwarded
+  variable in `--request-file` would ask a separate yes/no per variable, so
+  `--env NAME`, `--agent-state`, toggles, and extra folders stay on the
+  command line. Only remote/LAN servers write a manifest under
+  `<data_dir>/jail-requests/<sha256-prefix>.json` (mode `0600` in a `0700`
+  directory, outside the project checkout, symlinks refused, atomic write)
+  carrying the single `private_host` (`<host>:<port>`) entry — and, for plain
+  `http://` servers when ai-jail advertises `secret_private_http` and
+  `AI_MEMORY_AUTH_TOKEN` is set, a proxy-side `secret` entry so the real
+  bearer stays on the host proxy instead of entering the sandbox (omitted from
+  `--env`). For `https://` servers, ai-jail tunnels TLS via `CONNECT` without
+  MITM, so `secret` is never requested and `AI_MEMORY_AUTH_TOKEN` stays in
+  `--env`.
 - *Only the harness's own keys.* `harness_env_names` passes every ai-memory
   routing name that is set, `CLAUDE_CONFIG_DIR` for Claude only, and the
   provider keys that harness reads: Claude gets the Anthropic ones, Codex the
@@ -509,11 +518,17 @@ command-line grant, which ai-jail applies without a prompt:
   added to `FORWARDED_ENV_NAMES` without being classified.
 - *Reaching the server.* A server on `localhost` or `127.0.0.0/8` gets
   `--forward-port PORT`: that one host port on the jail's loopback, and the
-  network stays filtered. Any other server keeps `--network`, labelled OPEN
-  in ai-jail's review: ai-jail's filter reaches LAN and remote services only
-  through its HTTP proxy, and ai-memory's hook clients bypass proxies on
-  purpose (§2). `[::1]` is not bridged by `--forward-port`, so it also keeps
-  `--network`.
+  network stays filtered. A LAN, Tailscale, or remote HTTP(S) server gets
+  `--request-file <path>` (`private_host` for `<host>:<port>`) whenever
+  ai-jail advertises `features.request_file` and `private_host`, keeping the
+  sandbox on ai-jail's filtered proxy instead of `--network`. To make that
+  filtered route work end-to-end, ai-memory's HTTP clients (native hooks,
+  thin-client CLI, `mcp-bridge`, generated TypeScript plugins, and legacy
+  shell hooks) bypass environment proxies only for loopback URLs and honor
+  `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` for non-loopback
+  targets. IPv6 literals (`[::1]`, `[fd7a:...]`), addresses ai-jail's proxy
+  refuses (unspecified, link-local, multicast, broadcast), invalid URLs, and
+  older ai-jail builds without `request_file` fall back to `--network`.
 - *`--no-save-config` stays.* Without it ai-jail saves the launch's
   restrictive flags (an unchecked `--no-ssh`) as permanent project
   constraints, which a later approval in its review cannot lift. The review's
@@ -522,11 +537,14 @@ command-line grant, which ai-jail applies without a prompt:
 **Preflight.** `status --json` for the exact launch argv. A
 `backend_unavailable` blocker stops the launch quoting ai-jail;
 `missing_approved_env`, `directory_drift` and `changed_ssh_key` stop it
-quoting ai-jail plus `ai-jail configure H`. Anything else, including a first
-run, launches: ai-jail holds its own review in a terminal and, without one,
-runs once with restricted defaults plus the command-line grants, which is what
-its guide asks of automation. An unreadable status also launches and leaves
-any refusal to ai-jail.
+quoting ai-jail plus `ai-jail configure H`. On an existing profile
+(`onboarding_required` absent), `required_grant_not_approved` stops the launch
+before exit 3 and prints `ai-jail configure --harness H --request-file <path>`
+so the user can approve the remote server request directly. On a fresh project
+(`onboarding_required` present alongside `required_grant_not_approved`), the
+launch proceeds so ai-jail's own onboarding TUI reviews the staged request in
+one flow (or exits cleanly when non-interactive). An unreadable status also
+launches and leaves any refusal to ai-jail.
 
 **Checklist.** ai-jail's review owns credentials, SSH and network, so
 ai-memory's screen shows only the extra folders (`f`, `reset`, Enter). The

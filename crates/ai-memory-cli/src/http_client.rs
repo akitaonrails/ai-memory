@@ -532,15 +532,89 @@ pub(crate) fn is_loopback_url(url: &str) -> bool {
         .map_or(host == "localhost", |ip| ip.is_loopback())
 }
 
+/// Loopback hosts that always bypass `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`,
+/// even when a sandbox such as ai-jail exports an empty `NO_PROXY`.
+const LOOPBACK_NO_PROXY: &str = "localhost,127.0.0.0/8,::1";
+
+fn env_first(env: &(impl Fn(&str) -> Option<String> + ?Sized), names: &[&str]) -> Option<String> {
+    names
+        .iter()
+        .find_map(|name| env(name).filter(|val| !val.trim().is_empty()))
+}
+
+/// Configure `builder` to honor `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and
+/// `NO_PROXY` for non-loopback targets while unconditionally bypassing proxies
+/// for loopback (`localhost`, `127.0.0.0/8`, `[::1]`).
+///
+/// Sandboxes such as ai-jail export `HTTP_PROXY` with an empty `NO_PROXY`:
+/// loopback servers are reached directly through `--forward-port`, whereas
+/// remote/LAN servers approved via `--request-file` (`private_host`) are
+/// reached only through that proxy.
+pub(crate) fn apply_env_proxies_bypassing_loopback(
+    builder: reqwest::ClientBuilder,
+    env: &(impl Fn(&str) -> Option<String> + ?Sized),
+) -> reqwest::ClientBuilder {
+    let http = env_first(env, &["HTTP_PROXY", "http_proxy"]);
+    let https = env_first(env, &["HTTPS_PROXY", "https_proxy"]);
+    let all = env_first(env, &["ALL_PROXY", "all_proxy"]);
+    if http.is_none() && https.is_none() && all.is_none() {
+        return builder.no_proxy();
+    }
+    let merged_no_proxy = match env_first(env, &["NO_PROXY", "no_proxy"]) {
+        Some(existing) => format!("{LOOPBACK_NO_PROXY},{existing}"),
+        None => LOOPBACK_NO_PROXY.to_owned(),
+    };
+    let no_proxy = reqwest::NoProxy::from_string(&merged_no_proxy);
+    let mut builder = builder.no_proxy();
+    if let Some(url) = http
+        && let Ok(proxy) = reqwest::Proxy::http(&url)
+    {
+        builder = builder.proxy(proxy.no_proxy(no_proxy.clone()));
+    }
+    if let Some(url) = https
+        && let Ok(proxy) = reqwest::Proxy::https(&url)
+    {
+        builder = builder.proxy(proxy.no_proxy(no_proxy.clone()));
+    }
+    if let Some(url) = all
+        && let Ok(proxy) = reqwest::Proxy::all(&url)
+    {
+        builder = builder.proxy(proxy.no_proxy(no_proxy));
+    }
+    builder
+}
+
+/// Whether a non-loopback `url` has an applicable environment proxy configured.
+pub(crate) fn has_proxy_env_for_url(
+    url: &str,
+    env: &(impl Fn(&str) -> Option<String> + ?Sized),
+) -> bool {
+    if is_loopback_url(url) {
+        return false;
+    }
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let scheme_proxy = match parsed.scheme() {
+        "http" => env_first(env, &["HTTP_PROXY", "http_proxy"]),
+        "https" => env_first(env, &["HTTPS_PROXY", "https_proxy"]),
+        _ => None,
+    };
+    scheme_proxy.is_some() || env_first(env, &["ALL_PROXY", "all_proxy"]).is_some()
+}
+
 /// Shared reqwest client for thin-client CLI subcommands. Redirects are
 /// disabled so a 3xx from an SSO portal or proxy cannot be followed: JSON
 /// GET/POST would otherwise consume a login page, and a 307/308 would replay
-/// the body.
+/// the body. Loopback targets always bypass environment proxies; remote
+/// targets honor `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`.
 pub(crate) fn http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    apply_env_proxies_bypassing_loopback(
+        reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()),
+        &|name| std::env::var(name).ok(),
+    )
+    .build()
+    .unwrap_or_else(|_| reqwest::Client::new())
 }
 
 #[derive(Clone, Copy)]
@@ -1711,6 +1785,122 @@ mod tests {
         ] {
             assert!(!is_loopback_url(url), "{url} is not loopback");
         }
+    }
+
+    #[test]
+    fn has_proxy_env_for_url_ignores_loopback_and_matches_remote_schemes() {
+        let env = |pairs: &[(&str, &str)]| {
+            let owned: Vec<(String, String)> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            move |name: &str| {
+                owned
+                    .iter()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| v.clone())
+            }
+        };
+        let http_only = env(&[("HTTP_PROXY", "http://127.0.0.1:8080"), ("NO_PROXY", "")]);
+        assert!(!has_proxy_env_for_url("http://127.0.0.1:49374", &http_only));
+        assert!(!has_proxy_env_for_url("http://localhost:49374", &http_only));
+        assert!(!has_proxy_env_for_url("http://[::1]:49374", &http_only));
+        assert!(has_proxy_env_for_url(
+            "http://192.168.0.90:49374",
+            &http_only
+        ));
+        assert!(!has_proxy_env_for_url(
+            "https://memory.tail00000.ts.net:49374",
+            &http_only
+        ));
+
+        let https_only = env(&[("HTTPS_PROXY", "http://127.0.0.1:8080")]);
+        assert!(has_proxy_env_for_url(
+            "https://memory.tail00000.ts.net:49374",
+            &https_only
+        ));
+        assert!(!has_proxy_env_for_url(
+            "http://192.168.0.90:49374",
+            &https_only
+        ));
+
+        let all_only = env(&[("ALL_PROXY", "http://127.0.0.1:8080")]);
+        assert!(has_proxy_env_for_url(
+            "https://memory.tail00000.ts.net:49374",
+            &all_only
+        ));
+        assert!(!has_proxy_env_for_url("http://127.0.0.1:49374", &all_only));
+
+        let empty = env(&[("HTTP_PROXY", "   "), ("HTTPS_PROXY", "")]);
+        assert!(!has_proxy_env_for_url("http://192.168.0.90:49374", &empty));
+    }
+
+    #[tokio::test]
+    async fn env_proxies_bypass_loopback_but_route_remote_targets_through_proxy() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let loopback_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let loopback_addr = loopback_listener.local_addr().unwrap();
+        let loopback_server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = loopback_listener.accept().await {
+                let mut buf = [0_u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\ndirect")
+                    .await;
+            }
+        });
+
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url = format!("http://{}", proxy_listener.local_addr().unwrap());
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_hits_bg = proxy_hits.clone();
+        let proxy_server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = proxy_listener.accept().await {
+                proxy_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0_u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nvia-proxy")
+                    .await;
+            }
+        });
+
+        let client = apply_env_proxies_bypassing_loopback(
+            reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()),
+            &|name| match name {
+                "HTTP_PROXY" | "ALL_PROXY" => Some(proxy_url.clone()),
+                "NO_PROXY" => Some(String::new()),
+                _ => None,
+            },
+        )
+        .build()
+        .unwrap();
+
+        for url in [
+            format!("http://127.0.0.1:{}/healthz", loopback_addr.port()),
+            format!("http://localhost:{}/healthz", loopback_addr.port()),
+        ] {
+            let body = client.get(&url).send().await.unwrap().text().await.unwrap();
+            assert_eq!(body, "direct", "{url} must bypass HTTP_PROXY");
+        }
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 0);
+
+        let remote_body = client
+            .get("http://memory.remote.invalid:49374/healthz")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(remote_body, "via-proxy");
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+
+        proxy_server.abort();
+        loopback_server.abort();
     }
 
     #[test]

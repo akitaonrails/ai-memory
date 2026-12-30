@@ -1101,10 +1101,13 @@ const NATIVE_HOOK_CLIENT_KIND: &str = "hook";
 /// timeout cannot prove the request reached the server (#2465).
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Build a reqwest client for the hook's one-shot requests. `no_proxy`
-/// ignores `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY`, which have no
-/// business on a loopback/LAN POST; reqwest is built without its
-/// `system-proxy` feature, so no OS proxy setting is read either way.
+/// Build a reqwest client for the hook's one-shot requests. Loopback targets
+/// (`localhost`, `127.0.0.0/8`, `[::1]`) always bypass `HTTP_PROXY`,
+/// `HTTPS_PROXY` and `ALL_PROXY`, even when a sandbox such as ai-jail exports
+/// a proxy with an empty `NO_PROXY`. Non-loopback targets honor environment
+/// proxies so filtered-egress jails can reach a remote memory server through
+/// the sandbox's proxy; reqwest is built without its `system-proxy` feature,
+/// so no OS proxy setting is read either way.
 /// Redirects are disabled so a 3xx from an SSO portal or proxy never drops
 /// spooled events, replays payloads, or injects foreign HTML into context.
 /// A bounded `connect_timeout` ensures a dead or blackholed host surfaces as
@@ -1118,12 +1121,21 @@ pub fn build_client() -> reqwest::Client {
 }
 
 pub(crate) fn build_client_with_connect_timeout(connect_timeout: Duration) -> reqwest::Client {
-    reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(connect_timeout)
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    build_client_with_env(connect_timeout, &|name| std::env::var(name).ok())
+}
+
+pub(crate) fn build_client_with_env(
+    connect_timeout: Duration,
+    env: &(impl Fn(&str) -> Option<String> + ?Sized),
+) -> reqwest::Client {
+    crate::http_client::apply_env_proxies_bypassing_loopback(
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(connect_timeout),
+        env,
+    )
+    .build()
+    .unwrap_or_else(|_| reqwest::Client::new())
 }
 
 /// A request deadline that does not outlast `connect_timeout` cannot prove the
@@ -1823,6 +1835,55 @@ mod tests {
         let url = serve_once("202 Accepted", "queued").await;
         let outcome = post_hook(&build_client(), &url, "{}", None, Duration::from_secs(1)).await;
         assert_eq!(outcome, PostOutcome::Delivered);
+    }
+
+    #[tokio::test]
+    async fn hook_client_routes_remote_urls_via_proxy_and_keeps_loopback_direct() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url = format!("http://{}", proxy_listener.local_addr().unwrap());
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_hits_bg = proxy_hits.clone();
+        let proxy = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = proxy_listener.accept().await {
+                proxy_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0_u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 6\r\n\r\nqueued")
+                    .await;
+            }
+        });
+
+        let client = build_client_with_env(CONNECT_TIMEOUT, &|name| match name {
+            "HTTP_PROXY" => Some(proxy_url.clone()),
+            "NO_PROXY" => Some(String::new()),
+            _ => None,
+        });
+
+        // Control: loopback skips HTTP_PROXY even when NO_PROXY is empty.
+        let local_url = serve_once("202 Accepted", "local").await;
+        let local_outcome =
+            post_hook(&client, &local_url, "{}", None, Duration::from_secs(1)).await;
+        assert_eq!(local_outcome, PostOutcome::Delivered);
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 0);
+
+        // Remote target traverses HTTP_PROXY cleanly.
+        let remote_outcome = post_hook(
+            &client,
+            "http://memory.remote.invalid:49374/hook?event=stop",
+            "{}",
+            None,
+            Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(remote_outcome, PostOutcome::Delivered);
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+
+        proxy.abort();
     }
 
     #[tokio::test]

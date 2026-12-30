@@ -24,9 +24,10 @@ pub use jail::{
     parse_jail_toggles, usable_ai_jail, usable_ai_jail_here,
 };
 pub use jail_contract::{
-    JailContract, JailRefusal, JailStatus, ServerReach, ai_jail_contract, ai_jail_harness_name,
-    contract_flags, contract_invocation, contract_status_invocation, harness_env_names,
-    parse_capabilities, parse_status, server_reach, status_refusal,
+    JailContract, JailRefusal, JailStatus, RemoteRequestPlan, ServerReach, ai_jail_contract,
+    ai_jail_harness_name, contract_flags, contract_invocation, contract_status_invocation,
+    harness_env_names, parse_capabilities, parse_status, remote_request_plan, server_reach,
+    status_refusal,
 };
 pub use repository::{
     RepositoryFingerprints, RepositoryIdentity, inspect_repository,

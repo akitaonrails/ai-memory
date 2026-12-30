@@ -1,23 +1,24 @@
 //! ai-jail's wrapper integration contract (ai-jail 3.0.1 and newer).
 //!
-//! Vendor doc: <https://github.com/akitaonrails/ai-jail/blob/v3.0.1/docs/WRAPPER_INTEGRATION.md>.
+//! Vendor doc: <https://github.com/akitaonrails/ai-jail/blob/v3.10.3/docs/WRAPPER_INTEGRATION.md>.
 //! ai-memory names the harness it launches (`--harness`) so ai-jail neither
 //! guesses it from ai-memory's argv nor reviews it as an unknown command, and
 //! asks the read-only `status --json` whether the launch can start at all.
 //!
-//! What the session needs is passed as command-line flags (`--agent-state`,
-//! `--env NAME`), which ai-jail applies without a prompt. The contract's
-//! request manifest is not used: ai-jail asks a separate yes/no for every
-//! request, one per variable, and the flags carry the same names with no
-//! prompt. ai-jail's own first-run review stays the one place the user decides
-//! the rest (network, credentials, SSH).
+//! Harness state, routing variables, and toggles stay on the command line
+//! (`--agent-state`, `--env NAME`), which ai-jail applies without extra
+//! prompts. For a remote or LAN server, ai-memory writes a minimal
+//! `--request-file` carrying only the `private_host` grant (and, on plain HTTP
+//! when ai-jail advertises `secret_private_http`, a proxy-side `secret` for
+//! `AI_MEMORY_AUTH_TOKEN`) so the sandbox keeps a filtered network instead of
+//! falling back to unrestricted `--network`.
 //!
 //! Everything here is pure so each case is unit-tested without a sandbox.
 
 use std::ffi::OsString;
 use std::path::Path;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::ManagedHarness;
 use crate::jail::JailSupport;
@@ -27,6 +28,12 @@ use crate::jail::JailSupport;
 pub struct JailContract {
     /// ai-jail's version, from `capabilities --json`.
     pub version: String,
+    /// Whether this ai-jail accepts `--request-file` manifests with
+    /// `private_host` requests.
+    pub request_file_private_host: bool,
+    /// Whether this ai-jail also supports `secret` requests for plain-HTTP
+    /// private hosts (`features.secret_private_http`).
+    pub secret_private_http: bool,
 }
 
 #[derive(Deserialize)]
@@ -35,6 +42,8 @@ struct Capabilities {
     schema_version: u32,
     #[serde(default)]
     flags: Vec<String>,
+    #[serde(default)]
+    request_kinds: Vec<String>,
     features: CapabilityFeatures,
 }
 
@@ -43,7 +52,11 @@ struct CapabilityFeatures {
     #[serde(default)]
     harness_flag: bool,
     #[serde(default)]
+    request_file: bool,
+    #[serde(default)]
     status_json: bool,
+    #[serde(default)]
+    secret_private_http: bool,
 }
 
 /// Read `ai-jail capabilities --json`. `None` unless it is schema version 1
@@ -53,12 +66,32 @@ struct CapabilityFeatures {
 pub fn parse_capabilities(json: &str) -> Option<JailContract> {
     let capabilities: Capabilities = serde_json::from_str(json).ok()?;
     let features = &capabilities.features;
-    (capabilities.schema_version == 1
+    let base_ok = capabilities.schema_version == 1
         && features.harness_flag
         && features.status_json
-        && capabilities.flags.iter().any(|flag| flag == "--harness"))
-    .then_some(JailContract {
+        && capabilities.flags.iter().any(|flag| flag == "--harness");
+    if !base_ok {
+        return None;
+    }
+    let request_file_private_host = features.request_file
+        && capabilities
+            .flags
+            .iter()
+            .any(|flag| flag == "--request-file")
+        && capabilities
+            .request_kinds
+            .iter()
+            .any(|kind| kind == "private_host");
+    let secret_private_http = request_file_private_host
+        && features.secret_private_http
+        && capabilities
+            .request_kinds
+            .iter()
+            .any(|kind| kind == "secret");
+    Some(JailContract {
         version: capabilities.version,
+        request_file_private_host,
+        secret_private_http,
     })
 }
 
@@ -173,7 +206,7 @@ pub fn harness_env_names(harness: ManagedHarness, present: &[&'static str]) -> V
 }
 
 /// How the jailed harness reaches the memory server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerReach {
     /// The server listens on this host's IPv4 loopback. ai-jail's filtered
     /// network blocks loopback, so `--forward-port` exposes exactly that port
@@ -182,20 +215,42 @@ pub enum ServerReach {
         /// The server's port.
         port: u16,
     },
-    /// Anywhere else. ai-jail's filter reaches a LAN or remote service only
-    /// through its HTTP proxy, which ai-memory's hook clients deliberately
-    /// bypass, so the launch keeps full network (`--network`, labelled OPEN in
-    /// ai-jail's review).
+    /// A LAN, Tailscale, or remote HTTP(S) server reachable through ai-jail's
+    /// filtered proxy via a `--request-file` `private_host` request, keeping
+    /// the rest of the network filtered instead of falling back to `--network`.
+    Remote {
+        /// Lowercased host (DNS name or IPv4 literal) without userinfo or port.
+        host: String,
+        /// Explicit or scheme-default TCP port.
+        port: u16,
+        /// `true` for `https://`, `false` for `http://`. Only plain HTTP can
+        /// use ai-jail's proxy-side `secret` substitution; HTTPS tunnels TLS
+        /// via `CONNECT` without MITM.
+        https: bool,
+    },
+    /// Fallback when the URL cannot be mapped to `--forward-port` or a
+    /// `private_host` request (for example IPv6 literals such as `[::1]`,
+    /// link-local/unspecified/multicast IPv4 addresses refused by ai-jail's
+    /// proxy, or a malformed URL).
     Network,
 }
 
 /// Classify the server URL. Only `localhost` and `127.0.0.0/8` count as
-/// loopback: `--forward-port` bridges the host's `127.0.0.1`, so an IPv6
-/// `[::1]` server is not reachable through it.
+/// loopback (`--forward-port` bridges the host's `127.0.0.1`). Valid remote
+/// `http://` / `https://` DNS and IPv4 targets become [`ServerReach::Remote`]
+/// so the contract can request a single `private_host` port instead of opening
+/// the full network. IPv6 literals (`[::1]`, `[fd7a:...]`), addresses
+/// ai-jail's proxy unconditionally denies (unspecified, link-local, multicast,
+/// broadcast), and invalid URLs stay on [`ServerReach::Network`].
 #[must_use]
 pub fn server_reach(url: &str) -> ServerReach {
     let Some((scheme, rest)) = url.trim().split_once("://") else {
         return ServerReach::Network;
+    };
+    let https = match scheme.to_ascii_lowercase().as_str() {
+        "http" => false,
+        "https" => true,
+        _ => return ServerReach::Network,
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
@@ -207,28 +262,127 @@ pub fn server_reach(url: &str) -> ServerReach {
             Ok(port) => (host, port),
             Err(_) => return ServerReach::Network,
         },
-        None => match scheme.to_ascii_lowercase().as_str() {
-            "http" => (host_port, 80),
-            "https" => (host_port, 443),
-            _ => return ServerReach::Network,
-        },
+        None => (host_port, if https { 443 } else { 80 }),
     };
-    let loopback = host.eq_ignore_ascii_case("localhost")
+    if port == 0
+        || host.is_empty()
+        || host.contains(':')
+        || host.contains('/')
         || host
-            .parse::<std::net::Ipv4Addr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    if loopback && port != 0 {
-        ServerReach::Loopback { port }
-    } else {
-        ServerReach::Network
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+    {
+        return ServerReach::Network;
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return ServerReach::Loopback { port };
+    }
+    if host.trim_end_matches('.').eq_ignore_ascii_case("localhost") {
+        return ServerReach::Network;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        if ip.is_loopback() {
+            return ServerReach::Loopback { port };
+        }
+        if ip.is_unspecified() || ip.is_link_local() || ip.is_multicast() || ip.is_broadcast() {
+            return ServerReach::Network;
+        }
+        return ServerReach::Remote {
+            host: ip.to_string(),
+            port,
+            https,
+        };
+    }
+    ServerReach::Remote {
+        host: host.to_ascii_lowercase(),
+        port,
+        https,
     }
 }
 
+/// Request-manifest plan for reaching a remote server through ai-jail's
+/// filtered proxy instead of `--network`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteRequestPlan {
+    /// JSON matching ai-jail's schema-v1 `--request-file` document.
+    pub manifest_json: String,
+    /// `true` when `AI_MEMORY_AUTH_TOKEN` is carried as a proxy-side `secret`
+    /// request and must be omitted from `--env` so the real bearer never
+    /// enters the sandbox.
+    pub secret_auth_token: bool,
+}
+
+#[derive(Serialize)]
+struct RequestManifest<'a> {
+    version: u32,
+    requester: &'a str,
+    requests: Vec<ManifestRequest<'a>>,
+}
+
+#[derive(Serialize)]
+struct ManifestRequest<'a> {
+    kind: &'a str,
+    value: String,
+    reason: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host: Option<String>,
+}
+
+/// Build the `--request-file` manifest for a remote server, when `contract`
+/// advertises `request_file` + `private_host`.
+///
+/// - For `https://`, emits only `private_host` (`<host>:<port>`) and keeps
+///   `secret_auth_token = false`: ai-jail tunnels TLS via `CONNECT` without
+///   MITM, so a phantom `secret` placeholder would reach the server verbatim
+///   and fail with 401.
+/// - For `http://`, when `contract.secret_private_http` and `has_auth_token`
+///   are both true, adds a `secret` request for `AI_MEMORY_AUTH_TOKEN` scoped
+///   to `<host>` and sets `secret_auth_token = true` so the caller omits
+///   `--env AI_MEMORY_AUTH_TOKEN`.
+#[must_use]
+pub fn remote_request_plan(
+    contract: &JailContract,
+    reach: &ServerReach,
+    has_auth_token: bool,
+) -> Option<RemoteRequestPlan> {
+    if !contract.request_file_private_host {
+        return None;
+    }
+    let ServerReach::Remote { host, port, https } = reach else {
+        return None;
+    };
+    let mut requests = vec![ManifestRequest {
+        kind: "private_host",
+        value: format!("{host}:{port}"),
+        reason: "Reach the configured ai-memory server through ai-jail's filtered proxy",
+        host: None,
+    }];
+    let secret_auth_token = !*https && contract.secret_private_http && has_auth_token;
+    if secret_auth_token {
+        requests.push(ManifestRequest {
+            kind: "secret",
+            value: "AI_MEMORY_AUTH_TOKEN".to_owned(),
+            reason: "Keep the ai-memory bearer token on the host proxy instead of inside the sandbox",
+            host: Some(host.clone()),
+        });
+    }
+    let manifest = RequestManifest {
+        version: 1,
+        requester: "ai-memory",
+        requests,
+    };
+    let manifest_json = serde_json::to_string_pretty(&manifest).ok()?;
+    Some(RemoteRequestPlan {
+        manifest_json,
+        secret_auth_token,
+    })
+}
+
 /// The sandbox flags of a contract launch, without the command: the declared
-/// harness, how the server is reached, the harness state, `--no-save-config`,
-/// one `--env NAME` per variable, the user's own toggles and the extra
-/// folders. All are command-line grants, which ai-jail applies without a
-/// prompt.
+/// harness, how the server is reached (`--forward-port` for IPv4 loopback,
+/// `--request-file` for a remote server when supported, else `--network`), the
+/// harness state, `--no-save-config`, one `--env NAME` per variable, the
+/// user's own toggles and the extra folders.
 ///
 /// With `--agent-state` ai-jail also forwards the declared harness's own API
 /// key. `--no-save-config` stops ai-jail from saving these flags as permanent
@@ -238,18 +392,25 @@ pub fn server_reach(url: &str) -> ServerReach {
 #[must_use]
 pub fn contract_flags(
     harness: &str,
-    reach: ServerReach,
+    reach: &ServerReach,
+    request_file: Option<&Path>,
     env_names: &[&str],
     toggles: &[crate::JailToggleChoice],
     folders: &[(&Path, bool)],
 ) -> Vec<OsString> {
     let mut argv = vec![OsString::from("--harness"), OsString::from(harness)];
-    match reach {
-        ServerReach::Loopback { port } => {
+    match (reach, request_file) {
+        (ServerReach::Loopback { port }, _) => {
             argv.push(OsString::from("--forward-port"));
             argv.push(OsString::from(port.to_string()));
         }
-        ServerReach::Network => argv.push(OsString::from("--network")),
+        (ServerReach::Remote { .. }, Some(path)) => {
+            argv.push(OsString::from("--request-file"));
+            argv.push(path.as_os_str().to_os_string());
+        }
+        (ServerReach::Remote { .. }, None) | (ServerReach::Network, _) => {
+            argv.push(OsString::from("--network"));
+        }
     }
     argv.push(OsString::from("--agent-state"));
     argv.push(OsString::from("--no-save-config"));
@@ -339,25 +500,53 @@ pub enum JailRefusal {
     /// A saved approval no longer matches this host: a missing variable, a
     /// replaced folder, a changed SSH key.
     Drift(String),
+    /// An already-onboarded project has a new or changed wrapper request in
+    /// `--request-file` that has not been approved yet (exit 3).
+    PendingRequest(String),
 }
 
 /// Blocker codes for a saved approval that drifted from the host.
 const DRIFT_BLOCKERS: &[&str] = &["missing_approved_env", "directory_drift", "changed_ssh_key"];
 
-/// The refusal `status` calls for, if any. Only a missing backend and drifted
-/// approvals stop the launch here: a first run is ai-jail's own review to
-/// hold, and an unknown code is ai-jail's to explain when it refuses.
+/// The refusal `status` calls for, if any.
+///
+/// - A missing backend or drifted saved approval always stops the launch here.
+/// - `required_grant_not_approved` stops the launch only when
+///   `onboarding_required` is absent (an existing profile that will exit 3 on
+///   a new/changed `--request-file` instead of opening onboarding). On a fresh
+///   project, ai-jail emits both `onboarding_required` and
+///   `required_grant_not_approved` together so its own interactive onboarding
+///   TUI reviews the staged request in one step.
+/// - Unknown codes are left to ai-jail to explain if it refuses.
 #[must_use]
 pub fn status_refusal(status: &JailStatus) -> Option<JailRefusal> {
-    status.blockers.iter().find_map(|(code, message)| {
-        if code == "backend_unavailable" {
-            Some(JailRefusal::Backend(message.clone()))
-        } else if DRIFT_BLOCKERS.contains(&code.as_str()) {
-            Some(JailRefusal::Drift(message.clone()))
-        } else {
-            None
-        }
-    })
+    if let Some((_, message)) = status
+        .blockers
+        .iter()
+        .find(|(code, _)| code == "backend_unavailable")
+    {
+        return Some(JailRefusal::Backend(message.clone()));
+    }
+    if let Some((_, message)) = status
+        .blockers
+        .iter()
+        .find(|(code, _)| DRIFT_BLOCKERS.contains(&code.as_str()))
+    {
+        return Some(JailRefusal::Drift(message.clone()));
+    }
+    let onboarding_required = status
+        .blockers
+        .iter()
+        .any(|(code, _)| code == "onboarding_required");
+    if !onboarding_required
+        && let Some((_, message)) = status
+            .blockers
+            .iter()
+            .find(|(code, _)| code == "required_grant_not_approved")
+    {
+        return Some(JailRefusal::PendingRequest(message.clone()));
+    }
+    None
 }
 
 #[cfg(test)]
@@ -388,7 +577,56 @@ mod tests {
         assert_eq!(
             parse_capabilities(CAPABILITIES_3_0_1),
             Some(JailContract {
-                version: "3.0.1".to_owned()
+                version: "3.0.1".to_owned(),
+                request_file_private_host: true,
+                secret_private_http: true,
+            })
+        );
+    }
+
+    #[test]
+    fn capabilities_detect_optional_request_file_and_secret_features() {
+        let without_request_file =
+            CAPABILITIES_3_0_1.replace(r#""request_file": true"#, r#""request_file": false"#);
+        assert_eq!(
+            parse_capabilities(&without_request_file),
+            Some(JailContract {
+                version: "3.0.1".to_owned(),
+                request_file_private_host: false,
+                secret_private_http: false,
+            })
+        );
+
+        let without_private_host = CAPABILITIES_3_0_1.replace(r#""private_host", "#, "");
+        assert_eq!(
+            parse_capabilities(&without_private_host),
+            Some(JailContract {
+                version: "3.0.1".to_owned(),
+                request_file_private_host: false,
+                secret_private_http: false,
+            })
+        );
+
+        let without_secret_feature = CAPABILITIES_3_0_1.replace(
+            r#""secret_private_http": true"#,
+            r#""secret_private_http": false"#,
+        );
+        assert_eq!(
+            parse_capabilities(&without_secret_feature),
+            Some(JailContract {
+                version: "3.0.1".to_owned(),
+                request_file_private_host: true,
+                secret_private_http: false,
+            })
+        );
+
+        let without_secret_kind = CAPABILITIES_3_0_1.replace(r#""secret", "#, "");
+        assert_eq!(
+            parse_capabilities(&without_secret_kind),
+            Some(JailContract {
+                version: "3.0.1".to_owned(),
+                request_file_private_host: true,
+                secret_private_http: false,
             })
         );
     }
@@ -539,7 +777,7 @@ mod tests {
     }
 
     #[test]
-    fn server_reach_forwards_only_ipv4_loopback() {
+    fn server_reach_classifies_loopback_remote_and_network_fallback() {
         for (url, reach) in [
             (
                 "http://127.0.0.1:49374",
@@ -558,11 +796,48 @@ mod tests {
                 "https://user:pw@localhost",
                 ServerReach::Loopback { port: 443 },
             ),
+            (
+                "http://192.168.0.90:49374",
+                ServerReach::Remote {
+                    host: "192.168.0.90".to_owned(),
+                    port: 49374,
+                    https: false,
+                },
+            ),
+            (
+                "https://Memory.Tail00000.ts.net:49374/base",
+                ServerReach::Remote {
+                    host: "memory.tail00000.ts.net".to_owned(),
+                    port: 49374,
+                    https: true,
+                },
+            ),
+            (
+                "https://memory.example.com",
+                ServerReach::Remote {
+                    host: "memory.example.com".to_owned(),
+                    port: 443,
+                    https: true,
+                },
+            ),
+            (
+                "http://100.64.1.2:49374",
+                ServerReach::Remote {
+                    host: "100.64.1.2".to_owned(),
+                    port: 49374,
+                    https: false,
+                },
+            ),
             ("http://[::1]:49374", ServerReach::Network),
-            ("http://192.168.0.90:49374", ServerReach::Network),
-            ("https://memory.example.com", ServerReach::Network),
+            ("http://[fd7a:115c:a1e0::1]:49374", ServerReach::Network),
+            ("http://0.0.0.0:49374", ServerReach::Network),
+            ("http://169.254.169.254:80", ServerReach::Network),
+            ("http://224.0.0.1:49374", ServerReach::Network),
+            ("http://localhost.:49374", ServerReach::Network),
+            ("http://localhost:0", ServerReach::Network),
             ("http://localhost:notaport", ServerReach::Network),
             ("localhost:49374", ServerReach::Network),
+            ("ftp://memory.example.com", ServerReach::Network),
             ("", ServerReach::Network),
         ] {
             assert_eq!(server_reach(url), reach, "{url}");
@@ -570,7 +845,75 @@ mod tests {
     }
 
     #[test]
-    fn contract_flags_are_grants_without_any_request() {
+    fn remote_request_plan_uses_private_host_only_for_https_and_adds_secret_for_plain_http() {
+        let full = parse_capabilities(CAPABILITIES_3_0_1).unwrap();
+        let no_secret = JailContract {
+            secret_private_http: false,
+            ..full.clone()
+        };
+        let no_request_file = JailContract {
+            request_file_private_host: false,
+            secret_private_http: false,
+            ..full.clone()
+        };
+
+        // Loopback and Network fallback emit no request manifest.
+        assert_eq!(
+            remote_request_plan(&full, &ServerReach::Loopback { port: 49374 }, true),
+            None
+        );
+        assert_eq!(
+            remote_request_plan(&full, &ServerReach::Network, true),
+            None
+        );
+
+        // Remote HTTPS: private_host only — NEVER secret (proxy tunnels TLS via CONNECT).
+        let https_reach = server_reach("https://memory.tail00000.ts.net:49374");
+        let https_plan = remote_request_plan(&full, &https_reach, true).unwrap();
+        assert!(!https_plan.secret_auth_token);
+        let parsed: serde_json::Value = serde_json::from_str(&https_plan.manifest_json).unwrap();
+        assert_eq!(parsed["version"], 1);
+        assert_eq!(parsed["requester"], "ai-memory");
+        let requests = parsed["requests"].as_array().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["kind"], "private_host");
+        assert_eq!(requests[0]["value"], "memory.tail00000.ts.net:49374");
+        assert!(requests[0].get("host").is_none());
+
+        // Remote plain HTTP with token + secret_private_http: private_host + secret.
+        let http_reach = server_reach("http://192.168.0.90:49374");
+        let http_plan = remote_request_plan(&full, &http_reach, true).unwrap();
+        assert!(http_plan.secret_auth_token);
+        let parsed: serde_json::Value = serde_json::from_str(&http_plan.manifest_json).unwrap();
+        let requests = parsed["requests"].as_array().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["kind"], "private_host");
+        assert_eq!(requests[0]["value"], "192.168.0.90:49374");
+        assert_eq!(requests[1]["kind"], "secret");
+        assert_eq!(requests[1]["value"], "AI_MEMORY_AUTH_TOKEN");
+        assert_eq!(requests[1]["host"], "192.168.0.90");
+
+        // Plain HTTP without token or without secret_private_http: private_host only.
+        let no_tok_plan = remote_request_plan(&full, &http_reach, false).unwrap();
+        assert!(!no_tok_plan.secret_auth_token);
+        let parsed: serde_json::Value = serde_json::from_str(&no_tok_plan.manifest_json).unwrap();
+        assert_eq!(parsed["requests"].as_array().unwrap().len(), 1);
+
+        let no_secret_plan = remote_request_plan(&no_secret, &http_reach, true).unwrap();
+        assert!(!no_secret_plan.secret_auth_token);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&no_secret_plan.manifest_json).unwrap();
+        assert_eq!(parsed["requests"].as_array().unwrap().len(), 1);
+
+        // Contract without request_file falls back to None (--network).
+        assert_eq!(
+            remote_request_plan(&no_request_file, &https_reach, true),
+            None
+        );
+    }
+
+    #[test]
+    fn contract_flags_emit_forward_port_request_file_or_network_fallback() {
         let toggles = [JailToggleChoice {
             stem: "github",
             enable: true,
@@ -578,7 +921,8 @@ mod tests {
         }];
         let flags = contract_flags(
             "claude",
-            ServerReach::Loopback { port: 49374 },
+            &ServerReach::Loopback { port: 49374 },
+            None,
             &["AI_MEMORY_SERVER_URL", "ANTHROPIC_API_KEY"],
             &toggles,
             &[(Path::new("/src/sibling"), false)],
@@ -605,9 +949,43 @@ mod tests {
             !strings(&flags)
                 .iter()
                 .any(|flag| flag == "--request-file" || flag == "--request"),
-            "every request is a separate prompt in ai-jail"
+            "loopback launches need no request file"
         );
-        let lan = contract_flags("codex", ServerReach::Network, &[], &[], &[]);
+
+        let remote = server_reach("https://memory.tail00000.ts.net:49374");
+        let manifest = Path::new("/data/jail-requests/abc.json");
+        let remote_flags = contract_flags("codex", &remote, Some(manifest), &[], &[], &[]);
+        assert_eq!(
+            strings(&remote_flags),
+            [
+                "--harness",
+                "codex",
+                "--request-file",
+                "/data/jail-requests/abc.json",
+                "--agent-state",
+                "--no-save-config",
+            ]
+        );
+        assert!(
+            !strings(&remote_flags)
+                .iter()
+                .any(|flag| flag == "--network"),
+            "filtered remote launch must not open full --network"
+        );
+
+        let fallback_remote = contract_flags("codex", &remote, None, &[], &[], &[]);
+        assert_eq!(
+            strings(&fallback_remote),
+            [
+                "--harness",
+                "codex",
+                "--network",
+                "--agent-state",
+                "--no-save-config",
+            ]
+        );
+
+        let lan = contract_flags("codex", &ServerReach::Network, None, &[], &[], &[]);
         assert_eq!(
             strings(&lan),
             [
@@ -671,7 +1049,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_missing_backend_or_drifted_access_refuses() {
+    fn status_refusal_distinguishes_first_run_from_existing_profile_pending_request() {
         let with = |code: &str| JailStatus {
             blockers: vec![(code.to_owned(), "why".to_owned())],
         };
@@ -686,11 +1064,31 @@ mod tests {
             status_refusal(&with("backend_unavailable")),
             Some(JailRefusal::Backend("why".to_owned()))
         );
-        for code in [
-            "onboarding_required",
-            "required_grant_not_approved",
-            "future_code",
-        ] {
+        // On an existing profile (no `onboarding_required`), a pending request
+        // causes ai-jail to exit 3 instead of onboarding, so refuse upfront
+        // with the exact `configure --request-file` command.
+        assert_eq!(
+            status_refusal(&with("required_grant_not_approved")),
+            Some(JailRefusal::PendingRequest("why".to_owned()))
+        );
+        // On a fresh project, ai-jail emits BOTH `onboarding_required` and
+        // `required_grant_not_approved`: leave it to ai-jail's own onboarding
+        // TUI so the user approves the staged request in one flow.
+        let fresh_with_request = JailStatus {
+            blockers: vec![
+                (
+                    "onboarding_required".to_owned(),
+                    "Interactive onboarding is required before launch".to_owned(),
+                ),
+                (
+                    "required_grant_not_approved".to_owned(),
+                    "One or more wrapper requests are pending approval".to_owned(),
+                ),
+            ],
+        };
+        assert_eq!(status_refusal(&fresh_with_request), None);
+
+        for code in ["onboarding_required", "future_code"] {
             assert_eq!(status_refusal(&with(code)), None, "{code}");
         }
         assert_eq!(status_refusal(&JailStatus::default()), None);

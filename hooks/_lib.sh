@@ -1257,6 +1257,58 @@ ai_memory_capture_owned_externally() {
     esac
 }
 
+# True when URL "$1" targets this machine's loopback (`localhost`,
+# `127.0.0.0/8`, or `[::1]`) over http/https without userinfo. Loopback calls
+# bypass environment proxies (`--noproxy '*'`) because sandboxes such as
+# ai-jail export `HTTP_PROXY` with an empty `NO_PROXY`; non-loopback calls
+# keep environment proxies active so filtered-egress jails can reach a remote
+# server through the sandbox proxy.
+_am_is_loopback_url() {
+    case "$1" in
+        http://*) _amrest=${1#http://} ;;
+        https://*) _amrest=${1#https://} ;;
+        *) return 1 ;;
+    esac
+    _amauth=${_amrest%%/*}
+    _amauth=${_amauth%%\?*}
+    _amauth=${_amauth%%#*}
+    case "$_amauth" in
+        *@*) return 1 ;;
+        '[::1]'|'[::1]':*) return 0 ;;
+    esac
+    _amhost=${_amauth%%:*}
+    _amhost=$(printf '%s' "$_amhost" | tr '[:upper:]' '[:lower:]')
+    case "$_amhost" in
+        localhost) return 0 ;;
+        127.*)
+            _amrest4=${_amhost#127.}
+            _amo2=${_amrest4%%.*}
+            _amrest4=${_amrest4#"$_amo2".}
+            _amo3=${_amrest4%%.*}
+            _amo4=${_amrest4#"$_amo3".}
+            [ "$_amhost" = "127.$_amo2.$_amo3.$_amo4" ] || return 1
+            for _amo in "$_amo2" "$_amo3" "$_amo4"; do
+                case "$_amo" in
+                    ''|*[!0-9]*) return 1 ;;
+                esac
+                [ "$_amo" -le 255 ] 2>/dev/null || return 1
+            done
+            return 0
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+_am_curl_for_url() {
+    _amcurl_url="$1"
+    shift
+    if _am_is_loopback_url "$_amcurl_url"; then
+        curl -s --noproxy '*' "$@"
+    else
+        curl -s "$@"
+    fi
+}
+
 ai_memory_post_hook() {
     # Every shell hook produces its event here, and the spool and piggyback
     # drain hang off the result below, so this one check suppresses all three.
@@ -1286,13 +1338,13 @@ ai_memory_post_hook() {
     if [ -n "$_amhdr" ]; then
         # `-H @file`: curl reads the header from disk, so the bearer never
         # appears in curl's argv the way an inline `-H` would (#552).
-        _amcode=$(printf '%s' "$_ambody" | curl -s --noproxy '*' --max-time 0.2 -H "X-AI-Memory-Client: hook-sh" -o /dev/null \
+        _amcode=$(printf '%s' "$_ambody" | _am_curl_for_url "$_amurl" --max-time 0.2 -H "X-AI-Memory-Client: hook-sh" -o /dev/null \
             -w '%{http_code}' -X POST "$_amurl" \
             -H "Content-Type: application/json" \
             -H @"$_amhdr" \
             --data-binary @- 2>/dev/null) || _amcode=000
     else
-        _amcode=$(printf '%s' "$_ambody" | curl -s --noproxy '*' --max-time 0.2 -H "X-AI-Memory-Client: hook-sh" -o /dev/null \
+        _amcode=$(printf '%s' "$_ambody" | _am_curl_for_url "$_amurl" --max-time 0.2 -H "X-AI-Memory-Client: hook-sh" -o /dev/null \
             -w '%{http_code}' -X POST "$_amurl" \
             -H "Content-Type: application/json" \
             --data-binary @- 2>/dev/null) || _amcode=000
@@ -1353,11 +1405,11 @@ ai_memory_get_handoff() {
     fi
     if [ -n "$_amhdr" ]; then
         _amhandoff_rc=0
-        _amhandoff=$(curl -s --noproxy '*' --max-time 1.0 -H "X-AI-Memory-Client: hook-sh" -w '\n%{http_code}' "$_amurl" -H @"$_amhdr") || _amhandoff_rc=$?
+        _amhandoff=$(_am_curl_for_url "$_amurl" --max-time 1.0 -H "X-AI-Memory-Client: hook-sh" -w '\n%{http_code}' "$_amurl" -H @"$_amhdr") || _amhandoff_rc=$?
         [ -z "$_amenvhdr" ] || rm -f "$_amenvhdr"
         [ "$_amhandoff_rc" -eq 0 ] || return "$_amhandoff_rc"
     else
-        _amhandoff=$(curl -s --noproxy '*' --max-time 1.0 -H "X-AI-Memory-Client: hook-sh" -w '\n%{http_code}' "$_amurl") || return $?
+        _amhandoff=$(_am_curl_for_url "$_amurl" --max-time 1.0 -H "X-AI-Memory-Client: hook-sh" -w '\n%{http_code}' "$_amurl") || return $?
     fi
     # Appending the status preserves the body's final newlines in the command
     # substitution. Redirect and error bodies must never become agent context.
@@ -1634,13 +1686,13 @@ ai_memory_drain_spool() {
         if [ -n "$_amdtok" ]; then
             _amdhdr="$_amddir/.drain-header.$$"
             (umask 077; printf 'Authorization: Bearer %s\n' "$_amdtok" >"$_amdhdr") 2>/dev/null || continue
-            _amdcode=$(printf '%s' "$_amdbody" | curl -s --noproxy '*' --max-time 2.0 -H "X-AI-Memory-Client: hook-sh" -o /dev/null \
+            _amdcode=$(printf '%s' "$_amdbody" | _am_curl_for_url "$_amdurl" --max-time 2.0 -H "X-AI-Memory-Client: hook-sh" -o /dev/null \
                 -w '%{http_code}' -X POST "$_amdurl" \
                 -H "Content-Type: application/json" -H @"$_amdhdr" \
                 --data-binary @- 2>/dev/null) || _amdcode=000
             rm -f "$_amdhdr" 2>/dev/null || true
         else
-            _amdcode=$(printf '%s' "$_amdbody" | curl -s --noproxy '*' --max-time 2.0 -H "X-AI-Memory-Client: hook-sh" -o /dev/null \
+            _amdcode=$(printf '%s' "$_amdbody" | _am_curl_for_url "$_amdurl" --max-time 2.0 -H "X-AI-Memory-Client: hook-sh" -o /dev/null \
                 -w '%{http_code}' -X POST "$_amdurl" \
                 -H "Content-Type: application/json" \
                 --data-binary @- 2>/dev/null) || _amdcode=000

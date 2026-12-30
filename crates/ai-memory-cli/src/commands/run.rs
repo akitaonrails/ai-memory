@@ -15,26 +15,26 @@ use ai_memory_core::{
 };
 use ai_memory_workstream::{
     AmbiguousNativeSession, ClaudeContinuation, ExportedTranscript, FORWARDED_ENV_NAMES,
-    JailChecklistItem, JailHostFacts, JailRefusal, JailRisk, JailSupport, JailToggleChoice,
-    JailToggleKind, LaunchMode, LaunchPlan, LaunchRoots, ManagedHarness, NativeSessionCandidate,
-    ServerReach, ai_jail_contract, ai_jail_harness_name, ai_jail_support,
-    allows_native_session_adoption, antigravity_cleared_from, antigravity_requests_continue,
-    apply_opencode_private_server, apply_yolo, build_ai_jail_invocation, build_launch_plan,
-    build_launch_plan_with_env_lookup, checklist_reason, claude_continued_session,
-    claude_continued_sessions, claude_live_background_attach_id, claude_session_ran_in_background,
-    clean_path, codex_no_daemon_position, contract_flags, contract_invocation,
-    contract_status_invocation, crush_global_config_path, discover_native_session,
-    export_transcript, export_transcript_page, find_kiro_v3_migrated_session, harness_env_names,
-    has_native_session_selector, inside_ai_jail_here, inspect_repository,
-    is_interactive_session_invocation, is_kiro_v3_session_id, jail_checklist, jail_spec,
-    jail_toggle, kiro_explicit_session_id, kiro_harness_from_source_cursor,
-    kiro_selects_non_default_engine, kiro_selects_v2_engine, kiro_selects_v3_engine,
-    kiro_v3_migrated_v2_uuid, kiro_v3_resume_uses_default_store, kiro_yolo_engine_is_unverified,
-    list_native_sessions, marked_choices, native_session_exists, native_session_in_checkout,
-    native_store_root, omp_profile_flag, omp_profile_flag_env, parse_jail_toggles, parse_status,
-    rewrite_antigravity_continue, server_reach, status_refusal, store_override_vars,
-    transcript_baseline, transcript_interval_digests, usable_ai_jail_here,
-    wait_for_transcript_flush,
+    JailChecklistItem, JailContract, JailHostFacts, JailRefusal, JailRisk, JailSupport,
+    JailToggleChoice, JailToggleKind, LaunchMode, LaunchPlan, LaunchRoots, ManagedHarness,
+    NativeSessionCandidate, RemoteRequestPlan, ServerReach, ai_jail_contract, ai_jail_harness_name,
+    ai_jail_support, allows_native_session_adoption, antigravity_cleared_from,
+    antigravity_requests_continue, apply_opencode_private_server, apply_yolo,
+    build_ai_jail_invocation, build_launch_plan, build_launch_plan_with_env_lookup,
+    checklist_reason, claude_continued_session, claude_continued_sessions,
+    claude_live_background_attach_id, claude_session_ran_in_background, clean_path,
+    codex_no_daemon_position, contract_flags, contract_invocation, contract_status_invocation,
+    crush_global_config_path, discover_native_session, export_transcript, export_transcript_page,
+    find_kiro_v3_migrated_session, harness_env_names, has_native_session_selector,
+    inside_ai_jail_here, inspect_repository, is_interactive_session_invocation,
+    is_kiro_v3_session_id, jail_checklist, jail_spec, jail_toggle, kiro_explicit_session_id,
+    kiro_harness_from_source_cursor, kiro_selects_non_default_engine, kiro_selects_v2_engine,
+    kiro_selects_v3_engine, kiro_v3_migrated_v2_uuid, kiro_v3_resume_uses_default_store,
+    kiro_yolo_engine_is_unverified, list_native_sessions, marked_choices, native_session_exists,
+    native_session_in_checkout, native_store_root, omp_profile_flag, omp_profile_flag_env,
+    parse_jail_toggles, parse_status, remote_request_plan, rewrite_antigravity_continue,
+    server_reach, status_refusal, store_override_vars, transcript_baseline,
+    transcript_interval_digests, usable_ai_jail_here, wait_for_transcript_flush,
 };
 use anyhow::{Context as _, Result, anyhow};
 use clap::ValueEnum as _;
@@ -4162,8 +4162,8 @@ struct ContractTarget {
     managed: ManagedHarness,
     /// The `--harness` name.
     harness: &'static str,
-    /// ai-jail's version, for the summary line.
-    version: String,
+    /// Capabilities advertised by `ai-jail capabilities --json`.
+    contract: JailContract,
 }
 
 /// The contract target for `harness`, or `None` to keep the flag-based
@@ -4180,7 +4180,7 @@ fn jail_contract_for(
     Some(ContractTarget {
         managed,
         harness: name,
-        version: contract.version,
+        contract,
     })
 }
 
@@ -4205,8 +4205,129 @@ struct ContractExec<'a> {
     resolved: &'a [(&'static str, String)],
 }
 
+/// Persist a remote-server `--request-file` manifest under
+/// `<data_dir>/jail-requests/<sha256-prefix>.json` in a way that satisfies
+/// ai-jail's host-file security invariants: absolute path outside the project
+/// checkout, non-symlink, user-owned, non-hard-linked regular file, mode
+/// `0600` inside a `0700` directory, written atomically (tmp + sync + rename).
+fn write_jail_request_manifest(
+    data_dir: &Path,
+    checkout_root: &Path,
+    manifest_json: &str,
+) -> Result<PathBuf> {
+    use sha2::{Digest as _, Sha256};
+
+    let dir = data_dir.join("jail-requests");
+    if let Ok(meta) = std::fs::symlink_metadata(&dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err(anyhow!(
+            "refusing to write ai-jail request manifest through symlink directory {}",
+            dir.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        if !dir.exists() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)
+                .with_context(|| {
+                    format!("creating ai-jail request manifest dir {}", dir.display())
+                })?;
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("setting permissions on {}", dir.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("creating ai-jail request manifest dir {}", dir.display()))?;
+    }
+
+    let canonical_dir = dir
+        .canonicalize()
+        .with_context(|| format!("resolving ai-jail request manifest dir {}", dir.display()))?;
+    let canonical_checkout = checkout_root
+        .canonicalize()
+        .with_context(|| format!("resolving checkout root {}", checkout_root.display()))?;
+    if canonical_dir.starts_with(&canonical_checkout) {
+        return Err(anyhow!(
+            "ai-jail request manifest directory {} must live outside the project checkout {}",
+            canonical_dir.display(),
+            canonical_checkout.display()
+        ));
+    }
+
+    let digest = Sha256::digest(manifest_json.as_bytes());
+    let mut name = String::with_capacity(21);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut name, "{byte:02x}");
+    }
+    name.push_str(".json");
+    let target = canonical_dir.join(&name);
+
+    if let Ok(meta) = std::fs::symlink_metadata(&target)
+        && meta.file_type().is_symlink()
+    {
+        return Err(anyhow!(
+            "refusing to overwrite symlinked ai-jail request manifest {}",
+            target.display()
+        ));
+    }
+
+    let nonce = uuid::Uuid::new_v4().simple();
+    let tmp = canonical_dir.join(format!(".{name}.{nonce}.tmp"));
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let write_result = (|| -> Result<()> {
+        use std::io::Write as _;
+        let mut file = open.open(&tmp).with_context(|| {
+            format!(
+                "creating temporary ai-jail request manifest {}",
+                tmp.display()
+            )
+        })?;
+        file.write_all(manifest_json.as_bytes()).with_context(|| {
+            format!(
+                "writing temporary ai-jail request manifest {}",
+                tmp.display()
+            )
+        })?;
+        file.sync_all().with_context(|| {
+            format!(
+                "syncing temporary ai-jail request manifest {}",
+                tmp.display()
+            )
+        })?;
+        drop(file);
+        std::fs::rename(&tmp, &target).with_context(|| {
+            format!(
+                "renaming ai-jail request manifest {} into {}",
+                tmp.display(),
+                target.display()
+            )
+        })?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
+    Ok(target)
+}
+
 /// Supervise an ai-jail 3.0.1+ launch (docs/design-yolo-safety-ai-jail.md §6):
-/// declare the harness, pass what it needs as command-line grants, ask the
+/// declare the harness, pass what it needs as command-line grants (plus a
+/// scoped `--request-file` for a remote server when supported), ask the
 /// read-only `status --json` whether the launch can start, and supervise.
 async fn exec_under_ai_jail_contract(
     ai_jail: &Path,
@@ -4219,14 +4340,37 @@ async fn exec_under_ai_jail_contract(
 ) -> Result<i32> {
     let i18n = &config.i18n;
     let reach = server_reach(&config.server_url);
+    let has_auth_token = config
+        .runtime_env
+        .var_os("AI_MEMORY_AUTH_TOKEN")
+        .is_some_and(|val| !val.to_string_lossy().trim().is_empty());
+    let remote_plan = remote_request_plan(&exec.contract.contract, &reach, has_auth_token);
+    let request_file = match &remote_plan {
+        Some(plan) => Some(write_jail_request_manifest(
+            &config.data_dir,
+            scope.cwd,
+            &plan.manifest_json,
+        )?),
+        None => None,
+    };
     let folder_pairs: Vec<(&Path, bool)> = folders
         .iter()
         .map(|folder| (folder.path.as_path(), folder.writable))
         .collect();
-    let env_names = harness_env_names(exec.contract.managed, exec.present);
+    let mut env_names = harness_env_names(exec.contract.managed, exec.present);
+    if remote_plan
+        .as_ref()
+        .is_some_and(|plan| plan.secret_auth_token)
+    {
+        // Keep the real bearer on the host proxy: ai-jail's `secret` grant
+        // injects a phantom placeholder inside the sandbox and substitutes the
+        // real host env value on approved plain-HTTP requests.
+        env_names.retain(|name| *name != "AI_MEMORY_AUTH_TOKEN");
+    }
     let flags = contract_flags(
         exec.contract.harness,
-        reach,
+        &reach,
+        request_file.as_deref(),
         &env_names,
         toggles,
         &folder_pairs,
@@ -4241,13 +4385,20 @@ async fn exec_under_ai_jail_contract(
             i18n,
             ai_jail,
             exec.contract.harness,
+            request_file.as_deref(),
             refusal,
         ));
     }
     eprintln!("{}", jail_summary(toggles, false, folders));
     eprintln!(
         "{}",
-        contract_summary(i18n, &exec.contract.version, exec.contract.harness, reach)
+        contract_summary(
+            i18n,
+            &exec.contract.contract.version,
+            exec.contract.harness,
+            &reach,
+            remote_plan.as_ref(),
+        )
     );
     supervise_under_ai_jail(
         ai_jail,
@@ -4261,11 +4412,13 @@ async fn exec_under_ai_jail_contract(
 }
 
 /// The error for a launch `status --json` says cannot start, quoting
-/// ai-jail's reason. Drifted access names the command that reviews it again.
+/// ai-jail's reason. Drifted access and pending remote-server requests name
+/// the exact command that reviews them.
 fn jail_refusal_error(
     i18n: &ai_memory_core::i18n::Localizer,
     ai_jail: &Path,
     harness: &str,
+    request_file: Option<&Path>,
     refusal: JailRefusal,
 ) -> anyhow::Error {
     match refusal {
@@ -4285,6 +4438,22 @@ fn jail_refusal_error(
                 )
             ))
         }
+        JailRefusal::PendingRequest(message) => {
+            let jail_cmd = super::render_shared::shell_quote(&ai_jail.to_string_lossy());
+            let review = match request_file {
+                Some(path) => format!(
+                    "{jail_cmd} configure --harness {harness} --request-file {}",
+                    super::render_shared::shell_quote(&path.to_string_lossy())
+                ),
+                None => format!("{jail_cmd} configure --harness {harness}"),
+            };
+            anyhow!(diagnostic(
+                i18n,
+                format!(
+                    "ai-jail needs approval for this project's memory server request: {message}. Review it with: {review}"
+                )
+            ))
+        }
     }
 }
 
@@ -4294,13 +4463,28 @@ fn contract_summary(
     i18n: &ai_memory_core::i18n::Localizer,
     version: &str,
     harness: &str,
-    reach: ServerReach,
+    reach: &ServerReach,
+    remote_plan: Option<&RemoteRequestPlan>,
 ) -> String {
-    let server = match reach {
-        ServerReach::Loopback { port } => {
+    let server = match (reach, remote_plan) {
+        (ServerReach::Loopback { port }, _) => {
             diagnostic(i18n, format!("memory server through forwarded port {port}"))
         }
-        ServerReach::Network => {
+        (ServerReach::Remote { host, port, .. }, Some(plan)) if plan.secret_auth_token => {
+            let endpoint = format!("{host}:{port}");
+            diagnostic(
+                i18n,
+                format!("memory server {endpoint} through filtered proxy, token kept on host"),
+            )
+        }
+        (ServerReach::Remote { host, port, .. }, Some(_)) => {
+            let endpoint = format!("{host}:{port}");
+            diagnostic(
+                i18n,
+                format!("memory server {endpoint} through filtered proxy"),
+            )
+        }
+        (ServerReach::Remote { .. }, None) | (ServerReach::Network, _) => {
             i18n.diagnostic("full network, because the memory server is not on this machine")
         }
     };
@@ -7917,14 +8101,37 @@ mod tests {
         assert_eq!(
             contract_summary(
                 &i18n,
-                "3.0.1",
+                "3.10.3",
                 "claude",
-                ServerReach::Loopback { port: 49374 }
+                &ServerReach::Loopback { port: 49374 },
+                None,
             ),
-            "ai-memory: ai-jail 3.0.1 reviews the rest of the access for claude (memory server through forwarded port 49374)"
+            "ai-memory: ai-jail 3.10.3 reviews the rest of the access for claude (memory server through forwarded port 49374)"
+        );
+        let remote = server_reach("https://memory.tail00000.ts.net:49374");
+        let https_plan = RemoteRequestPlan {
+            manifest_json: "{}".to_owned(),
+            secret_auth_token: false,
+        };
+        assert_eq!(
+            contract_summary(&i18n, "3.10.3", "antigravity", &remote, Some(&https_plan)),
+            "ai-memory: ai-jail 3.10.3 reviews the rest of the access for antigravity (memory server memory.tail00000.ts.net:49374 through filtered proxy)"
+        );
+        let lan = server_reach("http://192.168.0.90:49374");
+        let http_secret_plan = RemoteRequestPlan {
+            manifest_json: "{}".to_owned(),
+            secret_auth_token: true,
+        };
+        assert_eq!(
+            contract_summary(&i18n, "3.10.3", "claude", &lan, Some(&http_secret_plan)),
+            "ai-memory: ai-jail 3.10.3 reviews the rest of the access for claude (memory server 192.168.0.90:49374 through filtered proxy, token kept on host)"
         );
         assert!(
-            contract_summary(&i18n, "3.0.1", "codex", ServerReach::Network)
+            contract_summary(&i18n, "3.0.1", "codex", &ServerReach::Network, None)
+                .contains("full network, because the memory server is not on this machine")
+        );
+        assert!(
+            contract_summary(&i18n, "3.0.1", "codex", &remote, None)
                 .contains("full network, because the memory server is not on this machine")
         );
     }
@@ -16515,6 +16722,346 @@ mod tests {
             "false",
             "jailed re-exec must receive AI_MEMORY_RUN_AUTOWIRE=false even if host env set true"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_jail_request_manifest_enforces_owner_only_mode_and_refuses_checkout_or_symlinks() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let checkout = tmp.path().join("repo");
+        std::fs::create_dir_all(&checkout).unwrap();
+
+        // Legitimate control: sibling data_dir succeeds with 0700 dir + 0600 file.
+        let path = write_jail_request_manifest(&data_dir, &checkout, r#"{"version":1}"#).unwrap();
+        assert!(path.is_absolute());
+        assert!(!path.starts_with(checkout.canonicalize().unwrap()));
+        let dir_mode = std::fs::metadata(data_dir.join("jail-requests"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let file_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), r#"{"version":1}"#);
+
+        // Adversarial 1: data_dir inside the project checkout is refused.
+        let inside_checkout = checkout.join(".ai-memory-data");
+        let err = write_jail_request_manifest(&inside_checkout, &checkout, r#"{"version":1}"#)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("must live outside the project checkout"),
+            "{err:#}"
+        );
+
+        // Adversarial 2: symlinked manifest target is refused without touching its target.
+        let outside_victim = tmp.path().join("victim.json");
+        std::fs::write(&outside_victim, "untouched").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        symlink(&outside_victim, &path).unwrap();
+        let err =
+            write_jail_request_manifest(&data_dir, &checkout, r#"{"version":1}"#).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err:#}");
+        assert_eq!(
+            std::fs::read_to_string(&outside_victim).unwrap(),
+            "untouched"
+        );
+
+        // Adversarial 3: symlinked jail-requests directory is refused.
+        let symlinked_data = tmp.path().join("symlinked-data");
+        std::fs::create_dir_all(&symlinked_data).unwrap();
+        let real_dir = tmp.path().join("redirect-dir");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        symlink(&real_dir, symlinked_data.join("jail-requests")).unwrap();
+        let err = write_jail_request_manifest(&symlinked_data, &checkout, r#"{"version":1}"#)
+            .unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err:#}");
+        assert_eq!(std::fs::read_dir(&real_dir).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_under_ai_jail_contract_uses_request_file_for_remote_servers_and_guards_tokens() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&repo).unwrap();
+        let argv_file = tmp.path().join("jail-argv.txt");
+        let status_file = tmp.path().join("status.json");
+        let fake_jail = tmp.path().join("ai-jail");
+        std::fs::write(
+            &fake_jail,
+            format!(
+                "#!/bin/sh\n\
+                 for arg in \"$@\"; do\n\
+                 [ \"$arg\" = -- ] && break\n\
+                 if [ \"$arg\" = status ]; then cat '{}'; exit 0; fi\n\
+                 done\n\
+                 printf '%s\\n' \"$@\" > '{}'\n",
+                status_file.display(),
+                argv_file.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_jail, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let status_ok = r#"{"version":"3.10.3","schema_version":1,"blockers":[]}"#;
+        std::fs::write(&status_file, status_ok).unwrap();
+
+        let contract_full = ContractTarget {
+            managed: ManagedHarness::Antigravity,
+            harness: "antigravity",
+            contract: JailContract {
+                version: "3.10.3".to_owned(),
+                request_file_private_host: true,
+                secret_private_http: true,
+            },
+        };
+        let support = JailSupport::default();
+
+        // 1) Remote HTTPS: --request-file with private_host ONLY, no --network,
+        //    AI_MEMORY_AUTH_TOKEN kept in --env, never written to manifest or argv.
+        let https_config = Config {
+            data_dir: data_dir.clone(),
+            server_url: "https://memory.tail00000.ts.net:49374".into(),
+            runtime_env: crate::config::RuntimeEnv::with_process_env_for_tests(&[(
+                "AI_MEMORY_AUTH_TOKEN",
+                "aim_super_secret_https",
+            )]),
+            ..Config::default()
+        };
+        let code = exec_under_ai_jail(
+            &fake_jail,
+            &https_config,
+            JailSupervisorScope {
+                cwd: &repo,
+                workspace: "default",
+                project: "app",
+                explicit_project_id: None,
+            },
+            JailLaunch {
+                support: &support,
+                contract: Some(&contract_full),
+                harness: Some(ManagedHarness::Antigravity),
+            },
+            &[],
+            false,
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+
+        let argv: Vec<String> = std::fs::read_to_string(&argv_file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert!(!argv.iter().any(|a| a == "--network"), "{argv:?}");
+        assert!(
+            argv.windows(2)
+                .any(|p| p == ["--env", "AI_MEMORY_AUTH_TOKEN"]),
+            "HTTPS remote must keep AI_MEMORY_AUTH_TOKEN in --env: {argv:?}"
+        );
+        assert!(
+            !argv.iter().any(|a| a.contains("aim_super_secret_https")),
+            "token value must never appear in argv"
+        );
+        let req_path = argv
+            .windows(2)
+            .find(|p| p[0] == "--request-file")
+            .map(|p| PathBuf::from(&p[1]))
+            .expect("--request-file passed");
+        let manifest_text = std::fs::read_to_string(&req_path).unwrap();
+        assert!(!manifest_text.contains("aim_super_secret_https"));
+        let manifest: serde_json::Value = serde_json::from_str(&manifest_text).unwrap();
+        assert_eq!(manifest["version"], 1);
+        assert_eq!(manifest["requester"], "ai-memory");
+        assert_eq!(manifest["requests"].as_array().unwrap().len(), 1);
+        assert_eq!(manifest["requests"][0]["kind"], "private_host");
+        assert_eq!(
+            manifest["requests"][0]["value"],
+            "memory.tail00000.ts.net:49374"
+        );
+
+        // 2) Remote plain HTTP with token + secret_private_http: private_host +
+        //    secret in manifest, AI_MEMORY_AUTH_TOKEN omitted from --env.
+        let http_config = Config {
+            data_dir: data_dir.clone(),
+            server_url: "http://192.168.0.90:49374".into(),
+            runtime_env: crate::config::RuntimeEnv::with_process_env_for_tests(&[(
+                "AI_MEMORY_AUTH_TOKEN",
+                "aim_super_secret_http",
+            )]),
+            ..Config::default()
+        };
+        let code = exec_under_ai_jail(
+            &fake_jail,
+            &http_config,
+            JailSupervisorScope {
+                cwd: &repo,
+                workspace: "default",
+                project: "app",
+                explicit_project_id: None,
+            },
+            JailLaunch {
+                support: &support,
+                contract: Some(&contract_full),
+                harness: Some(ManagedHarness::Antigravity),
+            },
+            &[],
+            false,
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+
+        let argv: Vec<String> = std::fs::read_to_string(&argv_file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert!(!argv.iter().any(|a| a == "--network"), "{argv:?}");
+        assert!(
+            !argv
+                .windows(2)
+                .any(|p| p == ["--env", "AI_MEMORY_AUTH_TOKEN"]),
+            "plain HTTP with secret_private_http must omit --env AI_MEMORY_AUTH_TOKEN: {argv:?}"
+        );
+        let req_path = argv
+            .windows(2)
+            .find(|p| p[0] == "--request-file")
+            .map(|p| PathBuf::from(&p[1]))
+            .expect("--request-file passed");
+        let manifest_text = std::fs::read_to_string(&req_path).unwrap();
+        assert!(!manifest_text.contains("aim_super_secret_http"));
+        let manifest: serde_json::Value = serde_json::from_str(&manifest_text).unwrap();
+        assert_eq!(manifest["requests"].as_array().unwrap().len(), 2);
+        assert_eq!(manifest["requests"][0]["kind"], "private_host");
+        assert_eq!(manifest["requests"][0]["value"], "192.168.0.90:49374");
+        assert_eq!(manifest["requests"][1]["kind"], "secret");
+        assert_eq!(manifest["requests"][1]["value"], "AI_MEMORY_AUTH_TOKEN");
+        assert_eq!(manifest["requests"][1]["host"], "192.168.0.90");
+
+        // 3) Existing profile with required_grant_not_approved refuses before
+        //    launch and prints `ai-jail configure --harness ... --request-file ...`.
+        std::fs::remove_file(&argv_file).unwrap();
+        std::fs::write(
+            &status_file,
+            r#"{"version":"3.10.3","schema_version":1,"blockers":[{"code":"required_grant_not_approved","message":"One or more wrapper requests are pending approval"}]}"#,
+        )
+        .unwrap();
+        let err = exec_under_ai_jail(
+            &fake_jail,
+            &https_config,
+            JailSupervisorScope {
+                cwd: &repo,
+                workspace: "default",
+                project: "app",
+                explicit_project_id: None,
+            },
+            JailLaunch {
+                support: &support,
+                contract: Some(&contract_full),
+                harness: Some(ManagedHarness::Antigravity),
+            },
+            &[],
+            false,
+            &[],
+            None,
+        )
+        .await
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("configure --harness antigravity --request-file"),
+            "{msg}"
+        );
+        assert!(!argv_file.exists(), "must not exec ai-jail when refused");
+
+        // 4) Fresh project (onboarding_required + required_grant_not_approved)
+        //    proceeds to launch so ai-jail's own onboarding reviews the manifest.
+        std::fs::write(
+            &status_file,
+            r#"{"version":"3.10.3","schema_version":1,"blockers":[{"code":"onboarding_required","message":"Interactive onboarding is required"},{"code":"required_grant_not_approved","message":"pending"}]}"#,
+        )
+        .unwrap();
+        let code = exec_under_ai_jail(
+            &fake_jail,
+            &https_config,
+            JailSupervisorScope {
+                cwd: &repo,
+                workspace: "default",
+                project: "app",
+                explicit_project_id: None,
+            },
+            JailLaunch {
+                support: &support,
+                contract: Some(&contract_full),
+                harness: Some(ManagedHarness::Antigravity),
+            },
+            &[],
+            false,
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+        assert!(
+            argv_file.exists(),
+            "first run must proceed to ai-jail onboarding"
+        );
+
+        // 5) Contract without request_file falls back cleanly to --network.
+        std::fs::write(&status_file, status_ok).unwrap();
+        let contract_no_rf = ContractTarget {
+            managed: ManagedHarness::Antigravity,
+            harness: "antigravity",
+            contract: JailContract {
+                version: "3.0.1".to_owned(),
+                request_file_private_host: false,
+                secret_private_http: false,
+            },
+        };
+        let code = exec_under_ai_jail(
+            &fake_jail,
+            &https_config,
+            JailSupervisorScope {
+                cwd: &repo,
+                workspace: "default",
+                project: "app",
+                explicit_project_id: None,
+            },
+            JailLaunch {
+                support: &support,
+                contract: Some(&contract_no_rf),
+                harness: Some(ManagedHarness::Antigravity),
+            },
+            &[],
+            false,
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+        let argv: Vec<String> = std::fs::read_to_string(&argv_file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert!(argv.iter().any(|a| a == "--network"), "{argv:?}");
+        assert!(!argv.iter().any(|a| a == "--request-file"), "{argv:?}");
     }
 
     #[cfg(unix)]

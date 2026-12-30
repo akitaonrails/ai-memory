@@ -625,9 +625,15 @@ ai-memory run --yolo claude
   `AI_MEMORY_*` variables, and only that harness's own API key (a Claude jail
   never gets your OpenAI key). A memory server on this machine is reached
   through one forwarded port, so the network stays filtered unless you open
-  it in ai-jail's review; a server on another machine keeps full network,
-  which ai-jail labels OPEN. Copilot and Command Code, which ai-jail has no
-  preset for, keep the checklist above.
+  it in ai-jail's review. A LAN, Tailscale, or remote HTTP(S) server uses a
+  scoped `--request-file` (`private_host` for that `<host>:<port>`, plus a
+  host-proxy `secret` for `AI_MEMORY_AUTH_TOKEN` on plain HTTP when supported)
+  so the rest of the network stays filtered instead of falling back to
+  `--network`; on an already-onboarded project, ai-memory prints the exact
+  `ai-jail configure --harness … --request-file …` command to approve it once.
+  IPv6 literals and older ai-jail builds without `request_file` still fall back
+  to `--network`. Copilot and Command Code, which ai-jail has no preset for,
+  keep the checklist above.
 - **Already inside ai-jail.** Both prompts are skipped and the run proceeds
   directly, so `ai-jail ai-memory run … --yolo` sees no extra friction.
   Detection is Linux (`ai-sandbox` hostname) / macOS (`PS1` starting with

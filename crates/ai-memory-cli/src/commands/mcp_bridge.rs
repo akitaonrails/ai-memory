@@ -421,12 +421,13 @@ pub(crate) fn upstream_config(
     Ok(config)
 }
 
-/// The upstream transport for `server_url`, built on a client that ignores
+/// The upstream transport for `server_url`. Loopback targets bypass
 /// `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY`, as the hooks' client does
-/// (`hook_capture::build_client`). rmcp's default client reads them, so a
-/// sandbox that exports a proxy with an empty `NO_PROXY` (ai-jail) sent the
-/// loopback `initialize` to that proxy, which answered 405. Pooling and
-/// redirects are off, as in rmcp's default.
+/// (`hook_capture::build_client`): a sandbox exporting a proxy with an empty
+/// `NO_PROXY` (ai-jail) otherwise sends loopback `initialize` to that proxy,
+/// which answers 405. Non-loopback targets keep environment proxies enabled so
+/// filtered-egress jails can reach a remote server via `--request-file`.
+/// Pooling and redirects are off, as in rmcp's default.
 pub(crate) fn upstream_transport(
     server_url: &str,
     session_id: Option<&str>,
@@ -435,10 +436,13 @@ pub(crate) fn upstream_transport(
 ) -> Result<StreamableHttpClientTransport<reqwest_mcp::Client>> {
     // First: it installs the crypto provider the client builder needs.
     let config = upstream_config(server_url, session_id, auth_token, fallback_scope)?;
-    let client = reqwest_mcp::Client::builder()
-        .no_proxy()
+    let mut builder = reqwest_mcp::Client::builder()
         .pool_max_idle_per_host(0)
-        .redirect(reqwest_mcp::redirect::Policy::none())
+        .redirect(reqwest_mcp::redirect::Policy::none());
+    if crate::http_client::is_loopback_url(server_url) {
+        builder = builder.no_proxy();
+    }
+    let client = builder
         .build()
         .context("building the MCP bridge HTTP client")?;
     Ok(StreamableHttpClientTransport::with_client(client, config))
@@ -751,6 +755,13 @@ pub(crate) async fn wait_for_server(
     budget: Duration,
     poll: Duration,
 ) -> Result<()> {
+    // When a non-loopback target will route through an environment proxy (for
+    // example ai-jail's filtered proxy in an unshared network namespace), the
+    // sandbox has no direct TCP route or DNS to `server_url`; let
+    // `connect_upstream_mcp` connect through the proxy directly.
+    if crate::http_client::has_proxy_env_for_url(server_url, &|name| std::env::var(name).ok()) {
+        return Ok(());
+    }
     let Ok(url) = reqwest_mcp::Url::parse(server_url) else {
         return Ok(());
     };
