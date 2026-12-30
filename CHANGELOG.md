@@ -13,6 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Named the right path when `memory_read_page` gets `sessions/<page id>.md`,
+  built from the `id` of a query hit in place of its `path`. The not-found
+  error now says which path to read. (#3516)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.

@@ -7913,6 +7913,29 @@ impl AiMemoryServer {
                         } else {
                             ""
                         };
+                        // A query hit carries the page `id` next to its
+                        // `path`, and for a session page `sessions/<id>.md`
+                        // looks like it takes that id. Name the real path
+                        // instead of the scope hint.
+                        let page_id_path = match page_path
+                            .as_str()
+                            .strip_prefix("sessions/")
+                            .and_then(|name| name.strip_suffix(".md"))
+                            .and_then(|id| id.parse().ok())
+                        {
+                            Some(id) => self
+                                .reader
+                                .live_path_of_page_id(ws, proj, id)
+                                .await
+                                .map_err(|e| McpError::internal_error(e.to_string(), None))?,
+                            None => None,
+                        };
+                        let hint = match page_id_path {
+                            Some(real) => format!(
+                                " — that UUID is a page id, not a session id; read path {real}"
+                            ),
+                            None => hint.to_string(),
+                        };
                         // Not-found under the resolved scope is caller-fixable
                         // too, as `memory_status` and
                         // `memory_read_session_observations` already answer for
