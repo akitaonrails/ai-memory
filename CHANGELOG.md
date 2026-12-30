@@ -139,6 +139,15 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- `ai-memory finalize-session` and managed `ai-memory run` exit finalization
+  for hookless harnesses (such as Antigravity, Kiro and Command Code) now work
+  with a normal API key on a multi-user server. They used to return 403 because
+  they called the root-only `GET /admin/open-sessions` route. The new
+  `GET /open-sessions` route behind the machine bearer middleware applies
+  per-project read grants, private-profile isolation and owner filtering while
+  keeping `all_owners=true` root-only once operators are distinguished. The CLI
+  falls back to `GET /admin/open-sessions` only when an older server has no
+  `/open-sessions` route, and `/admin/open-sessions` stays root-only.
 - `ai-memory purge-session` now also removes the messages the session sent and
   the transcript that `ai-memory run` imported for it. It used to leave both.
   The preview, the report, the CLI line, the web console and the TypeScript SDK

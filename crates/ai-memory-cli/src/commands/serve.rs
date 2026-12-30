@@ -919,10 +919,17 @@ where
             auth.clone(),
             require_mcp_bearer,
         ));
+    let trusted_proxy_identity = auth.actor_proxy_bearer().is_some();
     let rest = machine
         .merge(ai_memory_mcp::identity::router(
-            reader,
-            auth.actor_proxy_bearer().is_some(),
+            reader.clone(),
+            trusted_proxy_identity,
+        ))
+        .merge(ai_memory_mcp::open_sessions::router(
+            ai_memory_mcp::open_sessions::OpenSessionsState {
+                reader,
+                trusted_proxy_identity,
+            },
         ))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(axum::middleware::from_fn_with_state(auth, require_bearer));
@@ -10214,6 +10221,210 @@ mod tests {
             .status(),
             StatusCode::UNAUTHORIZED
         );
+    }
+
+    #[tokio::test]
+    async fn machine_router_allows_database_user_to_finalize_own_open_session() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_store_reader(store.reader.clone());
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "target", None)
+            .await
+            .unwrap();
+        let pepper = ai_memory_store::TokenPepper::new("open-sessions-mount-test");
+        let alice_id = store
+            .writer
+            .create_human_user(
+                NewUser {
+                    username: "alice".into(),
+                    name: None,
+                    email: None,
+                },
+                ai_memory_core::UserRole::User,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        let bob_id = store
+            .writer
+            .create_human_user(
+                NewUser {
+                    username: "bob".into(),
+                    name: None,
+                    email: None,
+                },
+                ai_memory_core::UserRole::User,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        let alice_key = ai_memory_store::generate_api_key().unwrap();
+        let bob_key = ai_memory_store::generate_api_key().unwrap();
+        for (uid, key) in [(alice_id, &alice_key), (bob_id, &bob_key)] {
+            store
+                .writer
+                .create_api_credential(
+                    ApiCredentialId::new(),
+                    uid,
+                    "test".into(),
+                    ai_memory_store::hash_token(key, &pepper),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let alice_session = ai_memory_core::SessionId::new();
+        let bob_session = ai_memory_core::SessionId::new();
+        for (sid, owner) in [(alice_session, "user:alice"), (bob_session, "user:bob")] {
+            store
+                .writer
+                .begin_session(ai_memory_core::NewSession {
+                    occurred_at: None,
+                    id: sid,
+                    workspace_id: ws,
+                    project_id: proj,
+                    agent_kind: ai_memory_core::AgentKind::AntigravityCli,
+                    cwd: Some(tmp.path().to_path_buf()),
+                    actor_user: Some(owner.into()),
+                    origin: None,
+                    lineage: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        let auth = Arc::new(
+            AuthState::new(Some("root-test-token".into())).with_multiuser(
+                pepper.clone(),
+                store.reader.clone(),
+                store.writer.clone(),
+            ),
+        );
+        let machine = mount_machine_routes(
+            axum::Router::new(),
+            axum::Router::new().route(
+                "/hook/batch",
+                axum::routing::post(|| async {
+                    axum::Json(serde_json::json!({
+                        "accepted": 1,
+                        "results": [{"index": 0, "outcome": "stored"}]
+                    }))
+                }),
+            ),
+            store.reader.clone(),
+            auth.clone(),
+        );
+        let home_str = tmp.path().to_string_lossy().into_owned();
+        let admin = ai_memory_mcp::admin::admin_router(AdminState {
+            compact_jobs: Default::default(),
+            ingest_metrics: Default::default(),
+            mcp_metrics: Default::default(),
+            writer: store.writer.clone(),
+            reader: store.reader.clone(),
+            wiki,
+            llm_providers: ai_memory_llm::LlmProviders::default(),
+            auto_improve_require_approval: false,
+            auto_improve_require_approval_prefixes: Vec::new(),
+            auto_improve_review_config: Default::default(),
+            embedder: None,
+            provider_health: Default::default(),
+            decay_params: Default::default(),
+            contradiction_band_min: 0.72,
+            contradiction_band_max: 0.85,
+            data_dir: tmp.path().to_path_buf(),
+            db_path: store.db_path().to_path_buf(),
+            bind: "127.0.0.1:0".into(),
+            home_dir: Some(home_str.clone()),
+            bootstrap_gate: ai_memory_mcp::BootstrapGate::default(),
+            token_pepper: Some(pepper),
+            active_project: ai_memory_core::ActiveProject::new(),
+            scope_invalidator: None,
+            trusted_proxy_identity: false,
+        })
+        .layer(axum::middleware::from_fn_with_state(
+            auth,
+            ai_memory_mcp::require_dual_auth,
+        ));
+        let app = machine.merge(admin);
+
+        // /admin/open-sessions stays root-only for DB users in multi-user mode.
+        let admin_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/open-sessions?workspace=default&project=target&agent=antigravity-cli")
+                    .header("authorization", format!("Bearer {alice_key}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admin_resp.status(), StatusCode::FORBIDDEN);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let make_args = |all_owners: bool| crate::cli::FinalizeSessionArgs {
+            agent: ai_memory_core::AgentKind::AntigravityCli,
+            workspace: Some("default".into()),
+            project: Some("target".into()),
+            all_owners,
+            all: true,
+            session_id: None,
+            reopen: false,
+            json: false,
+        };
+
+        let mut alice_cfg = Config {
+            data_dir: tmp.path().to_path_buf(),
+            home_dir: Some(home_str.clone()),
+            server_url: server_url.clone(),
+            ..Config::default()
+        };
+        alice_cfg.auth.bearer_token = Some(alice_key);
+        let (_, _, finalized) =
+            super::super::finalize_session::finalize(&alice_cfg, &make_args(false))
+                .await
+                .expect("database user must finalize their own open sessions");
+        assert_eq!(finalized, vec![alice_session.to_string()]);
+
+        // --all-owners stays root-only in multi-user mode.
+        let err = super::super::finalize_session::finalize(&alice_cfg, &make_args(true))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("403"),
+            "all_owners must be refused for DB user, got: {err:#}"
+        );
+
+        // Control: root can finalize across all owners.
+        let mut root_cfg = Config {
+            data_dir: tmp.path().to_path_buf(),
+            home_dir: Some(home_str),
+            server_url,
+            ..Config::default()
+        };
+        root_cfg.auth.bearer_token = Some("root-test-token".into());
+        let (_, _, finalized_all) =
+            super::super::finalize_session::finalize(&root_cfg, &make_args(true))
+                .await
+                .expect("root must be allowed to finalize across all owners");
+        assert!(finalized_all.contains(&alice_session.to_string()));
+        assert!(finalized_all.contains(&bob_session.to_string()));
+
+        server.abort();
     }
 
     #[tokio::test]
