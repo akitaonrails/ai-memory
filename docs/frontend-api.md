@@ -735,7 +735,10 @@ there, so a session that changed repositories mid-flight shows up in both.
 `false` (only effectively ended sessions). Substantive observations in the
 requested project after the persisted end make the read view open the session
 again: `ended_at` is `null`, and `include_open=false` excludes it.
-Lifecycle-only observations do not reopen it. The stored end stays the writer's
+Lifecycle-only observations do not reopen it, and neither do rows the
+session's close count (`sessions.ended_observation_count`) already covers, so a
+session whose end `repair-backfill-timestamps` moved before its older
+observations stays closed. The stored end stays the writer's
 finalization watermark, and this read changes neither history nor handoff
 admission. Owner-filtered like handoffs: a
 caller the server can name sees their own sessions plus unattributed ones;

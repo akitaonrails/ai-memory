@@ -146,8 +146,11 @@ from hook paths.
    transaction.
    If a harness is cut off before `SessionEnd`, the next `SessionStart` also
    looks for the most recently active substantive open session in the same
-   project and ownership boundary. It renders a read-only recovery snapshot
-   from the newest 64 stored observations, capped at 6,000 characters. A
+   project and ownership boundary. An ended session counts as open only for
+   work after its end that its close count (`ended_observation_count`) does
+   not already cover, so a timestamp repair cannot reopen it. It renders a
+   read-only recovery snapshot from the newest 64 stored observations, capped
+   at 6,000 characters. A
    handoff that covers the newest work suppresses the snapshot, and when a
    handoff is delivered, other uncovered work stays a metadata-only pointer.
    The source stays open (parallel agents are valid), no extra handoff row is
@@ -363,7 +366,8 @@ newest prompt, tool, stop or compaction observation over the last seven days
 (`ReaderPool::recent_session_activity`, owner-filtered on the session row). It
 adds a notice when the newest one is not the receiver's own session, neither
 ended nor wrote a handoff after that work (a per-turn checkpoint baton covers
-the turn it closed), and is newer than both the receiver's own work and any
+the turn it closed; work the session's close count already covers counts as
+ended), and is newer than both the receiver's own work and any
 handoff being delivered. The notice carries only the agent kind, session id, age and
 scope names, never captured text, and points at
 `memory_read_session_observations`. A client that re-fetches on every prompt

@@ -7527,9 +7527,20 @@ impl ReaderPool {
                         EXISTS (SELECT 1 FROM handoffs h \
                                 WHERE h.workspace_id = :ws AND h.project_id = :proj \
                                   AND h.from_session_id = w.session_id \
-                                  AND h.created_at >= w.last_us) \
+                                  AND h.created_at >= w.last_us), \
+                        (SELECT COUNT(*) FROM ( \
+                             SELECT MAX(resumed.rowid) AS last_rowid \
+                             FROM observations resumed INDEXED BY idx_observations_session \
+                             WHERE resumed.session_id = w.session_id \
+                               AND resumed.workspace_id = :ws AND resumed.project_id = :proj \
+                               AND resumed.created_at > w.ended_at \
+                               AND resumed.kind NOT IN ('session-start', 'session-end')) newest \
+                         JOIN observations earlier INDEXED BY idx_observations_session \
+                           ON earlier.session_id = w.session_id \
+                          AND earlier.rowid <= newest.last_rowid) \
+                        > w.ended_observation_count \
                  FROM (SELECT o.session_id, MAX(o.created_at) AS last_us, \
-                              s.agent_kind, s.cwd, s.ended_at \
+                              s.agent_kind, s.cwd, s.ended_at, s.ended_observation_count \
                        FROM observations o INDEXED BY idx_observations_project_created \
                        JOIN sessions s ON s.id = o.session_id \
                        WHERE o.workspace_id = :ws AND o.project_id = :proj \
@@ -7565,11 +7576,12 @@ impl ReaderPool {
                     row.get::<_, Option<String>>(3)?,
                     row.get::<_, Option<i64>>(4)?,
                     row.get::<_, bool>(5)?,
+                    row.get::<_, bool>(6)?,
                 ))
             })?;
             let mut out = Vec::new();
             for row in rows {
-                let (id_bytes, last_us, agent_kind, cwd, ended_us, handed_off) = row?;
+                let (id_bytes, last_us, agent_kind, cwd, ended_us, handed_off, resumed) = row?;
                 out.push(SessionActivity {
                     session_id: SessionId::from_slice(&id_bytes)?,
                     agent_kind,
@@ -7578,7 +7590,7 @@ impl ReaderPool {
                         .map(|ts| ts.to_string())
                         .unwrap_or_default(),
                     last_activity_us: last_us,
-                    ended: ended_us.is_some_and(|ended| ended >= last_us),
+                    ended: ended_us.is_some() && !resumed,
                     handed_off,
                 });
             }
@@ -17797,7 +17809,17 @@ fn latest_interrupted_session_candidate_sql(
                    FROM observations work INDEXED BY idx_observations_session \
                    WHERE work.session_id = s.id \
                      AND work.workspace_id = :ws AND work.project_id = :proj \
-                     AND work.kind IN ('user-prompt','pre-tool-use','post-tool-use')) AS last_work \
+                     AND work.kind IN ('user-prompt','pre-tool-use','post-tool-use')) AS last_work, \
+                  (SELECT COUNT(*) FROM ( \
+                       SELECT MAX(resumed.rowid) AS last_rowid \
+                       FROM observations resumed INDEXED BY idx_observations_session \
+                       WHERE resumed.session_id = s.id \
+                         AND resumed.workspace_id = :ws AND resumed.project_id = :proj \
+                         AND resumed.created_at > s.ended_at \
+                         AND resumed.kind IN ('user-prompt','pre-tool-use','post-tool-use')) newest \
+                   JOIN observations earlier INDEXED BY idx_observations_session \
+                     ON earlier.session_id = s.id AND earlier.rowid <= newest.last_rowid) \
+                  > s.ended_observation_count AS resumed \
            FROM sessions s \
            WHERE s.workspace_id = :ws AND s.project_id = :proj{owner_clause}{receiver_clause}{lineage_clause} \
          ), covered AS ( \
@@ -17805,14 +17827,14 @@ fn latest_interrupted_session_candidate_sql(
            FROM handoffs \
            WHERE workspace_id = :ws AND project_id = :proj AND from_session_id IS NOT NULL \
              AND created_at >= (SELECT MIN(last_work) FROM candidates \
-                                WHERE ended_at IS NULL OR last_work > ended_at) \
+                                WHERE ended_at IS NULL OR resumed) \
            GROUP BY from_session_id \
          ) \
          SELECT c.id, c.agent_kind, c.last_activity, c.cwd \
          FROM candidates c \
          LEFT JOIN covered h ON h.from_session_id = c.id \
          WHERE c.last_work IS NOT NULL \
-           AND (c.ended_at IS NULL OR c.last_work > c.ended_at) \
+           AND (c.ended_at IS NULL OR c.resumed) \
            AND (h.last_handoff IS NULL OR h.last_handoff < c.last_work) \
          ORDER BY c.last_activity DESC, c.started_at DESC, c.id DESC \
          LIMIT 1"
@@ -17859,13 +17881,20 @@ fn sessions_for_scope_sql(
     // Keep the persisted end as the writer's finalization watermark. New
     // substantive work in this scope reopens only the read view, matching
     // recent_session_activity without changing lifecycle or handoff admission.
-    let effective_end = "CASE WHEN EXISTS (\
-        SELECT 1 FROM observations resumed INDEXED BY idx_observations_session \
-        WHERE resumed.session_id = s.id \
-          AND resumed.workspace_id = :ws AND resumed.project_id = :proj \
-          AND resumed.created_at > s.ended_at \
-          AND resumed.kind NOT IN ('session-start', 'session-end')\
-        ) THEN NULL ELSE s.ended_at END";
+    // Rows the close count already covers are not new work, even when a
+    // timestamp repair moved the end before them. A row's rank grows with its
+    // rowid, so ranking only the newest qualifying row answers for all of them.
+    let effective_end = "CASE WHEN (\
+        SELECT COUNT(*) FROM (\
+            SELECT MAX(resumed.rowid) AS last_rowid \
+            FROM observations resumed INDEXED BY idx_observations_session \
+            WHERE resumed.session_id = s.id \
+              AND resumed.workspace_id = :ws AND resumed.project_id = :proj \
+              AND resumed.created_at > s.ended_at \
+              AND resumed.kind NOT IN ('session-start', 'session-end')) newest \
+        JOIN observations earlier INDEXED BY idx_observations_session \
+          ON earlier.session_id = s.id AND earlier.rowid <= newest.last_rowid\
+        ) > s.ended_observation_count THEN NULL ELSE s.ended_at END";
     let ended_clause = if open_only {
         format!(" AND ({effective_end}) IS NULL")
     } else if include_open {
@@ -20944,9 +20973,12 @@ mod tests {
                     "{label}: the observation probe must be bounded by session, not by \
                  project: {details:?}"
                 );
-                // No step may fall back to a full table scan either.
+                // No step may fall back to a full table scan either. `newest`
+                // is the one-row MAX the resumed-work rank is taken from.
                 assert!(
-                    !details.iter().any(|detail| detail.starts_with("SCAN ")),
+                    !details
+                        .iter()
+                        .any(|detail| detail.starts_with("SCAN ") && detail != "SCAN newest"),
                     "{label}: the plan scans a table: {details:?}"
                 );
                 (details, probes)
@@ -21075,11 +21107,12 @@ mod tests {
                     })
                     .collect();
                 assert!(
-                    observation_reads.len() == 2
+                    observation_reads.len() == 4
                         && observation_reads
                             .iter()
                             .all(|detail| detail.contains("idx_observations_session")),
-                    "{label}: activity and work must each be one session-bounded probe: {plan:?}"
+                    "{label}: activity, work and the resumed-work probe with its close-count \
+                     rank must each be one session-bounded probe: {plan:?}"
                 );
                 let handoff_reads: Vec<_> = plan
                     .iter()
