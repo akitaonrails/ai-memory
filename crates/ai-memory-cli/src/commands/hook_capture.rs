@@ -1847,19 +1847,27 @@ mod tests {
         let proxy_url = format!("http://{}", proxy_listener.local_addr().unwrap());
         let proxy_hits = Arc::new(AtomicUsize::new(0));
         let proxy_hits_bg = proxy_hits.clone();
+        let proxy_lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let proxy_lines_bg = proxy_lines.clone();
         let proxy = tokio::spawn(async move {
             while let Ok((mut stream, _)) = proxy_listener.accept().await {
                 proxy_hits_bg.fetch_add(1, Ordering::SeqCst);
                 let mut buf = [0_u8; 2048];
-                let _ = stream.read(&mut buf).await;
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let first_line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                proxy_lines_bg.lock().unwrap().push(first_line);
                 let _ = stream
-                    .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 6\r\n\r\nqueued")
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
                     .await;
             }
         });
 
         let client = build_client_with_env(CONNECT_TIMEOUT, &|name| match name {
-            "HTTP_PROXY" => Some(proxy_url.clone()),
+            "HTTP_PROXY" | "HTTPS_PROXY" => Some(proxy_url.clone()),
             "NO_PROXY" => Some(String::new()),
             _ => None,
         });
@@ -1871,17 +1879,22 @@ mod tests {
         assert_eq!(local_outcome, PostOutcome::Delivered);
         assert_eq!(proxy_hits.load(Ordering::SeqCst), 0);
 
-        // Remote target traverses HTTP_PROXY cleanly.
+        // Remote HTTPS target opens a CONNECT tunnel through HTTPS_PROXY.
         let remote_outcome = post_hook(
             &client,
-            "http://memory.remote.invalid:49374/hook?event=stop",
+            "https://memory.remote.invalid:49374/hook?event=stop",
             "{}",
             None,
             Duration::from_secs(1),
         )
         .await;
-        assert_eq!(remote_outcome, PostOutcome::Delivered);
+        assert_eq!(remote_outcome, PostOutcome::Unreachable);
         assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+        let seen = proxy_lines.lock().unwrap();
+        assert!(
+            seen[0].starts_with("CONNECT memory.remote.invalid:49374 HTTP/"),
+            "expected CONNECT tunnel request via HTTPS_PROXY, got {seen:?}"
+        );
 
         proxy.abort();
     }
