@@ -7423,7 +7423,7 @@ mod tests {
             config.run.configured_jail_bearer_token_file().unwrap(),
             &config.data_dir,
         );
-        assert_eq!(resolved_path, tmp.path().join("jail.token"));
+        assert_eq!(resolved_path, config.data_dir.join("jail.token"));
         assert_eq!(token.as_deref(), Some("aim_jail_secret"));
         let wiring = config.for_persistent_wiring();
         assert_eq!(wiring.auth.bearer_token.as_deref(), Some("root-secret"));
@@ -7432,7 +7432,10 @@ mod tests {
         let abs = tmp.path().join("jail.token");
         std::fs::write(
             &config_path,
-            format!("[run]\njail_bearer_token_file = {:?}\n", abs),
+            format!(
+                "[run]\njail_bearer_token_file = {}\n",
+                toml_edit::Value::from(abs.to_string_lossy().as_ref())
+            ),
         )
         .unwrap();
         let abs_cfg = Config::load_with_runtime_env(
