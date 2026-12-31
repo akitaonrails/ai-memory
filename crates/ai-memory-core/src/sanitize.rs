@@ -2104,6 +2104,40 @@ impl Sanitizer {
         })
     }
 
+    /// A copy of this sanitizer whose exact values ([`Self::with_literal`])
+    /// also match as a lowercased index stores them: lowercase, with every
+    /// run of whitespace collapsed to one space. For the columns that hold a
+    /// folded copy of captured text (query signals, entity names), where the
+    /// value as typed can never match. `self` is unchanged.
+    #[must_use]
+    pub fn with_folded_literals(&self) -> Self {
+        let mut literals = self.inner.literals.clone();
+        for value in &self.inner.literals {
+            let folded = value
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            if folded.len() >= MIN_LITERAL_BYTES
+                && !literals.contains(&folded)
+                && !self.overlaps_markers(&folded)
+            {
+                literals.push(folded);
+            }
+        }
+        Self {
+            inner: Arc::new(SanitizerInner {
+                patterns: self.inner.patterns.clone(),
+                allowlist: self.inner.allowlist.clone(),
+                escapes: self.inner.escapes.clone(),
+                literals,
+                ai_memory_key_path_pattern: Arc::clone(&self.inner.ai_memory_key_path_pattern),
+                anchored_patterns: Arc::clone(&self.inner.anchored_patterns),
+                folded_prefix_patterns: Arc::clone(&self.inner.folded_prefix_patterns),
+            }),
+        }
+    }
+
     /// Whether replacing `value` could rewrite a redaction marker rather than
     /// a credential: it holds a bracket or `REDACTED`, or it is part of the
     /// marker of any kind this sanitizer writes (`[REDACTED:<label>]`,
@@ -7271,6 +7305,26 @@ mod tests {
         assert!(!json.to_string().contains("prefix-ghp"), "{json}");
         // The original sanitizer is unchanged.
         assert!(Sanitizer::builtin().scrub(value).contains("prefix-"));
+    }
+
+    #[test]
+    fn a_folded_literal_matches_the_lowercased_copy_only_when_asked() {
+        let value = "Hunter2-Legacy  Value";
+        let s = Sanitizer::builtin().with_literal(value).unwrap();
+        let stored = "deploy with hunter2-legacy value now";
+        assert_eq!(s.scrub(stored), stored);
+        assert_eq!(
+            s.with_folded_literals().scrub(stored),
+            "deploy with [REDACTED:literal] now"
+        );
+        assert_eq!(
+            s.with_folded_literals().scrub(&format!("a {value} b")),
+            "a [REDACTED:literal] b"
+        );
+        assert_eq!(
+            Sanitizer::builtin().with_folded_literals().scrub(stored),
+            stored
+        );
     }
 
     /// `scrub` sees the encoded copies too, keeps JSON parseable, and settles:
