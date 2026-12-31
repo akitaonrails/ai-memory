@@ -25,6 +25,14 @@ version in [`docs/changelog/`](docs/changelog/):
   sessions as automation and keep capturing their prompts. The default
   `"all"` still harvests them. (#3416)
 
+- The OMP extension now marks a subagent's session as automation, so
+  `[profile] harvest_prompts = "interactive"` no longer harvests the brief the
+  parent agent wrote as your own preference. Setting
+  `AI_MEMORY_SESSION_ORIGIN=automation` could not do this, because one OMP
+  process hosts both your session and its subagents. Top-level sessions keep no
+  origin. `ai-memory upgrade` regenerates the extension; sessions stored before
+  that stay in the harvest. (#3482)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
