@@ -32,7 +32,7 @@ version in [`docs/changelog/`](docs/changelog/):
   server. (#3349)
 
 - Preserved literal template markers in the macOS menu bar LaunchAgent's
-  binary and home paths when rendering its plist.
+  binary and home paths when rendering its plist. (#3529)
 
 ### Security
 
