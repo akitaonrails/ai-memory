@@ -54,6 +54,7 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed `ai-memory-relay` stopping after a connection dropped while reading
   an HTTP 200 acknowledgment. It now retries the same batch with the same
   keys. HTTP 429 and oversized responses still stop the flush. (#3493)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
@@ -84,6 +85,7 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed `ai-memory-wikisync` reusing an old ETag when a new page arrived
   without one. After a server restore, `sync --check` could report that
   the repository was up to date while it still held the wrong page. (#3498)
+
 - Refused Vertex AI credentials files whose `token_uri` points at a plain
   `http` host off loopback. The token exchange used to POST the refresh
   token, client secret or signed assertion to whatever endpoint the file named,
@@ -114,6 +116,7 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed the TypeScript SDK dropping its cached capabilities when a refresh
   was already canceled or had an invalid timeout. Unrelated calls could fail
   if they had to repeat the handshake. (#3487)
+
 - Clarified failed launch probes for projects selected by ID. The error now
   names the project ID, says whether it came from `--project-id` or the
   checkout's saved binding, and explains why that requires a reachable
