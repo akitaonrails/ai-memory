@@ -846,6 +846,11 @@ and a page whose live version expired has no history at all (`404`), because
 the next forget sweep deletes every row at its path. A `supersedes` link to a
 hidden version is `null`. Never cached (`no-store`).
 
+An `offset` past the last visible version returns an empty `versions` array
+and still computes the requested diff. In the built-in HTML view, **Newer
+versions** and **Compare selected** take a stale bookmark back to the last
+page of visible versions and keep the comparison.
+
 The diff is bounded. A side larger than 512 KiB or 10,000 lines, or a pair
 more than 1,000 changed lines apart, returns `status: "too_large"` with a
 `reason` and no hunks. Otherwise `hunks` carries at most 2,000 lines, with
