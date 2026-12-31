@@ -301,6 +301,10 @@ version in [`docs/changelog/`](docs/changelog/):
   the session ID. The hook now reads the journal for the session it closes.
   (#3475)
 
+- Fixed the Jev choice adapter returning indexed scores when the LLM
+  reranker requested an array. The server used to discard those scores
+  and keep the original search order. (#3445)
+
 - Clarified failed launch probes for projects selected by ID. The error now
   names the project ID, says whether it came from `--project-id` or the
   checkout's saved binding, and explains why that requires a reachable

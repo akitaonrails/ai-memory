@@ -4,10 +4,10 @@
 ai-memory's LLM reranker (`AI_MEMORY_RERANKER=llm`) sends one structured chat
 request per `memory_query`: a fixed system prompt plus a user JSON payload
 `{"query", "candidates":[{"candidate","title","text"}]}`, and expects the
-first balanced JSON object in the reply content to be
-`{"scores":[{"candidate","relevance"}]}` (1-based indices, relevance in
-[0,1]; a timeout, error, or invalid score set preserves the server's own
-order).
+first balanced JSON object in the reply content to contain `scores`.
+By default each score has a 1-based candidate index and a relevance in
+[0,1]. With `rerank_llm_format = "array"`, only the relevance numbers
+are returned, in candidate order.
 
 This adapter recognises exactly that request (by the system-prompt prefix),
 asks Jev one batched `choice` question over all candidates, and returns each
@@ -50,6 +50,9 @@ LISTEN = os.environ.get("LISTEN", "127.0.0.1:18097")
 # Fixed prefix of the reranker's system prompt; see
 # crates/ai-memory-llm/src/reranker.rs in the ai-memory tree.
 RERANK_SYSTEM_PREFIX = "You are a retrieval reranker for a software project's memory wiki."
+# RERANK_ARRAY_SYSTEM_PROMPT carries this rule even when openai-compat
+# puts the schema in the system message and omits response_format.
+ARRAY_SCORE_RULE = "Return `scores` as an array with exactly one number per candidate"
 
 # Mirrors the four grades of the reranker prompt (1.0 / 0.7 / 0.3 / 0.0).
 RUBRIC = [
@@ -231,6 +234,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             result = jev_rerank(payload)
+            if ARRAY_SCORE_RULE in system:
+                result["scores"] = [score["relevance"] for score in result["scores"]]
             out = {
                 "id": "jev-rerank",
                 "object": "chat.completion",
