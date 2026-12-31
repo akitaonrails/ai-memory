@@ -6,6 +6,7 @@ import { TOOL_COVERAGE } from "../../src/coverage.js";
 import {
   AbortError,
   ArgumentError,
+  ConfigError,
   PreconditionFailedError,
   ProtocolError,
   UnsupportedServerError,
@@ -1428,6 +1429,26 @@ describe("capability gating", () => {
     await memory.capabilities({ refresh: true });
     assert.equal(count("initialize"), 2);
   });
+
+  for (const [reason, options, error] of [
+    ["already aborted", { signal: AbortSignal.abort() }, AbortError],
+    ["invalid timeout", { timeoutMs: 0 }, ConfigError],
+  ] as const) {
+    it(`leaves a pending call and cached capabilities alone on a rejected refresh (${reason})`, async () => {
+      const { server, memory } = setup();
+      server.tools.set("memory_status", () => payloads.status);
+      const cached = await memory.capabilities();
+      const before = server.requests.length;
+      // The call has started waiting for the cached tool list in this turn.
+      const pending = memory.status();
+      await assert.rejects(memory.capabilities({ refresh: true, ...options }), error);
+      assert.equal((await pending).scope.project, "app");
+      assert.equal(server.toolCalls().length, 1);
+      assert.equal(server.requests.length, before + 1);
+      assert.equal(await memory.capabilities(), cached);
+      await assert.rejects(memory.capabilities(options), error);
+    });
+  }
 
   it("keeps the refreshed capabilities when an earlier probe finishes last", async () => {
     const { server, memory } = setup();

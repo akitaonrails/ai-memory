@@ -93,6 +93,10 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed the TypeScript SDK's `api.handoffs` repeating the first page or
   returning handoffs from other sessions when callers reused MCP options.
   It now rejects `after` and `acceptedBySession` before sending a request. (#3458)
+
+- Fixed the TypeScript SDK dropping its cached capabilities when a refresh
+  was already canceled or had an invalid timeout. Unrelated calls could fail
+  if they had to repeat the handshake. (#3487)
 - Clarified failed launch probes for projects selected by ID. The error now
   names the project ID, says whether it came from `--project-id` or the
   checkout's saved binding, and explains why that requires a reachable
