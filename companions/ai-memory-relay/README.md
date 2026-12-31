@@ -124,8 +124,10 @@ The relay validates the complete batch acknowledgement before changing its
 queue. It honors both contiguous and noncontiguous accepted indexes, including
 partial success in HTTP 200 or 429 responses. Malformed acknowledgements,
 authentication failures and transport errors retain unacknowledged events.
-A failed head blocks its own session. HTTP 429 ends the flush; the caller should
-back off before scheduling another one.
+A failed head blocks its own session. If a partial acknowledgment leaves a
+failed or rate-limited head pending, later batches in the same flush skip that
+session without reloading its event body. HTTP 429 ends the flush. The caller
+should back off before scheduling another one.
 
 An HTTP response whose body exceeds the 64 KiB acknowledgement limit also ends
 the flush without a transport retry. Its status is preserved, its body is never

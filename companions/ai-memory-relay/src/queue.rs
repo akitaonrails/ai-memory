@@ -484,8 +484,7 @@ impl Queue {
         // Check pending_session before fetching a body. An offline session can
         // have thousands of queued events, but only its head is eligible.
         let mut stmt = self.conn.prepare(
-            "SELECT seq, ingest_key, event_id, agent, event, session_id, body_json,
-                    body_bytes, first_seen_ms, first_attempt_ms
+            "SELECT seq, agent, session_id
              FROM pending AS candidate
              WHERE NOT EXISTS (
                  SELECT 1 FROM pending AS earlier
@@ -495,6 +494,13 @@ impl Queue {
              )
              ORDER BY seq ASC",
         )?;
+        // A deferred session can stay at the front for every later batch.
+        // Fetch only the heads this flush can still try. The open head
+        // cursor keeps both statements on the same SQLite snapshot.
+        let mut load = self.conn.prepare(
+            "SELECT ingest_key, event_id, event, body_json, body_bytes, first_seen_ms, first_attempt_ms
+             FROM pending WHERE seq = ?1",
+        )?;
         let mut rows = stmt.query([])?;
         let mut batch = Batch::default();
         let mut spent = 0usize;
@@ -502,25 +508,34 @@ impl Queue {
             let Some(row) = rows.next()? else {
                 break;
             };
-            let item = PendingItem {
-                seq: row.get(0)?,
-                ingest_key: row.get(1)?,
-                event_id: row.get(2)?,
-                agent: row.get(3)?,
-                event: row.get(4)?,
-                session_id: row.get(5)?,
-                body_json: row.get(6)?,
-                body_bytes: row.get(7)?,
-                first_seen_ms: row.get(8)?,
-                first_attempt_ms: row.get(9)?,
-            };
-            if deferred.contains(&item.session()) {
+            let session = (row.get(1)?, row.get(2)?);
+            if deferred.contains(&session) {
                 continue;
             }
-            if is_expired(item.first_attempt_ms, now_ms) {
+            let seq = row.get(0)?;
+            let (agent, session_id) = session;
+            let item = load.query_row([seq], |row| {
+                let first_attempt_ms = row.get(6)?;
+                if is_expired(first_attempt_ms, now_ms) {
+                    return Ok(None);
+                }
+                Ok(Some(PendingItem {
+                    seq,
+                    ingest_key: row.get(0)?,
+                    event_id: row.get(1)?,
+                    agent,
+                    event: row.get(2)?,
+                    session_id,
+                    body_json: row.get(3)?,
+                    body_bytes: row.get(4)?,
+                    first_seen_ms: row.get(5)?,
+                    first_attempt_ms,
+                }))
+            })?;
+            let Some(item) = item else {
                 batch.blocked_sessions += 1;
                 continue;
-            }
+            };
             let cost = cost_of(&item);
             if !batch.items.is_empty() && spent + cost > byte_budget {
                 batch.budget_deferred += 1;
