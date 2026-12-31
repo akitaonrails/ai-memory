@@ -69,6 +69,11 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed `ai-memory-eval retrieval` reporting scores for cutoffs the server
   could never reach. Server runs now reject `--ks` values above 100, and
   all engines reject zero. (#3376)
+
+- Fixed the opt-in entropy filter of the experience pass skipping long session
+  pages as repetitive. The ratio of repeated words rises with length, so a
+  rule-based page with fifteen tool calls was already left out. A page now also
+  needs fewer than 32 different words to count as repetitive. (#3441)
 ## [3.8.5] - 2026-12-27
 
 ### Fixed

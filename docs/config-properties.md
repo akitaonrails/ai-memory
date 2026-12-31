@@ -325,7 +325,7 @@ Defined by `EntropyFilterConfig` in `ai-memory-consolidate`. A skipped page is l
 | `enabled` | `false` | `AI_MEMORY_AUTO_IMPROVE__SCHEDULER__EXPERIENCE_ENTROPY_FILTER__ENABLED` | Skip low-information session pages in the experience pass. |
 | `min_chars` | `16` | `AI_MEMORY_AUTO_IMPROVE__SCHEDULER__EXPERIENCE_ENTROPY_FILTER__MIN_CHARS` | Minimum non-whitespace characters. Shorter text is skipped as near-empty. |
 | `min_entropy_bits_per_char` | `2.0` | `AI_MEMORY_AUTO_IMPROVE__SCHEDULER__EXPERIENCE_ENTROPY_FILTER__MIN_ENTROPY_BITS_PER_CHAR` | Minimum Shannon entropy per character. Finite and at least 0. |
-| `max_repetition_ratio` | `0.7` | `AI_MEMORY_AUTO_IMPROVE__SCHEDULER__EXPERIENCE_ENTROPY_FILTER__MAX_REPETITION_RATIO` | Repetition ratio (`1 - distinct_tokens / total_tokens`) above which text is skipped. 0.0 to 1.0. |
+| `max_repetition_ratio` | `0.7` | `AI_MEMORY_AUTO_IMPROVE__SCHEDULER__EXPERIENCE_ENTROPY_FILTER__MAX_REPETITION_RATIO` | Repetition ratio (`1 - distinct_tokens / total_tokens`) above which text with fewer than 32 different tokens is skipped. 0.0 to 1.0. |
 | `repetition_min_tokens` | `6` | `AI_MEMORY_AUTO_IMPROVE__SCHEDULER__EXPERIENCE_ENTROPY_FILTER__REPETITION_MIN_TOKENS` | Token count a body needs before the repetition check applies. |
 
 ## `[handoff]`
