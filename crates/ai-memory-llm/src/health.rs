@@ -1155,9 +1155,9 @@ pub fn error_status_and_message(err: &LlmError) -> (Option<u16>, String) {
             Some(*status),
             truncate_error_message(&scrub_provider_body(body)),
         ),
-        // Every other variant renders through `Display`: a transport error's
-        // URL can carry `user:password@host` and an `Auth` message can quote
-        // a credential, so the same scrub runs here too.
+        // Every other variant renders through `Display`, and an `Auth`
+        // message can quote a credential from a token exchange, so the same
+        // scrub runs here too.
         _ => (
             None,
             truncate_error_message(&scrub_provider_body(&err.to_string())),
@@ -1606,10 +1606,11 @@ mod tests {
         );
     }
 
-    /// The other arms of `error_status_and_message` render through `Display`:
-    /// an HTTP transport error's URL can carry `user:password@host`, and an
-    /// `Auth` message can quote a credential. Both are scrubbed like a
-    /// provider body, and ordinary text survives.
+    /// The other arms of `error_status_and_message` render through `Display`,
+    /// and an `Auth` message can quote a credential: it is scrubbed like a
+    /// provider body, and ordinary text survives. reqwest already leaves a
+    /// URL's user information out of a transport error; the `Http` case pins
+    /// that the password stays out of the snapshot.
     #[tokio::test]
     async fn http_and_auth_error_messages_are_scrubbed_before_they_reach_the_snapshot() {
         let (_, auth) = error_status_and_message(&LlmError::Auth(

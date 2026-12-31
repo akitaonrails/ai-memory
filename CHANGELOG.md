@@ -14,9 +14,9 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Scrubbed the error message the health snapshot and `llm-test` report for
-  HTTP transport and auth failures, not only for provider response bodies.
-  A transport error's URL can carry `user:password@host`, and an auth error
-  can quote a credential; both now pass the built-in sanitizer. (#3415)
+  every LLM error, not only for provider response bodies. An auth error can
+  quote a credential from a token exchange; it now passes the built-in
+  sanitizer before it is stored or shown. (#3415)
 
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
