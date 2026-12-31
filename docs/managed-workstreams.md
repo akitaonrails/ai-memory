@@ -511,6 +511,12 @@ change a checkout's project in `.ai-memory.toml`, the scan can list it under
 its new name even while the old project exists on the server. A successful
 `run` saves the new link.
 
+The picker and `show --json` sort tracked projects by the latest observation,
+session start, or page update reported by the server. The picker shows the
+age of that activity. The JSON field `last_updated` still refers only to page
+updates. When the server omits `last_activity`, the picker falls back to the
+page update, saved link time, or directory modification time, in that order.
+
 If the server is temporarily unavailable, saved links and scan results
 remain selectable. A name-based launch from the picker can continue offline.
 A launch selected by project ID requires a reachable server. See
