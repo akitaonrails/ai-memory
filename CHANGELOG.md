@@ -11,12 +11,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
-### Changed
+### Fixed
 
 - Reduced memory use during embedding backfill. The list of current pages
   now holds only IDs and paths while waiting for the embedding provider. (#3434)
-
-### Fixed
 
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
