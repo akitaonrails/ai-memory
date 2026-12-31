@@ -38,6 +38,14 @@ checkout and top-level-session checks. For Gemini CLI, the first eight UUID
 characters in the filename help locate the transcript. The header must still
 match the full session ID and checkout. The automatic scan and `--max-sessions`
 limit still apply to the normal newest-session listing.
+
+If a session gains new prompts while live capture is off, you can rerun
+`ai-memory backfill --force --session <id>` on the longer transcript.
+The session start and previous turns keep their ingest keys. The CLI
+derives a new session-end key from the last imported prompt, even when two
+prompts share a timestamp. Offline recovery still keys each session end
+by its journal interval.
+
 Failed imports are always written to stderr (the detached worker's
 `logs/backfill.log`), including with `--quiet`. Any failed session makes the
 command exit nonzero after emitting its report. `--json` produces the

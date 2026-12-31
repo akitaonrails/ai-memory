@@ -13244,19 +13244,25 @@ mod tests {
         assert!(fresh.args.iter().any(|arg| arg == "--session-id"));
         assert!(!fresh.args.iter().any(|arg| arg == "--resume"));
 
-        let error = build_preflighted_launch_plan(
-            &ai_memory_core::i18n::Localizer::default(),
-            ManagedHarness::Claude,
-            None,
-            [OsString::from("--resume"), OsString::from("chosen")].to_vec(),
-            Some("linked"),
-            true,
-            temp.path(),
-            &cwd,
-            &env,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("--fresh cannot be combined"));
+        for (harness, args) in [
+            (ManagedHarness::Claude, &["--resume", "chosen"][..]),
+            (ManagedHarness::Codex, &["exec", "fork", "chosen"][..]),
+            (ManagedHarness::Codex, &["e", "fork", "chosen"][..]),
+        ] {
+            let error = build_preflighted_launch_plan(
+                &ai_memory_core::i18n::Localizer::default(),
+                harness,
+                None,
+                args.iter().map(OsString::from).collect(),
+                Some("linked"),
+                true,
+                temp.path(),
+                &cwd,
+                &env,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("--fresh cannot be combined"));
+        }
     }
 
     #[test]

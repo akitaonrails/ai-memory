@@ -161,6 +161,34 @@ version in [`docs/changelog/`](docs/changelog/):
   `[sanitize] allowlist` entries now appears too: it was emitted before
   logging started and never reached the log. (#3503)
 
+- Applied `[auth] new_projects_restricted` on `ai-memory serve --transport
+  stdio` too, not only on the HTTP transport. A project created by a stdio
+  server (the start-up project or one made by an MCP write) used to land
+  `open` whatever the setting said, so on a shared data dir it was readable
+  by every DB user. The setting now takes effect before the start-up project
+  is created, on both transports. (#3400)
+
+- Fixed OpenCode subagent briefs showing up as your own preferences with
+  `harvest_prompts = "interactive"`. The generated plugins mark child
+  sessions as automation and keep capturing their prompts. The default
+  `"all"` still harvests them. (#3416)
+
+- The OMP extension now marks a subagent's session as automation, so
+  `[profile] harvest_prompts = "interactive"` no longer harvests the brief the
+  parent agent wrote as your own preference. Setting
+  `AI_MEMORY_SESSION_ORIGIN=automation` could not do this, because one OMP
+  process hosts both your session and its subagents. Top-level sessions keep no
+  origin. `ai-memory upgrade` regenerates the extension; sessions stored before
+  that stay in the harvest. (#3482)
+
+- Fixed `ai-memory hook` (and the SessionStart-spawned `backfill --server-url`
+  worker) ignoring `AI_MEMORY_AUTH_TOKEN` from the process environment. Native
+  hooks now resolve credentials in the documented order (`--auth-token`, then
+  `AI_MEMORY_AUTH_TOKEN`, then `<data_dir>/auth-token`, then OIDC) instead of
+  failing with `401` when `<data_dir>/auth-token` is unavailable (such as
+  inside `ai-memory run --jail`). Marker-selected server profiles keep using
+  only their own stored token. (#3521)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
@@ -261,6 +289,10 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed `backfill` panicking when a pipeline stopped reading its report.
   The exit status now reflects whether all selected sessions were imported. (#3454)
 
+- Fixed missing Junie token totals and model names when `SessionEnd` omits
+  the session ID. The hook now reads the journal for the session it closes.
+  (#3475)
+
 - Clarified failed launch probes for projects selected by ID. The error now
   names the project ID, says whether it came from `--project-id` or the
   checkout's saved binding, and explains why that requires a reachable
@@ -344,6 +376,21 @@ version in [`docs/changelog/`](docs/changelog/):
   the last answer in the transcript was a notice from Claude Code itself, such
   as an API error. The session now keeps the last model that used tokens.
   (#3443)
+
+- Fixed macOS server updates failing with `Bootstrap failed: 5: Input/output
+  error` and leaving the server stopped. `ai-memory setup`, when it updated a
+  loaded LaunchAgent, and **Restart Server** in the menu bar app, after the
+  data directory or the bundled binary changed, now wait for launchd to drop
+  the old agent before they load the new one. (#3442)
+
+- Fixed `ai-memory run codex` adding `resume <linked-id>` to explicit
+  `exec fork` and `e fork` commands and to the `agents`, `queue`,
+  `migrate-rollouts` and `migrate-nfs-db` utilities. Forks keep the chosen
+  parent and now reject `--fresh`. Utilities run outside the linked session. (#3480)
+
+- Fixed `backfill --force --session` failing to close a session after a
+  new prompt was appended. Repeating the same import still adds no
+  observations, even when two prompts share a timestamp. (#3494)
 
 ## [3.8.5] - 2026-12-27
 

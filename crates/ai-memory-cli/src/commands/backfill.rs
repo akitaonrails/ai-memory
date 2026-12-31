@@ -325,10 +325,11 @@ fn write_sentinel(data_dir: &Path, cwd: &Path) {
 ///
 /// A SessionStart-spawned run names the hook's own target: a server profile
 /// (#992), whose stored token is the only credential it will present, or the
-/// install-time hook URL, authenticated exactly like the hook's own events to
-/// it: the persisted hook token, then OIDC. The config/env bearer is never
-/// used there, because it may belong to a different server than the one the
-/// hook is installed against. A manual run keeps resolving from config.
+/// install-time hook URL, authenticated like the hook's own events to it:
+/// `AI_MEMORY_AUTH_TOKEN` from the captured environment, else the persisted
+/// hook token, then OIDC (#3521). The config-file bearer (`[auth].bearer_token`)
+/// is never used there, because it may belong to a different server than the
+/// one the hook is installed against. A manual run keeps resolving from config.
 async fn backfill_endpoint(
     config: &Config,
     args: &crate::cli::BackfillArgs,
@@ -355,7 +356,11 @@ async fn backfill_endpoint(
         ));
     }
     if let Some(url) = args.server_url.as_deref() {
-        let static_token = crate::config::read_hook_auth_token(&config.data_dir);
+        let static_token = config
+            .runtime_env
+            .auth_token()
+            .map(str::to_owned)
+            .or_else(|| crate::config::read_hook_auth_token(&config.data_dir));
         let token = super::hook_spool::resolve_bearer(
             &http_client(),
             &config.data_dir,
@@ -1199,6 +1204,7 @@ where
     )?;
     let mut buffered_bytes = serde_json::to_vec(&start_item)?.len();
     let mut items = vec![start_item];
+    let mut last_prompt_key = None;
     let mut leading_items: Vec<(usize, LeadingTimestampSource)> = Vec::new();
     let mut content = 0usize;
     let mut total_events = 0usize;
@@ -1262,6 +1268,11 @@ where
                 buffered_bytes += item_bytes;
                 let idx = items.len();
                 items.push(item);
+                // Only prompts count as new work among backfill events.
+                // Recovery journals already identify each interval.
+                if recovery_interval_id.is_none() && mapped.event == "user-prompt" {
+                    last_prompt_key = Some(mapped.ingest_key);
+                }
                 if let Err(source) = occurred_at {
                     leading_items.push((idx, source));
                 }
@@ -1300,7 +1311,12 @@ where
         agent,
         "session-end",
         sid,
-        &replay_ingest_key(recovery_interval_id, sid, "session-end", "boundary"),
+        &replay_ingest_key(
+            recovery_interval_id,
+            sid,
+            "session-end",
+            last_prompt_key.as_deref().unwrap_or("boundary"),
+        ),
         None,
         serde_json::json!({ "session_id": sid, "occurred_at": latest }),
     )?);
@@ -4093,15 +4109,21 @@ mod tests {
         }
     }
 
-    /// #992: a SessionStart-spawned backfill presents only the credential the
-    /// hook itself uses for that server — never the config/env bearer, which
-    /// may belong to another server entirely.
+    /// #992 / #3521: a SessionStart-spawned backfill presents only the
+    /// credential the hook itself uses for that server — `AI_MEMORY_AUTH_TOKEN`
+    /// or the persisted hook token for `--server-url`, never the config-file
+    /// `[auth].bearer_token`, and only the profile's stored token for
+    /// `--server-profile`.
     #[tokio::test]
     async fn a_spawned_backfill_authenticates_like_the_hook_that_spawned_it() {
         let home = tempfile::tempdir().unwrap();
         let data_dir = tempfile::tempdir().unwrap();
-        let mut config =
-            crate::config::Config::load(None, Some(home.path().to_path_buf())).unwrap();
+        let mut config = crate::config::Config::load_with_runtime_env(
+            None,
+            Some(home.path().to_path_buf()),
+            crate::config::RuntimeEnv::default(),
+        )
+        .unwrap();
         config.data_dir = data_dir.path().to_path_buf();
         config.auth.bearer_token = Some("CONFIG-SERVER-TOKEN".into());
 
@@ -4111,17 +4133,39 @@ mod tests {
             .unwrap();
         assert_eq!(
             endpoint.auth_token, None,
-            "no hook token: nothing, not config's"
+            "no hook or env token: nothing, not config's"
         );
         assert_eq!(endpoint.url, "https://hook.example");
         assert_eq!(endpoint.base_path, "/wiki");
 
+        // #3521: AI_MEMORY_AUTH_TOKEN authenticates `--server-url` even when
+        // `<data_dir>/auth-token` is absent (for example inside ai-jail).
+        config.runtime_env =
+            crate::config::RuntimeEnv::default().with_auth_token_for_tests("  ENV-HOOK-TOKEN ");
+        let endpoint = backfill_endpoint(&config, &spawned_args(Some(url), None))
+            .await
+            .unwrap();
+        assert_eq!(endpoint.auth_token.as_deref(), Some("ENV-HOOK-TOKEN"));
+
+        // Persisted hook token is used when env is absent or blank, while a
+        // non-empty env token takes precedence over the persisted file.
         crate::config::store_hook_auth_token(data_dir.path(), "HOOK-TOKEN").unwrap();
+        let endpoint = backfill_endpoint(&config, &spawned_args(Some(url), None))
+            .await
+            .unwrap();
+        assert_eq!(endpoint.auth_token.as_deref(), Some("ENV-HOOK-TOKEN"));
+
+        config.runtime_env =
+            crate::config::RuntimeEnv::default().with_auth_token_for_tests("   \n");
         let endpoint = backfill_endpoint(&config, &spawned_args(Some(url), None))
             .await
             .unwrap();
         assert_eq!(endpoint.auth_token.as_deref(), Some("HOOK-TOKEN"));
 
+        // Adversarial (Row 11d): a server profile never falls back to or gets
+        // overridden by `AI_MEMORY_AUTH_TOKEN`.
+        config.runtime_env =
+            crate::config::RuntimeEnv::default().with_auth_token_for_tests("ENV-HOOK-TOKEN");
         let name = crate::server_profiles::ProfileName::parse("team-b").unwrap();
         crate::server_profiles::add(data_dir.path(), &name, "https://b.example", &[], Some("B"))
             .unwrap();
@@ -4231,6 +4275,62 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (format!("http://{address}"), posted, server)
+    }
+
+    #[tokio::test]
+    async fn appended_prompts_refresh_only_the_backfill_session_end_key() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let capture = TranscriptCapture::for_checkout(home.path(), repo.path());
+        let (base_url, posted, server) = mock_hook_batch_server().await;
+        let endpoint = ServerEndpoint::for_hook_target(base_url, None);
+        let keys = async |events, interval| {
+            let transcript = ai_memory_workstream::ExportedTranscript {
+                native_session_id: "sid".into(),
+                events,
+                ..Default::default()
+            };
+            import_exported_transcript(
+                &endpoint,
+                "ws",
+                "proj",
+                ManagedHarness::Claude,
+                "sid",
+                interval,
+                transcript,
+                &capture,
+            )
+            .await
+            .unwrap();
+            std::mem::take(&mut *posted.lock().unwrap())
+                .iter()
+                .map(|item| hook_query_pair(item, "ingest_key").unwrap())
+                .collect::<Vec<_>>()
+        };
+
+        let mut first = event(WorkstreamEventKind::Message, Some("user"), "first");
+        first.occurred_at = Some("2026-04-22T05:00:01Z".into());
+        let original = keys(vec![first.clone()], None).await;
+        let mut reply = event(WorkstreamEventKind::Message, Some("assistant"), "reply");
+        reply.event_id = "reply-1".into();
+        let with_reply = keys(vec![first.clone(), reply], None).await;
+        assert_eq!(original[2], with_reply[3], "same prompt generation");
+        for time in ["2026-04-22T05:00:02Z", "2026-04-22T05:00:01Z"] {
+            let mut next = event(WorkstreamEventKind::Message, Some("user"), "next");
+            next.event_id = "evt-2".into();
+            next.occurred_at = Some(time.into());
+            let extended = vec![first.clone(), next];
+            let updated = keys(extended.clone(), None).await;
+            assert_eq!(&original[..2], &updated[..2], "start and first prompt");
+            assert_ne!(original[2], updated[3], "the new turn needs its own end");
+            assert_eq!(keys(extended, None).await, updated, "unchanged retry");
+        }
+        let journal = keys(vec![first], Some("journal")).await;
+        assert_eq!(
+            journal[2],
+            replay_ingest_key(Some("journal"), "sid", "session-end", "boundary")
+        );
+        server.abort();
     }
 
     /// The bootstrap hands each session what remains of its event total; a

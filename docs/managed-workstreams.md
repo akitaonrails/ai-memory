@@ -738,9 +738,16 @@ that session is linked instead. The launcher never picks it on its own, and
 it cannot tell whether that session is open in another terminal or linked to
 another workstream; adoption stays a bootstrap operation.
 
-If you fork a Codex session and the original is still linked to the
-workstream, `ai-memory run codex` still resumes the original. To switch the
-same workstream to the fork, run this from the same checkout:
+To create a fork from a saved Codex session, use
+`ai-memory run codex exec fork <session-id> [prompt]` or the `e fork` alias.
+Put `fork` immediately after `exec` or `e`. The launcher preserves your
+choice of parent even when the workstream already has a linked session.
+It uses the new ID that Codex reports for the fork. Both forms conflict
+with `--fresh`.
+
+If you fork a Codex session outside ai-memory and the original is still
+linked to the workstream, `ai-memory run codex` resumes the original. To
+switch the same workstream to the fork, run this from the same checkout:
 
 ```bash
 ai-memory run codex resume <fork-session-id>
@@ -1355,10 +1362,12 @@ its own server with its own environment. It does not stop a daemon that is
 already running, but the session is not one of that daemon's sessions, so
 features that go through the daemon, such as remote control, do not reach it.
 
-The option is left out when you pass `--remote`, for `codex exec` (which never
-uses the daemon) and for `codex agents` and `codex queue`. A Codex release
-whose `--help` does not list `--no-daemon` launches unchanged, and the recovery
-above still applies (checked on Codex 0.179).
+The option is left out when you pass `--remote` and for `codex exec` (which
+never uses the daemon). Codex utilities such as `agents`, `queue`,
+`migrate-rollouts` and `migrate-nfs-db` pass through without `--no-daemon`
+or a `resume` prefix, even if the workstream has a linked session.
+A Codex release whose `--help` does not list `--no-daemon` launches unchanged,
+and the recovery above still applies (checked on Codex 0.179).
 
 ## Installation and recovery
 
