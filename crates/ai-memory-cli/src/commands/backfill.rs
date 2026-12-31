@@ -323,10 +323,11 @@ fn write_sentinel(data_dir: &Path, cwd: &Path) {
 ///
 /// A SessionStart-spawned run names the hook's own target: a server profile
 /// (#992), whose stored token is the only credential it will present, or the
-/// install-time hook URL, authenticated exactly like the hook's own events to
-/// it: the persisted hook token, then OIDC. The config/env bearer is never
-/// used there, because it may belong to a different server than the one the
-/// hook is installed against. A manual run keeps resolving from config.
+/// install-time hook URL, authenticated like the hook's own events to it:
+/// `AI_MEMORY_AUTH_TOKEN` from the captured environment, else the persisted
+/// hook token, then OIDC (#3521). The config-file bearer (`[auth].bearer_token`)
+/// is never used there, because it may belong to a different server than the
+/// one the hook is installed against. A manual run keeps resolving from config.
 async fn backfill_endpoint(
     config: &Config,
     args: &crate::cli::BackfillArgs,
@@ -353,7 +354,11 @@ async fn backfill_endpoint(
         ));
     }
     if let Some(url) = args.server_url.as_deref() {
-        let static_token = crate::config::read_hook_auth_token(&config.data_dir);
+        let static_token = config
+            .runtime_env
+            .auth_token()
+            .map(str::to_owned)
+            .or_else(|| crate::config::read_hook_auth_token(&config.data_dir));
         let token = super::hook_spool::resolve_bearer(
             &http_client(),
             &config.data_dir,
@@ -4070,15 +4075,21 @@ mod tests {
         }
     }
 
-    /// #992: a SessionStart-spawned backfill presents only the credential the
-    /// hook itself uses for that server — never the config/env bearer, which
-    /// may belong to another server entirely.
+    /// #992 / #3521: a SessionStart-spawned backfill presents only the
+    /// credential the hook itself uses for that server — `AI_MEMORY_AUTH_TOKEN`
+    /// or the persisted hook token for `--server-url`, never the config-file
+    /// `[auth].bearer_token`, and only the profile's stored token for
+    /// `--server-profile`.
     #[tokio::test]
     async fn a_spawned_backfill_authenticates_like_the_hook_that_spawned_it() {
         let home = tempfile::tempdir().unwrap();
         let data_dir = tempfile::tempdir().unwrap();
-        let mut config =
-            crate::config::Config::load(None, Some(home.path().to_path_buf())).unwrap();
+        let mut config = crate::config::Config::load_with_runtime_env(
+            None,
+            Some(home.path().to_path_buf()),
+            crate::config::RuntimeEnv::default(),
+        )
+        .unwrap();
         config.data_dir = data_dir.path().to_path_buf();
         config.auth.bearer_token = Some("CONFIG-SERVER-TOKEN".into());
 
@@ -4088,17 +4099,39 @@ mod tests {
             .unwrap();
         assert_eq!(
             endpoint.auth_token, None,
-            "no hook token: nothing, not config's"
+            "no hook or env token: nothing, not config's"
         );
         assert_eq!(endpoint.url, "https://hook.example");
         assert_eq!(endpoint.base_path, "/wiki");
 
+        // #3521: AI_MEMORY_AUTH_TOKEN authenticates `--server-url` even when
+        // `<data_dir>/auth-token` is absent (for example inside ai-jail).
+        config.runtime_env =
+            crate::config::RuntimeEnv::default().with_auth_token_for_tests("  ENV-HOOK-TOKEN ");
+        let endpoint = backfill_endpoint(&config, &spawned_args(Some(url), None))
+            .await
+            .unwrap();
+        assert_eq!(endpoint.auth_token.as_deref(), Some("ENV-HOOK-TOKEN"));
+
+        // Persisted hook token is used when env is absent or blank, while a
+        // non-empty env token takes precedence over the persisted file.
         crate::config::store_hook_auth_token(data_dir.path(), "HOOK-TOKEN").unwrap();
+        let endpoint = backfill_endpoint(&config, &spawned_args(Some(url), None))
+            .await
+            .unwrap();
+        assert_eq!(endpoint.auth_token.as_deref(), Some("ENV-HOOK-TOKEN"));
+
+        config.runtime_env =
+            crate::config::RuntimeEnv::default().with_auth_token_for_tests("   \n");
         let endpoint = backfill_endpoint(&config, &spawned_args(Some(url), None))
             .await
             .unwrap();
         assert_eq!(endpoint.auth_token.as_deref(), Some("HOOK-TOKEN"));
 
+        // Adversarial (Row 11d): a server profile never falls back to or gets
+        // overridden by `AI_MEMORY_AUTH_TOKEN`.
+        config.runtime_env =
+            crate::config::RuntimeEnv::default().with_auth_token_for_tests("ENV-HOOK-TOKEN");
         let name = crate::server_profiles::ProfileName::parse("team-b").unwrap();
         crate::server_profiles::add(data_dir.path(), &name, "https://b.example", &[], Some("B"))
             .unwrap();

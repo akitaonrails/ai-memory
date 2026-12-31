@@ -1216,6 +1216,16 @@ impl RuntimeEnv {
         self.server_url.as_deref()
     }
 
+    /// `AI_MEMORY_AUTH_TOKEN` from the process environment, trimmed, or `None`
+    /// when absent or blank.
+    #[must_use]
+    pub(crate) fn auth_token(&self) -> Option<&str> {
+        self.auth_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+    }
+
     /// Install-wide `--project-strategy` default baked into the environment.
     #[must_use]
     pub fn project_strategy(&self) -> Option<&str> {
@@ -1321,13 +1331,26 @@ impl RuntimeEnv {
 
     #[cfg(test)]
     pub fn with_process_env_for_tests(pairs: &[(&str, &str)]) -> Self {
-        // Derive the typed capture-owner flag from the simulated process env
-        // exactly as `from_process` does, so a test that sets
-        // AI_MEMORY_CAPTURE_OWNER gets the same external-capture behavior.
+        // Derive typed fields from the simulated process env exactly as
+        // `from_process` does, so tests setting AI_MEMORY_CAPTURE_OWNER or
+        // AI_MEMORY_AUTH_TOKEN get the same behavior.
         let capture_owner_active = pairs
             .iter()
             .any(|(key, value)| *key == "AI_MEMORY_CAPTURE_OWNER" && !value.trim().is_empty());
+        let auth_token = pairs
+            .iter()
+            .find(|(key, _)| {
+                env_name_matches(
+                    std::ffi::OsStr::new(key),
+                    "AI_MEMORY_AUTH_TOKEN",
+                    cfg!(windows),
+                )
+            })
+            .map(|(_, value)| value.trim())
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
         Self {
+            auth_token,
             process_env: CapturedProcessEnv(
                 pairs
                     .iter()
