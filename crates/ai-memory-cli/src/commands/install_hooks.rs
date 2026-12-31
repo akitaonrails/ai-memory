@@ -5497,7 +5497,7 @@ const OPENCODE2_BINDING: &str = r#"
         const child = spawn(NATIVE_HOOK, args, {
           stdio: ["pipe", "ignore", "pipe"],
           windowsHide: true,
-          env: { ...process.env, AI_MEMORY_AUTH_TOKEN: resolveToken() ?? "" },
+          env: nativeHookEnv(payload),
           timeout: 5000,
           signal: unload.signal,
         });
@@ -6702,6 +6702,22 @@ function postPreCompact(id: string | undefined, directory: string): void {{
   postHook("pre-compact", {{ sessionID: id, cwd: cwdFor(id, directory) }});
 }}
 
+// OpenCode subagents run in child sessions (https://opencode.ai/docs/agents/#modes).
+// A delegated brief arrives as a user prompt (#3416). V2 sends the parent
+// as agent_id. V1 remembers it even on events that omit agent_id.
+function isSubagentSession(payload: Record<string, unknown>): boolean {{
+  return (typeof payload.agent_id === "string" && payload.agent_id.length > 0)
+    || (typeof payload.sessionID === "string" && sessionParents.has(payload.sessionID));
+}}
+
+function nativeHookEnv(payload: Record<string, unknown>) {{
+  return {{
+    ...process.env,
+    AI_MEMORY_AUTH_TOKEN: resolveToken() ?? "",
+    ...(isSubagentSession(payload) ? {{ AI_MEMORY_SESSION_ORIGIN: "automation" }} : {{}}),
+  }};
+}}
+
 // A server-routed repository (`server = "<profile>"`, #992) cannot be delivered
 // over this plugin's own HTTP — the profile's URL and token live behind the
 // native resolver — so #2122 hands the event to the native binary instead of
@@ -6720,7 +6736,7 @@ function spawnNativeHook(event: string, payload: Record<string, unknown>, profil
     const child = spawn(NATIVE_HOOK, args, {{
       stdio: ["pipe", "ignore", "ignore"],
       windowsHide: true,
-      env: {{ ...process.env, AI_MEMORY_AUTH_TOKEN: resolveToken() ?? "" }},
+      env: nativeHookEnv(payload),
       timeout: 5000,
     }});
     child.on("error", () => {{}});
@@ -6779,6 +6795,7 @@ function postHook(event: string, payload: Record<string, unknown>): void {{
   url.searchParams.set("event", event);
   url.searchParams.set("agent", AGENT);
   if (!applyMarkerParams(url, typeof payload.cwd === "string" ? payload.cwd : undefined)) return;
+  if (isSubagentSession(payload)) url.searchParams.set("session_origin", "automation");
   const policy = capturePolicy(payload, typeof payload.cwd === "string" ? payload.cwd : undefined, event);
   if (policy.disposition === "drop") {{
     // A drop *because the repository is server-routed* (#2122) goes to the
@@ -17006,9 +17023,9 @@ model = "gpt-5"
             .find("fetchHandoff(")
             .expect("the transform still claims for a top-level session");
         assert!(guard < claim, "a subagent must return before the claim");
-        // Capture is untouched: besides this claim, only the post-compaction
-        // note and anchor (#1983), both delivery, consult the parent map.
-        assert_eq!(plugin.matches("sessionParents.has(").count(), 3);
+        // The handoff claim, post-compaction note and anchor (#1983), and
+        // origin marker (#3416) consult the map. None suppress capture.
+        assert_eq!(plugin.matches("sessionParents.has(").count(), 4);
     }
 
     #[test]
@@ -17128,6 +17145,7 @@ model = "gpt-5"
         let assistant = &on[on.find("\"--capture-assistant\"").unwrap()..];
         let spawn = &assistant[assistant.find("spawn(NATIVE_HOOK, args, {").unwrap()..];
         assert!(spawn[..spawn.find("});").unwrap()].contains("windowsHide: true,"));
+        assert!(spawn[..spawn.find("});").unwrap()].contains("env: nativeHookEnv(payload),"));
         // A hook that cannot run still records the turn, without its text.
         let failed = &spawn[spawn.find("child.on(\"error\"").unwrap()..];
         assert!(failed[..failed.find("});").unwrap()].contains("postHook(\"stop\", payload);"));
@@ -17175,6 +17193,7 @@ model = "gpt-5"
             .env("AI_MEMORY_DATA_DIR", temp.path().join("data"))
             .env_remove("AI_MEMORY_AUTH_TOKEN")
             .env_remove("AI_MEMORY_RUN_ID")
+            .env_remove("AI_MEMORY_SESSION_ORIGIN")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -17435,6 +17454,7 @@ process.exit(0);
             assert!(!helper.contains("--capture-assistant"));
             assert!(!helper.contains("AI_MEMORY_AUTH_TOKEN: profile"));
             assert!(helper.contains("windowsHide: true,"));
+            assert!(helper.contains("env: nativeHookEnv(payload),"));
             assert!(helper.contains("child.stdin.end(JSON.stringify(payload));"));
         }
     }
@@ -18821,7 +18841,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 
 const project = process.argv[2]!;
 const claims: string[] = [];
-const hooks: { event: string; sessionID: unknown; agent_id: unknown }[] = [];
+const hooks: { event: string; sessionID: unknown; agent_id: unknown; origin: string | null }[] = [];
 const server = createServer((req, res) => {
   const url = new URL(req.url ?? "/", "http://127.0.0.1");
   let body = "";
@@ -18840,6 +18860,7 @@ const server = createServer((req, res) => {
         event: url.searchParams.get("event") ?? "",
         sessionID: payload.sessionID ?? null,
         agent_id: payload.agent_id ?? null,
+        origin: url.searchParams.get("session_origin"),
       });
     }
     res.writeHead(204);
@@ -18942,6 +18963,15 @@ process.stdout.write(JSON.stringify({ claims, delivered, hooks }) + "\n", (error
             assert_eq!(markers("task", "session-end"), parent, "{run}");
             for event in ["user-prompt", "pre-tool-use", "post-tool-use", "stop"] {
                 assert!(!markers("task", event).is_empty(), "{event}: {run}");
+            }
+            // The child's prompt omits agent_id in V1. Its session still
+            // carries the parent, and the root in the same process stays interactive.
+            for hook in hooks {
+                match hook["sessionID"].as_str() {
+                    Some("task") => assert_eq!(hook["origin"], "automation", "{hook}"),
+                    Some("root" | "continued") => assert!(hook["origin"].is_null(), "{hook}"),
+                    _ => {}
+                }
             }
             // The resumed subagent is known from its `session.updated` by the
             // time OpenCode exits, so its end names the parent too.
