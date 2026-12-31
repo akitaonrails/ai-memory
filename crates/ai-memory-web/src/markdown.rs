@@ -1262,6 +1262,29 @@ mod tests {
     }
 
     #[test]
+    fn wikilink_label_does_not_add_an_autolink_in_the_page_view() {
+        let html = render(
+            "[[notes/team|<dev@example.org>]] and [[notes/team|Alice <dev@example.org>]] \
+             and [Email](mailto:dev@example.org)",
+            "default",
+            "scratch",
+        );
+        assert!(
+            html.contains(
+                r#"<a href="w/default/scratch/p/notes/team.md">&lt;dev@example.org&gt;</a>"#
+            ),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                r#"<a href="w/default/scratch/p/notes/team.md">Alice &lt;dev@example.org&gt;</a>"#
+            ),
+            "{html}"
+        );
+        assert_eq!(html.matches("mailto:dev@example.org").count(), 1, "{html}");
+    }
+
+    #[test]
     fn wikilink_after_exclamation_mark_is_a_page_link() {
         let html = render(
             "![[notes/b|Setup]] ![map](map.png) ![[map.png]]",

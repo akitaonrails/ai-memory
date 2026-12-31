@@ -119,6 +119,9 @@ version in [`docs/changelog/`](docs/changelog/):
 - Documented how to count session pages with missing vectors per question
   in a retained retrieval benchmark, even when the query's vector stream
   ran. (#1854)
+
+- Fixed wikilink labels such as `<dev@example.org>` opening an email or
+  web link instead of the wiki page in the web UI and OKF exports. (#3497)
 ## [3.8.5] - 2026-12-27
 
 ### Fixed
