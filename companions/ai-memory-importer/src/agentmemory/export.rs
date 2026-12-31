@@ -513,7 +513,7 @@ pub(crate) async fn run(args: ExportArgs) -> Result<()> {
             entry.status = RunStatus::Failed;
             let error = anyhow!(
                 "hook batch for session {} returned HTTP {} and accepted {} of {} events; rerun to resume",
-                session.source_session_id,
+                display_session_id(&session.source_session_id),
                 delivery.status,
                 entry.accepted_events,
                 session.events.len()
