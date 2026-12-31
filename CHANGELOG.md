@@ -33,7 +33,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Stopped `ai-memory-wikisync sync --propagate-deletes` from deleting a page
   whose wiki frontmatter changed before reindexing. New sync and export
-  baselines also track fields omitted from Git, such as `abstract`. (#2055, #3317)
+  baselines also track fields omitted from Git, such as `abstract`. (#3450)
 
 ## [3.8.5] - 2026-12-27
 
