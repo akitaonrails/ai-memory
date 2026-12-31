@@ -46,6 +46,9 @@ version in [`docs/changelog/`](docs/changelog/):
   at the same time in different months now keep their distinct dates.
   The importer also recognizes `AM/PM` and `A/P` as time markers. (#3358)
 
+- Fixed `ai-memory-importer document` shifting a DOCX table value left
+  after a horizontally merged cell. The importer now keeps the column
+  separators for the merged cell. (#3371)
 - Clarified failed launch probes for projects selected by ID. The error now
   names the project ID, says whether it came from `--project-id` or the
   checkout's saved binding, and explains why that requires a reachable
