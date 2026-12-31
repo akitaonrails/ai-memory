@@ -2,7 +2,8 @@
 //! provider boundary.
 //!
 //! Sends one `POST /v1beta/decisions` request per eligible rerank using
-//! `gemini-decision-1` (or the model configured in `[rerank_endpoint]`), with
+//! `gemini-decision-1` (or the model the caller passes: `gemini_decisions_model`
+//! on the direct path, `[rerank_endpoint]` on a gateway), with
 //! one 4-level `score` question per candidate evaluated against the shared
 //! JSON-encoded input in a single forward pass (zero output tokens). Each
 //! expected score in `[0, 3]` is normalized to `[0, 1]` by dividing by the
@@ -33,9 +34,18 @@ use crate::{
 
 /// Default Gemini Decisions model ID.
 ///
-/// The Gemini Developer API (`v1beta/decisions`) currently supports only
-/// `gemini-decision-1`; Vertex AI does not expose this endpoint.
+/// The Gemini Developer API (`v1beta/decisions`) accepts `gemini-decision-2`
+/// and `gemini-decision-1`
+/// (<https://aistudio.google.com/docs/decisions-api#request>); Vertex AI
+/// does not expose this endpoint. The default stays `gemini-decision-1` so an
+/// existing install keeps the scores its `min_relevance` was tuned on: Google
+/// reports probabilities and score confidence differently per model and asks
+/// to re-tune thresholds when switching
+/// (<https://aistudio.google.com/docs/decisions-api#calibration-migration>).
 pub const DEFAULT_MODEL: &str = "gemini-decision-1";
+
+/// Longest model ID (in bytes) either constructor accepts.
+pub const MAX_MODEL_BYTES: usize = 128;
 
 const CANONICAL_HOST: &str = "generativelanguage.googleapis.com";
 const DECISIONS_PATH: &str = "/v1beta/decisions";
@@ -81,7 +91,9 @@ impl GeminiDecisionsReranker {
     pub fn new(auth: ProviderAuth, model: impl Into<String>) -> LlmResult<Self> {
         let api_key = auth.require_api_key()?;
         let model = model.into();
-        if model.trim().is_empty() || model.len() > 128 || api_key.expose_secret().trim().is_empty()
+        if model.trim().is_empty()
+            || model.len() > MAX_MODEL_BYTES
+            || api_key.expose_secret().trim().is_empty()
         {
             return Err(invalid("invalid Gemini Decisions configuration"));
         }
@@ -116,7 +128,7 @@ impl GeminiDecisionsReranker {
         endpoint: &str,
     ) -> LlmResult<Self> {
         let model = model.into();
-        if model.trim().is_empty() || model.len() > 128 {
+        if model.trim().is_empty() || model.len() > MAX_MODEL_BYTES {
             return Err(invalid("invalid Gemini Decisions configuration"));
         }
         let (url, loopback) = explicit_endpoint(endpoint)?;

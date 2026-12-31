@@ -121,8 +121,9 @@ log_level = "info"
 #     With a [rerank_endpoint] table it calls that gateway instead, with only
 #     the credential the table names.
 #   - "gemini-decisions": calls Google's Gemini Decisions API
-#     (`POST /v1beta/decisions`, `gemini-decision-1`) with GEMINI_API_KEY or
-#     GOOGLE_API_KEY in `x-goog-api-key` (or a [rerank_endpoint] gateway) and
+#     (`POST /v1beta/decisions`, `gemini-decision-1` or gemini_decisions_model)
+#     with GEMINI_API_KEY or GOOGLE_API_KEY in `x-goog-api-key` (or a
+#     [rerank_endpoint] gateway) and
 #     no generative provider; evaluates one 4-level `score` question per
 #     candidate in one pass (0 output tokens) and normalizes scores to [0, 1],
 #     compatible with min_relevance.
@@ -143,6 +144,18 @@ log_level = "info"
 # wrong count or an out-of-range value keeps the pre-rerank order. Ignored by
 # the other rerankers. Env equivalent: `AI_MEMORY_RERANK_LLM_FORMAT`.
 # rerank_llm_format = "indexed"
+
+# Model the direct reranker = "gemini-decisions" sends to Google. Unset keeps
+# `gemini-decision-1`; Google also serves `gemini-decision-2`
+# (https://aistudio.google.com/docs/models/gemini-decision-2). Google reports
+# probabilities and score confidence differently per model and asks to re-tune
+# thresholds when switching
+# (https://aistudio.google.com/docs/decisions-api#calibration-migration), so
+# re-tune min_relevance after switching. With
+# a [rerank_endpoint] table, rerank_endpoint.model is sent instead and this key
+# is ignored with a startup warning, as it is by the other rerankers. Env
+# equivalent: `AI_MEMORY_GEMINI_DECISIONS_MODEL`.
+#   gemini_decisions_model = "gemini-decision-2"
 
 # Seconds one reranker call may take before memory_query keeps its pre-rerank
 # order. Raise it when an LLM fallback chain answers slowly. Must be at least 1.

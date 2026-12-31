@@ -770,12 +770,21 @@ pub struct Config {
     /// warning, under any other reranker. Set with
     /// `AI_MEMORY_RERANK_LLM_FORMAT`.
     pub rerank_llm_format: ai_memory_llm::LlmRerankFormat,
+    /// Model the direct `reranker = "gemini-decisions"` path sends to Google
+    /// (for example `gemini-decision-2`). Unset keeps
+    /// `ai_memory_llm::GEMINI_DECISIONS_DEFAULT_MODEL` (`gemini-decision-1`).
+    /// With `[rerank_endpoint]`, `rerank_endpoint.model` is sent instead and
+    /// this key is ignored with a startup warning, as it is under any other
+    /// reranker. Validated at load. Set with
+    /// `AI_MEMORY_GEMINI_DECISIONS_MODEL`.
+    pub gemini_decisions_model: Option<String>,
     /// Opt-in post-RRF reranker for `memory_query`.
     /// `llm` uses the configured generative provider; `decisions-choice` uses
     /// OpenAI Decisions with OPENAI_API_KEY and an explicit llm_model, or the
     /// gateway named by `[rerank_endpoint]`; `gemini-decisions` uses Google's
-    /// Gemini Decisions API (`gemini-decision-1`) with GEMINI_API_KEY or
-    /// GOOGLE_API_KEY, or the gateway named by `[rerank_endpoint]`;
+    /// Gemini Decisions API (`gemini-decision-1`, or `gemini_decisions_model`)
+    /// with GEMINI_API_KEY or GOOGLE_API_KEY, or the gateway named by
+    /// `[rerank_endpoint]`;
     /// `rerank-api` posts to the `/rerank` endpoint `[rerank_endpoint]` names;
     /// `local` (alias `hs-rerank-1`) runs the pinned
     /// `hindsight-ai/hs-rerank-1` cross-encoder in process with no API key or
@@ -2042,6 +2051,7 @@ impl Default for Config {
             admission_webhooks: Vec::new(),
             rerank_endpoint: RerankEndpointSettings::default(),
             rerank_llm_format: ai_memory_llm::LlmRerankFormat::default(),
+            gemini_decisions_model: None,
             runtime_env: RuntimeEnv::default(),
         }
     }
@@ -3227,7 +3237,8 @@ pub enum RerankerBackend {
     Llm,
     /// Compare candidates with one direct OpenAI Decisions Choice request.
     DecisionsChoice,
-    /// Score candidates with one direct Gemini Decisions (`gemini-decision-1`) request.
+    /// Score candidates with one direct Gemini Decisions request
+    /// (`gemini-decision-1`, or `gemini_decisions_model`).
     GeminiDecisions,
     /// Score candidates with one request to the `[rerank_endpoint]` API.
     RerankApi,
@@ -3855,6 +3866,8 @@ impl Config {
                  set AI_MEMORY_RERANK_CANDIDATE_CHARS alongside AI_MEMORY_RERANK_CANDIDATE_WINDOW"
             );
         }
+        config.gemini_decisions_model =
+            validate_gemini_decisions_model(config.gemini_decisions_model.take())?;
         // Parsed (and discarded) here so a malformed header list is rejected
         // at startup rather than on the first consolidation pass. The typed
         // value is rebuilt by `llm_provider_config`: `ExtraHeaders` is not
@@ -5313,6 +5326,37 @@ fn validate_auth_settings(auth: &AuthSettings) -> Result<()> {
 
 fn non_empty(s: Option<&str>) -> Option<&str> {
     s.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Trim `gemini_decisions_model` and refuse a value Google could never serve.
+///
+/// The model travels as the JSON `model` field of `POST /v1beta/decisions`
+/// (<https://aistudio.google.com/docs/decisions-api>), so serde escaping
+/// already keeps any value from breaking the body or the fixed URL. What is
+/// left is a value that would fail every rerank with a 400 while the stage
+/// quietly keeps local order: blank, longer than the reranker accepts, or
+/// with characters no Gemini model code uses (spaces, slashes, control
+/// characters that would also reach startup logs).
+fn validate_gemini_decisions_model(model: Option<String>) -> Result<Option<String>> {
+    let Some(raw) = model else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    let well_formed = !trimmed.is_empty()
+        && trimmed.len() <= ai_memory_llm::GEMINI_DECISIONS_MAX_MODEL_BYTES
+        && trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'));
+    if !well_formed {
+        anyhow::bail!(
+            "gemini_decisions_model must be a Gemini Decisions model ID such as \
+             `gemini-decision-2`: 1 to {} ASCII letters, digits, '.', '-' or '_' (got {:?}); \
+             AI_MEMORY_GEMINI_DECISIONS_MODEL sets the model of the direct gemini-decisions reranker",
+            ai_memory_llm::GEMINI_DECISIONS_MAX_MODEL_BYTES,
+            raw
+        );
+    }
+    Ok(Some(trimmed.to_owned()))
 }
 
 /// `<data_dir>/auth-token` — the raw bearer, `0600`.
@@ -8789,6 +8833,106 @@ input_token_safety_margin = {margin}
             format!("{error:#}").contains("rerank_llm_format"),
             "unexpected error: {error:#}"
         );
+    }
+
+    /// `gemini_decisions_model` has no default of its own (unset keeps the
+    /// built-in `gemini-decision-1`), loads trimmed, and refuses at startup
+    /// any value Google could never serve, naming the key and the value.
+    #[test]
+    fn load_validates_the_gemini_decisions_model() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        let load = |toml: &str| {
+            std::fs::write(&config_path, toml).unwrap();
+            Config::load(Some(&config_path), Some(tmp.path().to_path_buf()))
+        };
+        assert_eq!(load("").unwrap().gemini_decisions_model, None);
+        for (raw, expected) in [
+            ("gemini-decision-2", "gemini-decision-2"),
+            ("  gemini-decision-2  ", "gemini-decision-2"),
+            ("gemini-decision-1", "gemini-decision-1"),
+            ("gemini_decision.3-preview", "gemini_decision.3-preview"),
+        ] {
+            let cfg = load(&format!("gemini_decisions_model = {raw:?}\n")).unwrap();
+            assert_eq!(cfg.gemini_decisions_model.as_deref(), Some(expected));
+        }
+        let longest = "m".repeat(ai_memory_llm::GEMINI_DECISIONS_MAX_MODEL_BYTES);
+        let cfg = load(&format!("gemini_decisions_model = {longest:?}\n")).unwrap();
+        assert_eq!(
+            cfg.gemini_decisions_model.as_deref(),
+            Some(longest.as_str())
+        );
+
+        let too_long = "m".repeat(ai_memory_llm::GEMINI_DECISIONS_MAX_MODEL_BYTES + 1);
+        for bad in [
+            "",
+            "   ",
+            "gemini decision 2",
+            "models/gemini-decision-2",
+            "gemini-decision-2?alt=sse",
+            "gemini-decision-2\"}",
+            "gemini-decision-2\u{1b}[31m",
+            "gemini-decisión-2",
+            too_long.as_str(),
+        ] {
+            // A TOML basic string, so control characters arrive as written.
+            let quoted = toml_edit::Value::from(bad).to_string();
+            let error = load(&format!("gemini_decisions_model = {quoted}\n"))
+                .expect_err("a malformed Gemini Decisions model must fail closed");
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("gemini_decisions_model must be a Gemini Decisions model ID")
+                    && message.contains(&format!("(got {bad:?})"))
+                    && message.contains("AI_MEMORY_GEMINI_DECISIONS_MODEL"),
+                "{bad:?}: {message}"
+            );
+        }
+    }
+
+    /// `AI_MEMORY_GEMINI_DECISIONS_MODEL` reaches the field through the real
+    /// figment `Env` provider (a child process, so the runner's environment
+    /// is never mutated), overrides the file, and is validated the same way.
+    #[test]
+    fn gemini_decisions_model_env_overrides_the_file_and_is_validated() {
+        const CHILD: &str = "TEST_GEMINI_DECISIONS_MODEL_CHILD";
+        const KEY: &str = "AI_MEMORY_GEMINI_DECISIONS_MODEL";
+        if std::env::var_os(CHILD).is_some() {
+            match load_with_toml("gemini_decisions_model = \"gemini-decision-1\"\n") {
+                Ok(cfg) => println!(
+                    "gdm-env-ok={}",
+                    cfg.gemini_decisions_model.unwrap_or_default()
+                ),
+                Err(error) => {
+                    let message = format!("{error:#}");
+                    assert!(message.contains("gemini_decisions_model"), "{message}");
+                    println!("gdm-env-refused");
+                }
+            }
+            return;
+        }
+        for (raw, expected) in [
+            ("gemini-decision-2", "gdm-env-ok=gemini-decision-2"),
+            ("gemini decision 2", "gdm-env-refused"),
+            ("", "gdm-env-refused"),
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "config::tests::gemini_decisions_model_env_overrides_the_file_and_is_validated",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env(KEY, raw)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains(expected),
+                "{raw:?} must print {expected}:\nstdout: {stdout}\nstderr: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     #[test]
