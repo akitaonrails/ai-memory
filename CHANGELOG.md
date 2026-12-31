@@ -80,6 +80,10 @@ version in [`docs/changelog/`](docs/changelog/):
   reporting a successful replay without mentioning events the server
   dropped. The manifest now records outcomes by session and the CLI
   warns about drops, as it does for external conversations. (#3495)
+
+- Fixed `ai-memory-wikisync` reusing an old ETag when a new page arrived
+  without one. After a server restore, `sync --check` could report that
+  the repository was up to date while it still held the wrong page. (#3498)
 - Refused Vertex AI credentials files whose `token_uri` points at a plain
   `http` host off loopback. The token exchange used to POST the refresh
   token, client secret or signed assertion to whatever endpoint the file named,
