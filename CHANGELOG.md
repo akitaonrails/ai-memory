@@ -39,6 +39,10 @@ version in [`docs/changelog/`](docs/changelog/):
   taking dates from a stale copy in the default store. Repair now reads
   from the same configured directory as `backfill`. (#3359)
 
+- Fixed Codex token counts when a rollout has no numeric `input_tokens`
+  in a usage record. Even a record with an output count could make the next
+  response count earlier input again or hide the last session total. (#3377)
+
 ## [3.8.5] - 2026-12-27
 
 ### Fixed

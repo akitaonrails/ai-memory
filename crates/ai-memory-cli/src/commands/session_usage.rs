@@ -275,10 +275,15 @@ fn read_live_calls(
                 false,
             )
         } else {
-            let total = v
-                .pointer("/payload/info/total_token_usage")
-                .or_else(|| v.pointer("/payload/thread_token_usage"));
-            let Some(total) = total else { continue };
+            let Some(total) = codex_counters(
+                &v,
+                [
+                    "/payload/info/total_token_usage",
+                    "/payload/thread_token_usage",
+                ],
+            ) else {
+                continue;
+            };
             let cached = u64_field(total, "cached_input_tokens");
             let totals = [
                 u64_field(total, "input_tokens").saturating_sub(cached),
@@ -290,9 +295,8 @@ fn read_live_calls(
                 "codex:{}:{}:{}:{}",
                 totals[0], totals[1], totals[2], totals[3]
             );
-            let usage = if let Some(last) = v
-                .pointer("/payload/info/last_token_usage")
-                .or_else(|| v.pointer("/payload/usage"))
+            let usage = if let Some(last) =
+                codex_counters(&v, ["/payload/info/last_token_usage", "/payload/usage"])
             {
                 last.clone()
             } else if let Some(old) = previous {
@@ -585,10 +589,13 @@ pub fn extract_codex_usage(transcript_path: &Path) -> Option<SessionUsage> {
         if record_type != Some("token_usage_record") && !modern {
             continue;
         }
-        let Some(usage) = value
-            .pointer("/payload/thread_token_usage")
-            .or_else(|| value.pointer("/payload/info/total_token_usage"))
-        else {
+        let Some(usage) = codex_counters(
+            &value,
+            [
+                "/payload/thread_token_usage",
+                "/payload/info/total_token_usage",
+            ],
+        ) else {
             continue;
         };
         return Some(SessionUsage {
@@ -605,6 +612,22 @@ pub fn extract_codex_usage(transcript_path: &Path) -> Option<SessionUsage> {
         });
     }
     None
+}
+
+// Codex includes cached tokens in input_tokens. An output-only record
+// cannot establish the input baseline or its cached split. Zero is valid.
+fn codex_counters<'a>(
+    record: &'a serde_json::Value,
+    paths: [&str; 2],
+) -> Option<&'a serde_json::Value> {
+    paths
+        .into_iter()
+        .filter_map(|path| record.pointer(path))
+        .find(|usage| {
+            usage
+                .get("input_tokens")
+                .is_some_and(serde_json::Value::is_u64)
+        })
 }
 
 fn u64_field(value: &serde_json::Value, key: &str) -> u64 {
@@ -1163,6 +1186,87 @@ mod tests {
         assert_eq!(calls[0].output_tokens, 40);
         assert_eq!(calls[0].cache_read_tokens, 800);
         assert_eq!(extract_codex_usage(&path).unwrap().input_tokens, 200);
+    }
+
+    #[test]
+    fn codex_missing_input_does_not_reset_live_deltas_or_hide_the_last_total() {
+        use serde_json::json;
+        for empty in [
+            json!(null),
+            json!({}),
+            json!({"input_tokens": "unknown"}),
+            json!({"output_tokens": 12}),
+            json!({"input_tokens": null, "cached_input_tokens": 20, "output_tokens": 12}),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("rollout.jsonl");
+            let modern = json!({"type":"event_msg","payload":{
+                "type":"token_count","info":{"total_token_usage":empty}
+            }});
+            let legacy =
+                json!({"type":"token_usage_record","payload":{"thread_token_usage":empty}});
+            let read = || {
+                extract_live_calls(
+                    &path,
+                    ai_memory_core::AgentKind::Codex,
+                    tmp.path(),
+                    "fixture",
+                )
+                .unwrap()
+            };
+            let first = format!("{}\n{modern}\n", codex_record(100, 10, 0, 20));
+            std::fs::write(&path, &first).unwrap();
+            let batch = read();
+            assert_eq!(batch.calls.len(), 1);
+            batch.commit();
+            assert_eq!(extract_codex_usage(&path).unwrap().input_tokens, 80);
+            let next = format!("{first}{}\n{legacy}\n", codex_record(150, 15, 0, 30));
+            std::fs::write(&path, next).unwrap();
+            let batch = read();
+            assert_eq!(batch.calls.len(), 1);
+            assert_eq!(batch.calls[0].input_tokens, 40);
+            assert_eq!(batch.calls[0].cache_read_tokens, 10);
+            assert_eq!(batch.calls[0].output_tokens, 5);
+            assert_eq!(extract_codex_usage(&path).unwrap().input_tokens, 120);
+            batch.commit();
+            assert!(read().calls.is_empty());
+
+            std::fs::write(&path, format!("{modern}\n{legacy}\n")).unwrap();
+            assert!(extract_codex_usage(&path).is_none());
+        }
+    }
+
+    #[test]
+    fn codex_partial_last_usage_uses_the_delta_and_numeric_zero_is_a_checkpoint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("rollout.jsonl");
+        for last in [
+            serde_json::Value::Null,
+            serde_json::json!({"output_tokens": 5}),
+        ] {
+            let record = serde_json::json!({"type":"event_msg","payload":{"type":"token_count","info":{
+                "total_token_usage":{"input_tokens":150,"cached_input_tokens":30,"output_tokens":5},
+                "last_token_usage":last
+            }}});
+            std::fs::write(
+                &path,
+                format!("{}\n{record}\n", codex_record(100, 0, 0, 20)),
+            )
+            .unwrap();
+            let batch = extract_live_calls(
+                &path,
+                ai_memory_core::AgentKind::Codex,
+                tmp.path(),
+                "fixture",
+            )
+            .unwrap();
+            assert_eq!(batch.calls.len(), 2);
+            assert_eq!(batch.calls[1].input_tokens, 40);
+            assert_eq!(batch.calls[1].cache_read_tokens, 10);
+            assert_eq!(batch.calls[1].output_tokens, 5);
+        }
+        std::fs::write(&path, codex_record(0, 0, 0, 0)).unwrap();
+        assert_eq!(extract_codex_usage(&path).unwrap().input_tokens, 0);
     }
 
     #[test]
