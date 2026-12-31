@@ -31,6 +31,13 @@ version in [`docs/changelog/`](docs/changelog/):
   checkout's saved binding, and explains why that requires a reachable
   server. (#3349)
 
+### Security
+
+- `ai-memory restore` no longer brings back a file named `HEAD` outside the
+  wiki's own `.git`, so no restored wiki folder can act as a git repository
+  with its own configuration. The left-out files are listed with the other
+  git files a restore skips. (GHSA-9657-r2vm-25gv)
+
 ## [3.8.5] - 2026-12-27
 
 ### Fixed
