@@ -5244,9 +5244,10 @@ fn resolve_run_env(
     env_file: Option<&Path>,
     env_args: &[(String, String)],
 ) -> Result<Vec<(String, String)>> {
-    const MAX_ENV_FILE_ENTRIES: usize = 128;
-    const MAX_ENV_KEY: usize = 256;
-    const MAX_ENV_VALUE: usize = 64 * 1024;
+    use crate::config::{
+        MAX_RUN_ENV_ENTRIES as MAX_ENV_FILE_ENTRIES, MAX_RUN_ENV_KEY as MAX_ENV_KEY,
+        MAX_RUN_ENV_VALUE as MAX_ENV_VALUE,
+    };
 
     let mut merged: Vec<(String, String)> = Vec::new();
     if let Some(profile) = profile {
