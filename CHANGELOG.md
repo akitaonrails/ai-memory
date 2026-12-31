@@ -63,6 +63,10 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed the XLSX importer showing `_x000D_` in place of a line break.
   Carriage returns now separate words, and escaped literal text such as
   `_x000D_` stays intact in shared and inline strings. (#3463)
+
+- Fixed the Hermes upgrade notice skipping a temporary rename when the
+  target's Git alias matched the old project name. The suggested
+  `move-project` command used to fail with a name conflict. (#3473)
 - Refused Vertex AI credentials files whose `token_uri` points at a plain
   `http` host off loopback. The token exchange used to POST the refresh
   token, client secret or signed assertion to whatever endpoint the file named,

@@ -124,6 +124,40 @@ def test_the_same_name_in_another_workspace_is_renamed_first():
     assert "--to api-hermes-old" in commands(text)[0]
 
 
+def test_git_basename_blocks_the_move_before_and_after_the_first_capture_lands():
+    # /projects lists only acme-api, but move-project also resolves its alias api.
+    for projects in (OLD[:1], [*OLD[:1], ("work", "acme-api", "new")]):
+        client = client_for(projects, HERE, workspace="work")
+        client.capture_params = dict(GIT_REMOTE)
+        steps = commands(notice(client))
+        assert [step.split()[1] for step in steps] == [
+            "rename-project",
+            "move-project",
+            "merge-project",
+        ]
+        assert "--to api-hermes-old" in steps[0]
+
+
+def test_git_path_key_can_block_a_move_to_a_differently_named_target():
+    projects = [("default", "acme-api", OLD_ID), ("work", "platform", "new")]
+    sessions = [{"agent_kind": "hermes", "cwd": "/work/acme-api"}]
+    client = client_for(projects, sessions, workspace="work", project="platform")
+    client.capture_params = {**GIT_REMOTE, "cwd": "/work/acme-api"}
+    assert "--to acme-api-hermes-old" in commands(notice(client, cwd="/work/acme-api"))[0]
+
+
+def test_no_rename_for_an_unrelated_remote_or_a_non_git_project():
+    for params in (
+        {**GIT_REMOTE, "identity": "github.com/acme/worker"},
+        {**GIT_REMOTE, "identity_src": "explicit"},
+        {**GIT_REMOTE, "identity": "github.com/my org/api"},
+        {"workspace": "work", "project": "platform"},
+    ):
+        client = client_for(OLD[:1], HERE, workspace="work", project="platform")
+        client.capture_params = params
+        assert commands(notice(client))[0].startswith("ai-memory move-project ")
+
+
 def test_an_unrelated_destination_project_can_also_block_the_move():
     projects = [
         *OLD,
