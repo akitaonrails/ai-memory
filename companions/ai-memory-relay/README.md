@@ -265,10 +265,12 @@ Receipt assertions cover stored events, lost-response replays and collision drop
 
 Batch ACKs may include `results: [{index, outcome}]`. When present, results must
 match every acknowledged index exactly, ascending and without duplicates.
-The complete ACK, including legacy prefix and failure fields, is validated before
-any item is released. Missing entries, extra indices or non-string outcomes retain
-the entire batch. An absent results field from an older server maps acknowledged
-events to `unknown`; future outcome strings also map to `unknown`.
+The ACK and each result must be JSON objects. A positional array such as
+`[2]` cannot acknowledge events in place of `{"accepted":2}`. The relay checks
+the complete response, including the legacy prefix and failure fields, before
+releasing any item. Missing entries, extra indices or non-string outcomes keep
+the entire batch pending. If an older server omits `results`, acknowledged
+events count as `unknown`. Future outcome strings also count as `unknown`.
 
 Receipts persist `stored`, `replayed`, `resumed`, `ignored_end`,
 `dropped_policy`, `dropped_subagent`, `dropped_unauthorized`,
