@@ -81,6 +81,10 @@ version in [`docs/changelog/`](docs/changelog/):
 - Stopped `ai-memory-relay` from reloading a deferred session's oldest pending
   event for every later batch in the same flush. This reduces the work needed
   to deliver other sessions after a partial acknowledgment. (#3432)
+
+- Fixed the TypeScript SDK's `api.handoffs` repeating the first page or
+  returning handoffs from other sessions when callers reused MCP options.
+  It now rejects `after` and `acceptedBySession` before sending a request. (#3458)
 - Clarified failed launch probes for projects selected by ID. The error now
   names the project ID, says whether it came from `--project-id` or the
   checkout's saved binding, and explains why that requires a reachable
