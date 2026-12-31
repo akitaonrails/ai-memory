@@ -1516,7 +1516,7 @@ fn is_transcript_tag(value: &str, webvtt: bool) -> bool {
     let value = value.trim_start_matches('/');
     // SubRip also accepts uppercase emphasis tags. Match the whole tag
     // so comparisons like `A < B > C` survive.
-    if !webvtt && matches!(value, "B" | "I" | "U") {
+    if !webvtt && matches!(value, "B" | "I" | "U" | "s" | "S") {
         return true;
     }
     // SubRip uses font tags for text styling and allows HTML-like attributes.
@@ -1534,7 +1534,10 @@ fn is_transcript_tag(value: &str, webvtt: bool) -> bool {
         .next()
         .unwrap_or_default();
     matches!(name, "b" | "c" | "i" | "lang" | "ruby" | "rt" | "u" | "v")
-        || (value.contains(':')
+        // Only WebVTT has timestamps inside cue text.
+        // https://www.w3.org/TR/webvtt1/#webvtt-cue-timestamp
+        || (webvtt
+            && value.contains(':')
             && value
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || matches!(byte, b':' | b'.')))
@@ -3733,6 +3736,21 @@ mod tests {
         assert_eq!(
             extract_transcript(b"<B>Text</B>", true).unwrap().trim(),
             "<B>Text</B>"
+        );
+    }
+
+    #[test]
+    fn subrip_keeps_literal_times_and_strips_strikethrough() {
+        let srt = b"1\n00:00:01,000 --> 00:00:03,000\n<12:15>\n\n2\n00:00:03,000 --> 00:00:04,000\narchi<s>tec</s>ture <S>old</S> <style> A < S > B\n";
+        assert_eq!(
+            extract_transcript(srt, false).unwrap().trim(),
+            "<12:15>\n\narchitecture old <style> A < S > B"
+        );
+        let vtt =
+            b"WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nA <00:01.500>word<00:02.000> <s>here</s>\n";
+        assert_eq!(
+            extract_transcript(vtt, true).unwrap().trim(),
+            "A word <s>here</s>"
         );
     }
 
