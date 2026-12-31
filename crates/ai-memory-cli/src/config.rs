@@ -7029,6 +7029,16 @@ mod tests {
         );
     }
 
+    /// The Turkish example in docs/examples must stay a config that loads.
+    #[test]
+    fn the_turkish_example_config_loads() {
+        const EXAMPLE: &str = include_str!("../../../docs/examples/turkish/config.tr.toml");
+        let cfg = load_with_toml(EXAMPLE).expect("docs/examples/turkish/config.tr.toml must load");
+        assert_eq!(cfg.language, ai_memory_core::i18n::Language::Turkish);
+        assert!(cfg.search.fts.turkish_fold);
+        assert!(cfg.search.fts.stopwords().turkish_fold());
+    }
+
     #[test]
     fn search_fts_turkish_fold_parses_from_toml_and_env() {
         let tmp = TempDir::new().unwrap();

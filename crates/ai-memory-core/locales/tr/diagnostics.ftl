@@ -540,7 +540,10 @@ diag-enable-in-the-jail-enter-as-marked = Kum havuzunda etkinleştirin (Enter = 
 diag-waiting-for-the-ai-jail-checklist = ai-jail denetim listesi bekleniyor
 diag-reading-the-ai-jail-checklist-from-stdin = ai-jail denetim listesi stdin'den okunuyor
 diag-resolving-the-current-executable-for-the-ai = ai-jail yeniden yürütmesi için geçerli çalıştırılabilir dosya çözümleniyor
-diag-jail-cannot-forward-the-server-bearer-loaded = --jail, yapılandırmadan yüklenen sunucu bearer belirtecini yönetilen koşumun içine iletemez; bu başlatma için en az ayrıcalıklı bir AI_MEMORY_AUTH_TOKEN kullanın veya --jail olmadan çalıştırın
+diag-jail-cannot-forward-the-server-bearer-loaded = --jail, yapılandırmadan yüklenen sunucu bearer belirtecini yönetilen koşumun içine iletemez; [run].jail_bearer_token_file yapılandırın, bu başlatma için en az ayrıcalıklı bir AI_MEMORY_AUTH_TOKEN verin veya --jail olmadan çalıştırın
+diag-jail-bearer-token-file-same-file = [run].jail_bearer_token_file ({ $path }) [auth].bearer_token_file ile aynı dosyayı göstermemelidir; --jail için ayrı, en az ayrıcalıklı bir belirteç (örneğin bir aim_ API anahtarı) kullanın
+diag-jail-bearer-token-file-missing = [run].jail_bearer_token_file ({ $path }) eksik, okunamıyor veya boş; dosyayı düzeltin, AI_MEMORY_AUTH_TOKEN ayarlayın veya --jail olmadan çalıştırın
+diag-jail-bearer-token-file-same-bearer = [run].jail_bearer_token_file ({ $path }) [auth] ile aynı bearer belirtecini içeriyor; --jail için ayrı, en az ayrıcalıklı bir belirteç (örneğin bir aim_ API anahtarı) kullanın
 diag-re-executing-under = { $value0 } altında yeniden yürütülüyor
 diag-spawning = { $value0 } başlatılıyor
 diag-reading-native-session = yerel oturum okunuyor: { $linked }
@@ -806,6 +809,7 @@ diag-rerank-candidate-chars-must-be-between = rerank_candidate_chars 1 ile { $ma
 diag-messaging-inbox-capacity-must-be-between = messaging.inbox_capacity 1 ile { $max } arasında olmalıdır, alınan: { $value0 }
 diag-messaging-environment-invalid = messaging.environment: { $value0 }
 diag-rerank-candidate-window-requires-chars = rerank_candidate_window için rerank_candidate_chars gerekir; AI_MEMORY_RERANK_CANDIDATE_WINDOW ile birlikte AI_MEMORY_RERANK_CANDIDATE_CHARS ayarlayın
+diag-gemini-decisions-model-must-be = gemini_decisions_model, `gemini-decision-2` gibi bir Gemini Decisions model kimliği olmalıdır: 1 ile { $max } arasında ASCII harf, rakam, '.', '-' veya '_' (alınan: { $value0 }); AI_MEMORY_GEMINI_DECISIONS_MODEL doğrudan gemini-decisions yeniden sıralayıcısının modelini ayarlar
 diag-rerank-timeout-secs-must-be-at-least = rerank_timeout_secs en az 1 saniye olmalıdır (alınan: { $value0 }); AI_MEMORY_RERANK_TIMEOUT_SECS saniye cinsinden okunur
 diag-parsing-ai-memory-llm-headers-llm-headers = AI_MEMORY_LLM_HEADERS / llm_headers ayrıştırılıyor
 diag-validating-llm-fallbacks = llm_fallbacks[{ $i }] doğrulanıyor
@@ -1142,6 +1146,7 @@ diag-hermes-hook-approval = Hermes içindeki kancaları onaylayın ve ağ geçid
 diag-agent-backup-nonportable-name = { $value0 } arşivlenemiyor. Ters eğik çizgi içermeyen UTF-8 adlar kullanın.
 
 diag-ai-memory-run-launch-probe-retries-must-be = AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES değeri 0, 1 veya 2 olmalıdır
+diag-ai-memory-search-fts-turkish-fold-must-be = AI_MEMORY_SEARCH__FTS__TURKISH_FOLD true veya false olmalıdır
 
 diag-ai-memory-run-launch-probe-timeout-ms-must-be = AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS tam sayı milisaniye olmalıdır
 
