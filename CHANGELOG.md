@@ -45,6 +45,10 @@ version in [`docs/changelog/`](docs/changelog/):
 - Stopped `ai-memory-eval retrieval-compare` from printing zero scores
   and deltas when two reports have no questions in common. It now shows
   the question counts and explains why no scores are available. (#3459)
+
+- Fixed the project dashboard showing the wrong response page after Back or
+  Forward between tabs. Changing the sort order could also bring back a
+  search you had left. (#3470)
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.

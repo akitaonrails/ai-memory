@@ -34,18 +34,34 @@
 (function(){
   var form=document.getElementById("call-query"),timer,controller,stopped=false;
   if(!form)return;
-  async function load(url){
-    clearTimeout(timer);if(controller)controller.abort();controller=new AbortController();
+  // Tab switches share the response table. Back and Forward can also
+  // restore an earlier search or page within the same document.
+  function queryKey(url){
+    var params=new URLSearchParams(url.search);
+    params.delete("tab");
+    return params.toString();
+  }
+  var currentQuery=queryKey(location);
+  async function load(url,restore){
+    clearTimeout(timer);timer=null;if(controller)controller.abort();controller=new AbortController();
     form.setAttribute("aria-busy","true");
     var request=controller,timeout=setTimeout(function(){request.abort();},5000);
-    history.replaceState(history.state,"",url);
+    currentQuery=queryKey(url);
+    if(!restore)history.replaceState(history.state,"",url);
     document.dispatchEvent(new Event("usage:query"));
     try{
       var response=await fetch(url,{credentials:"same-origin",cache:"no-store",signal:request.signal,headers:{"Accept":"text/html"}});
       if(!response.ok||response.redirected)throw new Error({{ i18n.js("web-query-unavailable")|safe }});
       var page=new DOMParser().parseFromString(await response.text(),"text/html");
-      if(stopped||controller!==request||location.href!==url.href)return;
+      if(stopped||controller!==request||queryKey(location)!==currentQuery)return;
       if(!page.querySelector("#token-usage .usage-results"))throw new Error({{ i18n.js("web-missing-usage")|safe }});
+      // Keep focus and any input typed while the history request was pending.
+      if(restore&&!timer){
+        var saved=page.getElementById("call-query");
+        form.querySelectorAll("[data-filter-calls]").forEach(function(field){
+          field.value=saved.elements.namedItem(field.name).value;
+        });
+      }
       var resultFocused=document.querySelector(".usage-results").contains(document.activeElement);
       document.dispatchEvent(new CustomEvent("usage:response",{detail:page}));
       if(resultFocused){var target=document.querySelector(".usage-scroll");if(target)target.focus({preventScroll:true});}
@@ -57,6 +73,9 @@
   form.addEventListener("input",function(event){if(event.target.matches("[data-filter-calls]")){clearTimeout(timer);timer=setTimeout(search,300);}});
   form.addEventListener("change",function(event){if(event.target.matches("[data-filter-calls]"))search();});
   document.addEventListener("click",function(event){var link=event.target.closest("[data-call-page]");if(!link||event.button!==0||event.altKey||event.ctrlKey||event.metaKey||event.shiftKey)return;event.preventDefault();load(new URL(link.href));});
+  window.addEventListener("popstate",function(){
+    if(currentQuery!==queryKey(location))load(new URL(location.href),true);
+  });
   window.addEventListener("pagehide",function(){stopped=true;clearTimeout(timer);if(controller)controller.abort();});
   window.addEventListener("pageshow",function(event){if(event.persisted)stopped=false;});
 })();
