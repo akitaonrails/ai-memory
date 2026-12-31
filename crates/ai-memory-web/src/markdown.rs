@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
 use ai_memory_core::{DEFAULT_WORKSPACE_NAME, GLOBAL_SCOPE_PROJECT, PagePath};
-use pulldown_cmark::{CowStr, Event, HeadingLevel, Options, Parser, Tag, TagEnd, html};
+use pulldown_cmark::{CowStr, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd, html};
 use unicase::UniCase;
 
 /// Render a markdown body to HTML using GFM-ish defaults.
@@ -719,9 +719,14 @@ fn sanitize_event_with_links<'a>(
             id,
         }) => Event::Start(Tag::Link {
             link_type,
-            // Scope relative in-wiki targets first (#603), then run the
-            // scheme allowlist over whatever remains.
-            dest_url: safe_url(rewrite(dest_url)),
+            // The parser gives us a bare address for <user@example.org>.
+            // The HTML writer adds mailto: after this step, so resolving
+            // the address as a relative path would change the recipient.
+            dest_url: safe_url(if link_type == LinkType::Email {
+                dest_url
+            } else {
+                rewrite(dest_url)
+            }),
             title,
             id,
         }),
@@ -986,6 +991,20 @@ mod tests {
     fn preserves_clickable_external_links() {
         let html = render("[docs](https://example.com/docs)", "default", "scratch");
         assert!(html.contains(r#"href="https://example.com/docs""#));
+    }
+
+    #[test]
+    fn email_autolinks_keep_the_recipient_in_pages_and_guides() {
+        let body = "<dev+qa@example.org> and [contact](mailto:dev@example.org)";
+        let page = render(body, "default", "scratch");
+        let guide = render_reference_document(body, |url| format!("docs/{url}"));
+        for html in [&page, &guide.html] {
+            assert!(
+                html.contains(r#"href="mailto:dev+qa@example.org">dev+qa@example.org</a>"#),
+                "{html}"
+            );
+        }
+        assert!(page.contains(r#"href="mailto:dev@example.org">contact</a>"#));
     }
 
     #[test]

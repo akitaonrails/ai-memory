@@ -1004,7 +1004,8 @@ and, when JavaScript runs, a slider and `j`/`k` keys to step one observation
 at a time. Observations are shown as plain text, each body cut at 4000
 characters; when a page cut one short, **Show full observation bodies**
 reloads it with the 16384-character maximum and paging keeps that choice. In rendered
-pages, `[[wiki links]]` become clickable links to the target page.
+pages, an email address in angle brackets such as `<dev@example.org>`
+opens a message to that address. `[[wiki links]]` point to the target page.
 `[[path]]`, `[[path|label]]`, `[[project:path]]`,
 `[[workspace/project:path]]`, and `[[_global:path]]` are all supported
 (resolved against the current page's project unless the target carries
