@@ -14,7 +14,7 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Routed `export-okf` to the server profile selected by the checkout, matching
-  the server used to read and write that project's pages.
+  the server used to read and write that project's pages. (#3530)
 
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
