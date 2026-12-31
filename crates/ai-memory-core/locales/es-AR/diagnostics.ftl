@@ -797,6 +797,7 @@ diag-run-launch-probe-timeout-ms-must-be-between = run.launch_probe_timeout_ms (
 diag-run-launch-probe-retries-must-be-between = run.launch_probe_retries (o AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES) tiene que estar entre 0 y { $max }, se recibió { $value0 }
 diag-ai-memory-run-launch-probe-timeout-ms-must-be = AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS tiene que ser un número entero de milisegundos
 diag-ai-memory-run-launch-probe-retries-must-be = AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES tiene que ser 0, 1 o 2
+diag-ai-memory-search-fts-turkish-fold-must-be = AI_MEMORY_SEARCH__FTS__TURKISH_FOLD debe ser true o false
 diag-profile-max-output-tokens-must-be-at = profile.max_output_tokens tiene que ser al menos 1
 diag-auto-improve-max-output-tokens-must-be-at = auto_improve.max_output_tokens tiene que ser al menos 1
 diag-bootstrap-max-concurrent-must-be-at-least = bootstrap_max_concurrent tiene que ser al menos 1 (se recibió 0); AI_MEMORY_BOOTSTRAP_MAX_CONCURRENT cuenta ejecuciones simultáneas

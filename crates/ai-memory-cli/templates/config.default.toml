@@ -1156,6 +1156,7 @@ brief_on_project_change = false
 # equivalent: `AI_MEMORY_SEARCH_FTS_STOPWORDS=a,b,c`; a blank value is ignored.
 # [search.fts]
 #   stopwords = ["e", "é", "de", "que", "em", "uma"]
+#   turkish_fold = false
 
 # Estimated token budget for the evidence memory_query(answer=true) sends to
 # the model, counting each UTF-8 byte as one token. Unset (the default) admits

@@ -251,6 +251,7 @@ The defaults come from `ai_memory_store::RetrievalTuning::default()`.
 | Key | Default | Env equivalent | Purpose |
 | --- | --- | --- | --- |
 | `stopwords` | unset (the built-in English list) | `AI_MEMORY_SEARCH_FTS_STOPWORDS` (comma separated, blank ignored) | Words dropped from a bare natural-language query. `[]` turns the filter off. A list replaces the built-in one. |
+| `turkish_fold` | `false` | `AI_MEMORY_SEARCH__FTS__TURKISH_FOLD` | Expand Turkish dotless-i / dotted-i (`ı` ↔ `i`) variants in bare natural-language FTS queries. |
 
 ## `[query_answer]`
 

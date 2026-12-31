@@ -791,6 +791,7 @@ diag-run-launch-probe-timeout-ms-must-be-between = run.launch_probe_timeout_ms (
 diag-run-launch-probe-retries-must-be-between = run.launch_probe_retries (or AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES) must be between 0 and { $max }, got { $value0 }
 diag-ai-memory-run-launch-probe-timeout-ms-must-be = AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS must be a whole number of milliseconds
 diag-ai-memory-run-launch-probe-retries-must-be = AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES must be 0, 1 or 2
+diag-ai-memory-search-fts-turkish-fold-must-be = AI_MEMORY_SEARCH__FTS__TURKISH_FOLD must be true or false
 diag-profile-max-output-tokens-must-be-at = profile.max_output_tokens must be at least 1
 diag-auto-improve-max-output-tokens-must-be-at = auto_improve.max_output_tokens must be at least 1
 diag-profile-min-sessions-must-be-at = profile.min_sessions must be at least 1
