@@ -26,6 +26,12 @@ a link to a page in the same directory or below starts with `./` and any
 other climbs with `../`, so it names the same page whether a reader resolves
 it from the concept's directory or from the bundle root.
 
+The link index and OKF export skip code, raw HTML blocks and inline HTML
+comments. For example, `<!-- superseded by [[decisions/other]] -->` in an
+ADR template stays as written and adds no backlink. Links in prose between
+inline tags such as `<span>[[notes/setup]]</span>` still work. On upgrade,
+the server refreshes the link index once without rewriting wiki files.
+
 A page link preceded by an exclamation mark, such as `![[notes/setup|Setup]]`,
 stays clickable in both the web UI and the exported Markdown. The export
 escapes the `!` so Markdown readers keep the punctuation and follow the link.
