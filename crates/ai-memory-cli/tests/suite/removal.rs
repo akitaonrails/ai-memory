@@ -324,7 +324,8 @@ fn project_scope_claude_hooks_refuse_and_skip_a_symlinked_settings_file() {
     use std::os::unix::fs::symlink;
 
     let home = tempfile::tempdir().unwrap();
-    let project = tempfile::tempdir().unwrap();
+    // Outside any checkout, or the project scope resolves the enclosing one.
+    let project = ai_memory_test_support::tempdir_outside_any_checkout();
     let victim = home.path().join(".claude").join("settings.json");
     write_file(&victim, "{\"model\":\"keep-me\"}");
     let local = project.path().join(".claude").join("settings.local.json");
@@ -346,7 +347,8 @@ fn project_scope_claude_hooks_refuse_and_skip_a_symlinked_settings_file() {
 #[test]
 fn project_scope_claude_hooks_refuse_and_skip_a_linked_claude_directory() {
     let home = tempfile::tempdir().unwrap();
-    let project = tempfile::tempdir().unwrap();
+    // Outside any checkout, or the project scope resolves the enclosing one.
+    let project = ai_memory_test_support::tempdir_outside_any_checkout();
     let outside = tempfile::tempdir().unwrap();
     let victim = outside.path().join("settings.local.json");
     write_file(&victim, "{\"model\":\"keep-me\"}");
