@@ -75,6 +75,11 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed the Hermes upgrade notice skipping a temporary rename when the
   target's Git alias matched the old project name. The suggested
   `move-project` command used to fail with a name conflict. (#3473)
+
+- Fixed `ai-memory-importer agentmemory-export --replay-observations`
+  reporting a successful replay without mentioning events the server
+  dropped. The manifest now records outcomes by session and the CLI
+  warns about drops, as it does for external conversations. (#3495)
 - Refused Vertex AI credentials files whose `token_uri` points at a plain
   `http` host off loopback. The token exchange used to POST the refresh
   token, client secret or signed assertion to whatever endpoint the file named,

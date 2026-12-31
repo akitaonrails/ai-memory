@@ -573,6 +573,56 @@ async fn observations_replay_as_ordered_external_import_sessions_when_asked() {
     let manifest = read_manifest(&fixture.manifest);
     assert!(manifest["dropped"].get("observations").is_none());
     assert_eq!(manifest["hook_sessions"][0]["status"], "imported");
+    assert!(manifest["hook_sessions"][0].get("outcomes").is_none());
+}
+
+#[tokio::test]
+async fn replay_reports_acknowledged_drops_in_the_affected_session() {
+    let fixture = fixture_files(&fixture_export(), &fixture_mapping());
+    let server = MockServer::start(&[]);
+    let mut replay = args(&fixture, &server.url);
+    replay.replay_observations = true;
+    // After a purge the server drops the start and observations, then
+    // ignores the end. All five still count toward the acknowledgment.
+    server.state().next_hook_ack = Some(json!({
+        "accepted": 5,
+        "results": [
+            {"index": 0, "outcome": "dropped_invalid"},
+            {"index": 1, "outcome": "dropped_invalid"},
+            {"index": 2, "outcome": "dropped_invalid"},
+            {"index": 3, "outcome": "dropped_invalid"},
+            {"index": 4, "outcome": "ignored_end"}
+        ]
+    }));
+    run(replay).await.unwrap();
+    let manifest = read_manifest(&fixture.manifest);
+    let sessions = &manifest["hook_sessions"];
+    assert_eq!(manifest["status"], "imported");
+    assert_eq!(sessions[0]["accepted_events"], 5);
+    assert_eq!(
+        sessions[0]["outcomes"],
+        json!({"dropped_invalid": 4, "ignored_end": 1})
+    );
+    assert_eq!(sessions[1]["accepted_events"], 3);
+    assert!(sessions[1].get("outcomes").is_none());
+}
+
+#[tokio::test]
+async fn a_failed_replay_keeps_the_outcomes_already_acknowledged() {
+    let fixture = fixture_files(&fixture_export(), &fixture_mapping());
+    let server = MockServer::start(&[]);
+    let mut replay = args(&fixture, &server.url);
+    replay.replay_observations = true;
+    server.state().next_hook_ack = Some(json!({
+        "accepted": 2, "failed_index": 2,
+        "results": [{"index": 0, "outcome": "replayed"}, {"index": 1, "outcome": "stored"}]
+    }));
+    run(replay).await.unwrap_err();
+    let manifest = read_manifest(&fixture.manifest);
+    let session = &manifest["hook_sessions"][0];
+    assert_eq!(manifest["status"], "failed");
+    assert_eq!(session["accepted_events"], 2);
+    assert_eq!(session["outcomes"], json!({"replayed": 1, "stored": 1}));
 }
 
 #[tokio::test]

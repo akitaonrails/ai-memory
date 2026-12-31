@@ -439,6 +439,12 @@ struct HookBatchDelivery {
 }
 
 impl HookBatchAck {
+    fn record_outcomes(&self, counts: &mut BTreeMap<String, usize>) {
+        for result in &self.results {
+            *counts.entry(result.outcome.clone()).or_default() += 1;
+        }
+    }
+
     fn accepted_count(&self) -> usize {
         self.accepted_indices
             .as_ref()
@@ -569,9 +575,7 @@ async fn run_conversation_with_stdin<R: io::Read>(args: ConversationArgs, stdin:
             }
         };
         let ack = delivery.ack;
-        for result in &ack.results {
-            *manifest.outcomes.entry(result.outcome.clone()).or_insert(0) += 1;
-        }
+        ack.record_outcomes(&mut manifest.outcomes);
         accepted_total += ack.accepted_count();
         manifest.accepted_events = accepted_total;
         if !delivery.status.is_success() || !ack.accepted_every_event(chunk.len()) {
@@ -597,27 +601,34 @@ async fn run_conversation_with_stdin<R: io::Read>(args: ConversationArgs, stdin:
         plan.project,
         plan.stable_session_id
     );
-    if !manifest.outcomes.is_empty() {
-        let breakdown = manifest
-            .outcomes
+    print_hook_outcomes(&manifest.outcomes);
+    Ok(())
+}
+
+fn print_hook_outcomes(outcomes: &BTreeMap<String, usize>) {
+    if !outcomes.is_empty() {
+        let breakdown = outcomes
             .iter()
-            .map(|(outcome, count)| format!("{outcome}={count}"))
+            .map(|(outcome, count)| format!("{}={count}", mcp::preview(outcome)))
             .collect::<Vec<_>>()
             .join(" ");
         println!("  server outcomes: {breakdown}");
-        let dropped: usize = manifest
-            .outcomes
+        let dropped: usize = outcomes
             .iter()
             .filter(|(outcome, _)| outcome.starts_with("dropped"))
             .map(|(_, count)| *count)
             .sum();
         if dropped > 0 {
+            let reason = if outcomes.get("dropped_policy") == Some(&dropped) {
+                "server policy"
+            } else {
+                "the server"
+            };
             println!(
-                "  warning: {dropped} event(s) were acknowledged but dropped by server policy and not stored"
+                "  warning: {dropped} event(s) were acknowledged but dropped by {reason} and not stored"
             );
         }
     }
-    Ok(())
 }
 
 async fn run_omc(args: OmcArgs) -> Result<()> {

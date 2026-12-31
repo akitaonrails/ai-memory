@@ -39,6 +39,7 @@ pub(crate) struct MockState {
     /// Every request path the mock saw, in order.
     pub(crate) requests: Vec<String>,
     pub(crate) write_calls: usize,
+    pub(crate) next_hook_ack: Option<Value>,
     pub(crate) failure: Option<Failure>,
     pub(crate) fail_read_page: bool,
     /// Advertise `create_only` in `tools/list` (a 3.0+ server).
@@ -116,7 +117,11 @@ fn handle(state: &Mutex<MockState>, path: &str, body: &[u8]) -> (&'static str, V
         }
         let accepted = request.as_array().map_or(0, Vec::len);
         state.hook_batches.push(request);
-        return ("200 OK", json!({"accepted": accepted}));
+        let ack = state
+            .next_hook_ack
+            .take()
+            .unwrap_or_else(|| json!({"accepted": accepted}));
+        return ("200 OK", ack);
     }
     match request["method"].as_str() {
         Some("initialize") => (

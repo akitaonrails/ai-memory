@@ -493,6 +493,9 @@ pub(crate) struct HookSessionEntry {
     pub(crate) project: String,
     pub(crate) planned_events: usize,
     pub(crate) accepted_events: usize,
+    /// Acknowledged events include drops. Older servers omit the breakdown.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) outcomes: BTreeMap<String, usize>,
     pub(crate) status: RunStatus,
 }
 
