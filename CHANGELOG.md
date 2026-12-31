@@ -24,6 +24,10 @@ version in [`docs/changelog/`](docs/changelog/):
   file's tag list matches the server's string tag list verbatim, order and
   whitespace included; new files, modified tag lists and non-string server
   tags stay refused. (#3355)
+
+- Fixed the Hermes plugin's suggested history migration commands for
+  project and workspace names starting with a dash. The CLI now receives
+  each name as a value, so a move can finish with the intended merge. (#3370)
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
