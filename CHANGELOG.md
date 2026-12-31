@@ -34,6 +34,11 @@ version in [`docs/changelog/`](docs/changelog/):
   process umask (0755 on a typical setup). The token files themselves were
   already 0600. (#3413)
 
+- Percent-encoded the credential and pending-write IDs in the `/admin`
+  request paths the `api-key rotate|revoke` and `pending-writes
+  show|diff|approve|reject` CLI commands build. An ID containing `/`, `?`
+  or `#` could change the request path or query. (#3414)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
