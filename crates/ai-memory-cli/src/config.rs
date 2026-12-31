@@ -2054,12 +2054,20 @@ fn drop_blank_sanitize_allowlist_entries(sanitize: &mut ai_memory_core::Sanitize
     }
 }
 
+/// Most environment entries one `[run.profiles.*.env]` table or one
+/// `run --env-file` may set.
+pub(crate) const MAX_RUN_ENV_ENTRIES: usize = 128;
+/// Longest environment key, in bytes, a run profile or `--env-file` may set.
+pub(crate) const MAX_RUN_ENV_KEY: usize = 256;
+/// Longest environment value, in bytes, a run profile or `--env-file` may set.
+pub(crate) const MAX_RUN_ENV_VALUE: usize = 64 * 1024;
+
 fn validate_run_profiles(run: &RunSettings) -> Result<()> {
     const MAX_PROFILES: usize = 128;
     const MAX_PROFILE_NAME: usize = 64;
-    const MAX_ENV_PER_PROFILE: usize = 128;
-    const MAX_ENV_KEY: usize = 256;
-    const MAX_ENV_VALUE: usize = 64 * 1024;
+    const MAX_ENV_PER_PROFILE: usize = MAX_RUN_ENV_ENTRIES;
+    const MAX_ENV_KEY: usize = MAX_RUN_ENV_KEY;
+    const MAX_ENV_VALUE: usize = MAX_RUN_ENV_VALUE;
 
     if run.profiles.len() > MAX_PROFILES {
         anyhow::bail!("run.profiles may contain at most {MAX_PROFILES} profiles");
