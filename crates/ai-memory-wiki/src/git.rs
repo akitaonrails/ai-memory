@@ -1255,7 +1255,9 @@ impl GitAdapter {
             return Ok(scan);
         }
         let prefix_text = slash_path(prefix);
-        let mut seen = std::collections::HashSet::new();
+        // Whether each version read so far matched. Git gives equal contents one
+        // id, so a renamed or copied file meets its blob again at another path.
+        let mut seen = std::collections::HashMap::<git2::Oid, bool>::new();
         let mut seen_dirs = std::collections::HashSet::new();
         let mut seen_paths = std::collections::HashSet::new();
         let mut paths = BTreeSet::new();
@@ -1322,20 +1324,25 @@ impl GitAdapter {
                     }
                     seen_paths.insert(path.clone());
                 }
-                if !seen.insert(entry.id()) {
-                    return git2::TreeWalkResult::Ok;
-                }
-                let blob = match repo.find_blob(entry.id()) {
-                    Ok(blob) => blob,
-                    Err(error) => {
-                        failed = Some(error);
-                        return git2::TreeWalkResult::Abort;
+                let matched = match seen.get(&entry.id()) {
+                    Some(&matched) => matched,
+                    None => {
+                        let blob = match repo.find_blob(entry.id()) {
+                            Ok(blob) => blob,
+                            Err(error) => {
+                                failed = Some(error);
+                                return git2::TreeWalkResult::Abort;
+                            }
+                        };
+                        scan.blobs += 1;
+                        // Lossy: a version with a stray invalid byte must not
+                        // hide the credential beside it.
+                        let matched = matches(&String::from_utf8_lossy(blob.content()));
+                        seen.insert(entry.id(), matched);
+                        matched
                     }
                 };
-                scan.blobs += 1;
-                // Lossy: a version with a stray invalid byte must not hide
-                // the credential beside it.
-                if matches(&String::from_utf8_lossy(blob.content())) {
+                if matched {
                     paths.insert(path);
                 }
                 git2::TreeWalkResult::Ok
