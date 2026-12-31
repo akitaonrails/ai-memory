@@ -284,6 +284,10 @@ pub struct FallbackProfile {
     /// that only work with a per-account header, such as Anthropic's
     /// `anthropic-workspace-id`, where one global value cannot fit two keys.
     pub headers: Vec<String>,
+    /// Reasoning effort for this candidate only, same values as
+    /// `llm_reasoning_effort`. Unset takes the chain's value: the task's
+    /// `reasoning_effort` for a task fallback, else `llm_reasoning_effort`.
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 /// Formats `Name: Value` / `Name=Value` header entries for `Debug` without
@@ -320,6 +324,7 @@ impl std::fmt::Debug for FallbackProfile {
             .field("base_url", &self.base_url)
             .field("api_key_env", &self.api_key_env)
             .field("headers", &RedactedHeaders(&self.headers))
+            .field("reasoning_effort", &self.reasoning_effort)
             .finish()
     }
 }
@@ -373,6 +378,10 @@ pub struct TaskLlmSettings {
     /// Extra headers for this task's primary, layered over `llm_headers`
     /// the same way as [`FallbackProfile::headers`].
     pub headers: Vec<String>,
+    /// Reasoning effort for this task's primary and fallbacks, replacing
+    /// `llm_reasoning_effort`, which applies when this is unset. A fallback's
+    /// own [`FallbackProfile::reasoning_effort`] still wins for that fallback.
+    pub reasoning_effort: Option<ReasoningEffort>,
     pub fallbacks: Vec<FallbackProfile>,
 }
 
@@ -384,6 +393,7 @@ impl std::fmt::Debug for TaskLlmSettings {
             .field("base_url", &self.base_url)
             .field("api_key_env", &self.api_key_env)
             .field("headers", &RedactedHeaders(&self.headers))
+            .field("reasoning_effort", &self.reasoning_effort)
             .field("fallbacks", &self.fallbacks)
             .finish()
     }
@@ -585,7 +595,8 @@ pub struct Config {
     /// native request field (OpenAI `reasoning_effort`, OpenRouter
     /// `reasoning`, xAI Grok `reasoning_effort`, Anthropic
     /// `output_config.effort`, Codex `reasoning.effort`, Gemini / Vertex
-    /// `generationConfig.thinkingConfig`).
+    /// `generationConfig.thinkingConfig`). An `[llm.<task>]` profile or a
+    /// fallback entry can replace it with its own `reasoning_effort`.
     pub llm_reasoning_effort: Option<ReasoningEffort>,
     /// Optional temperature pinned on every LLM chat request, replacing the
     /// value each workload picks (consolidation and bootstrap use `0.2`, the
@@ -3894,8 +3905,12 @@ impl Config {
         // `require_llm_fallback_credentials` at `serve` startup and by
         // `llm_provider_chain`, so the server still fails closed.
         let mut unresolved = Vec::new();
-        config.llm_fallback_configs =
-            config.resolve_fallbacks("llm_fallbacks", &config.llm_fallbacks, &mut unresolved)?;
+        config.llm_fallback_configs = config.resolve_fallbacks(
+            "llm_fallbacks",
+            &config.llm_fallbacks,
+            config.llm_reasoning_effort,
+            &mut unresolved,
+        )?;
         let mut tasks = BTreeMap::new();
         for (name, task) in &config.llm {
             if LlmWorkload::from_config_key(name).is_none() {
@@ -3937,9 +3952,14 @@ impl Config {
             primary.extra_headers = config
                 .profile_extra_headers(&path, &task.headers)
                 .with_context(|| format!("validating LLM task profile {path}"))?;
+            // One effort for the whole task chain, so a fallback that takes
+            // over does not think harder (or less) than the task asked for.
+            let task_effort = task.reasoning_effort.or(config.llm_reasoning_effort);
+            primary.reasoning_effort = task_effort;
             let fallbacks = config.resolve_fallbacks(
                 &format!("{path}.fallbacks"),
                 &task.fallbacks,
+                task_effort,
                 &mut unresolved,
             )?;
             tasks.insert(name.clone(), ResolvedTaskLlm { primary, fallbacks });
@@ -4078,10 +4098,13 @@ impl Config {
         Some(SecretString::from(UNRESOLVED_FALLBACK_KEY))
     }
 
+    /// `chain_effort` is the reasoning effort of the chain these profiles
+    /// belong to; a profile's own `reasoning_effort` replaces it.
     fn resolve_fallbacks(
         &self,
         path: &str,
         profiles: &[FallbackProfile],
+        chain_effort: Option<ReasoningEffort>,
         unresolved: &mut Vec<String>,
     ) -> Result<Vec<ProviderConfig>> {
         let mut configs = Vec::with_capacity(profiles.len());
@@ -4090,7 +4113,7 @@ impl Config {
             let before = unresolved.len();
             let key = self.resolve_profile_key(&item, profile.api_key_env.as_deref(), unresolved);
             let cfg = self
-                .fallback_provider_config_named(&item, profile, key)
+                .fallback_provider_config_named(&item, profile, key, chain_effort)
                 .with_context(|| format!("validating LLM fallback profile {item}"))?;
             build_provider(cfg.clone())
                 .with_context(|| format!("building LLM fallback provider {item}"))?;
@@ -4125,6 +4148,7 @@ impl Config {
             &format!("llm_fallbacks[{index}]"),
             profile,
             resolved_key,
+            self.llm_reasoning_effort,
         )
     }
 
@@ -4133,6 +4157,7 @@ impl Config {
         path: &str,
         profile: &FallbackProfile,
         resolved_key: Option<SecretString>,
+        chain_effort: Option<ReasoningEffort>,
     ) -> LlmResult<ProviderConfig> {
         let provider_raw = non_empty(Some(profile.provider.as_str()))
             .ok_or_else(|| LlmError::NotConfigured(format!("{path}.provider must not be empty")))?;
@@ -4171,6 +4196,7 @@ impl Config {
             non_empty(profile.base_url.as_deref()).map(str::to_string),
         )?;
         config.extra_headers = self.profile_extra_headers(path, &profile.headers)?;
+        config.reasoning_effort = profile.reasoning_effort.or(chain_effort);
         Ok(config)
     }
 
@@ -5841,6 +5867,7 @@ mod tests {
                 "X-Tenant=tenant_eq_secret".into(),
                 "bare-pasted-token-secret".into(),
             ],
+            reasoning_effort: None,
         };
         let task = TaskLlmSettings {
             provider: "anthropic".into(),
@@ -5848,6 +5875,7 @@ mod tests {
             base_url: None,
             api_key_env: Some("TASK_ANTHROPIC_KEY".into()),
             headers: vec!["anthropic-workspace-id: wrkspc_TASK_SECRET".into()],
+            reasoning_effort: None,
             fallbacks: vec![fallback.clone()],
         };
 
@@ -11488,6 +11516,214 @@ headers = [{ name = "Authorization", value_file = "secrets/wake" }]
         }
     }
 
+    /// Every chain shape a `reasoning_effort` can reach. The global value is
+    /// `high` and every override differs from it, so an assertion below fails
+    /// whenever a candidate keeps the wrong layer's value.
+    fn task_effort_chains_toml(base: &str) -> String {
+        format!(
+            "llm_provider = 'openai-compat'\nllm_model = 'global'\n\
+             llm_base_url = '{base}'\nllm_reasoning_effort = 'high'\n\
+             [[llm_fallbacks]]\nprovider = 'openai-compat'\nmodel = 'global-backup'\n\
+             base_url = '{base}'\n\
+             [[llm_fallbacks]]\nprovider = 'openai-compat'\nmodel = 'global-own'\n\
+             base_url = '{base}'\nreasoning_effort = 'medium'\n\
+             [llm.query_answer]\nprovider = 'openai-compat'\nmodel = 'answer'\n\
+             base_url = '{base}'\nreasoning_effort = 'low'\n\
+             [[llm.query_answer.fallbacks]]\nprovider = 'openai-compat'\n\
+             model = 'answer-backup'\nbase_url = '{base}'\n\
+             [[llm.query_answer.fallbacks]]\nprovider = 'openai-compat'\n\
+             model = 'answer-own'\nbase_url = '{base}'\nreasoning_effort = 'minimal'\n\
+             [llm.consolidation]\nprovider = 'openai-compat'\nmodel = 'consolidate'\n\
+             base_url = '{base}'\nreasoning_effort = 'none'\n\
+             [llm.lint]\nprovider = 'openai-compat'\nmodel = 'lint'\n\
+             base_url = '{base}'\n\
+             [[llm.lint.fallbacks]]\nprovider = 'openai-compat'\nmodel = 'lint-backup'\n\
+             base_url = '{base}'\n"
+        )
+    }
+
+    fn chain_efforts(configs: &[ProviderConfig]) -> Vec<Option<ReasoningEffort>> {
+        configs.iter().map(|cfg| cfg.reasoning_effort).collect()
+    }
+
+    #[test]
+    fn task_reasoning_effort_replaces_the_global_value_for_the_task_chain() {
+        let cfg = load_with_toml(&task_effort_chains_toml("http://127.0.0.1:9/v1")).unwrap();
+        let tasks = &cfg.llm_task_configs;
+
+        let answer = &tasks["query_answer"];
+        assert_eq!(answer.primary.reasoning_effort, Some(ReasoningEffort::Low));
+        // The first fallback inherits the task's value, not the global one;
+        // the second keeps its own.
+        assert_eq!(
+            chain_efforts(&answer.fallbacks),
+            [Some(ReasoningEffort::Low), Some(ReasoningEffort::Minimal)]
+        );
+        // `none` is a wire value that beats the global `high`, not "unset".
+        assert_eq!(
+            tasks["consolidation"].primary.reasoning_effort,
+            Some(ReasoningEffort::None)
+        );
+        // A task profile without the key keeps the global value everywhere.
+        let lint = &tasks["lint"];
+        assert_eq!(lint.primary.reasoning_effort, Some(ReasoningEffort::High));
+        assert_eq!(
+            chain_efforts(&lint.fallbacks),
+            [Some(ReasoningEffort::High)]
+        );
+        // The default chain, which every task without a profile shares, is
+        // untouched by the task overrides.
+        let default = cfg.llm_provider_config().unwrap().unwrap();
+        assert_eq!(default.reasoning_effort, Some(ReasoningEffort::High));
+        assert_eq!(
+            chain_efforts(&cfg.llm_fallback_configs),
+            [Some(ReasoningEffort::High), Some(ReasoningEffort::Medium)]
+        );
+        let routes = cfg.llm_providers().unwrap();
+        assert!(Arc::ptr_eq(
+            routes.default.as_ref().unwrap(),
+            routes.get(LlmWorkload::Bootstrap).unwrap()
+        ));
+    }
+
+    #[test]
+    fn task_reasoning_effort_without_a_global_value_stays_on_its_task() {
+        let cfg = load_with_toml(
+            "[llm.query_answer]\nprovider = 'openai-compat'\nmodel = 'answer'\n\
+             base_url = 'http://127.0.0.1:9/v1'\nreasoning_effort = 'xhigh'\n\
+             [[llm.query_answer.fallbacks]]\nprovider = 'openai-compat'\n\
+             model = 'answer-backup'\nbase_url = 'http://127.0.0.1:9/v1'\n\
+             [llm.lint]\nprovider = 'openai-compat'\nmodel = 'lint'\n\
+             base_url = 'http://127.0.0.1:9/v1'\n",
+        )
+        .unwrap();
+        let answer = &cfg.llm_task_configs["query_answer"];
+        assert_eq!(
+            answer.primary.reasoning_effort,
+            Some(ReasoningEffort::XHigh)
+        );
+        assert_eq!(
+            chain_efforts(&answer.fallbacks),
+            [Some(ReasoningEffort::XHigh)]
+        );
+        // Neither another task nor the global setting picks the value up.
+        assert_eq!(cfg.llm_task_configs["lint"].primary.reasoning_effort, None);
+        assert_eq!(cfg.llm_reasoning_effort, None);
+    }
+
+    #[rstest]
+    #[case::task_unknown(
+        "[llm.lint]\nprovider = 'openai-compat'\nmodel = 'm'\n\
+         base_url = 'http://127.0.0.1:9/v1'\nreasoning_effort = 'ludicrous'\n"
+    )]
+    #[case::task_uppercase(
+        "[llm.lint]\nprovider = 'openai-compat'\nmodel = 'm'\n\
+         base_url = 'http://127.0.0.1:9/v1'\nreasoning_effort = 'HIGH'\n"
+    )]
+    #[case::task_fallback(
+        "[llm.lint]\nprovider = 'openai-compat'\nmodel = 'm'\n\
+         base_url = 'http://127.0.0.1:9/v1'\n\
+         [[llm.lint.fallbacks]]\nprovider = 'openai-compat'\nmodel = 'b'\n\
+         base_url = 'http://127.0.0.1:9/v1'\nreasoning_effort = 'turbo'\n"
+    )]
+    #[case::global_fallback(
+        "[[llm_fallbacks]]\nprovider = 'openai-compat'\nmodel = 'b'\n\
+         base_url = 'http://127.0.0.1:9/v1'\nreasoning_effort = 'turbo'\n"
+    )]
+    fn profile_reasoning_effort_rejects_invalid_values(#[case] toml: &str) {
+        let error = load_with_toml(toml).expect_err("invalid reasoning effort must fail closed");
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("reasoning_effort") && rendered.contains("unknown variant"),
+            "unexpected error: {rendered}"
+        );
+    }
+
+    /// The key tunes a task profile; it does not create one. A table holding
+    /// only `reasoning_effort` would otherwise silently route the task to
+    /// nothing, so it fails like any profile without a provider.
+    #[test]
+    fn task_reasoning_effort_alone_is_not_a_task_profile() {
+        let error = load_with_toml("[llm.query_answer]\nreasoning_effort = 'low'\n")
+            .expect_err("a task table needs a provider");
+        assert!(
+            format!("{error:#}").contains("llm.query_answer.provider must not be empty"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    const TASK_EFFORT_ENV_CHILD: &str = "AI_MEMORY_TEST_TASK_EFFORT_ENV_CHILD";
+    const TASK_EFFORT_ENV_TOML: &str = "[llm.query_answer]\nprovider = 'openai-compat'\n\
+         model = 'answer'\nbase_url = 'http://127.0.0.1:9/v1'\nreasoning_effort = 'high'\n\
+         [[llm.query_answer.fallbacks]]\nprovider = 'openai-compat'\n\
+         model = 'answer-backup'\nbase_url = 'http://127.0.0.1:9/v1'\n";
+
+    /// Child side of `task_reasoning_effort_reads_the_nested_env_form`: loads
+    /// the TOML under the environment the parent set for `case`.
+    fn assert_task_effort_env_case(case: &str) {
+        let loaded = load_with_toml(TASK_EFFORT_ENV_TOML);
+        if case == "invalid" {
+            let rendered = format!("{:#}", loaded.expect_err("an unknown env value must fail"));
+            assert!(rendered.contains("unknown variant"), "{rendered}");
+            return;
+        }
+        let cfg = loaded.unwrap();
+        let answer = &cfg.llm_task_configs["query_answer"];
+        let (expected, global) = match case {
+            // The nested variable beats the task's TOML value, fallback included.
+            "task" => (ReasoningEffort::Low, None),
+            // The flat global variable never beats a task's own value.
+            "global" => (ReasoningEffort::High, Some(ReasoningEffort::Low)),
+            other => panic!("unknown case {other:?}, expected task, global or invalid"),
+        };
+        assert_eq!(answer.primary.reasoning_effort, Some(expected));
+        assert_eq!(chain_efforts(&answer.fallbacks), [Some(expected)]);
+        assert_eq!(cfg.llm_reasoning_effort, global);
+    }
+
+    /// `AI_MEMORY_LLM__<TASK>__REASONING_EFFORT` goes through figment's `__`
+    /// split like the other task scalars. Figment reads the process
+    /// environment itself, so each case runs in a child process
+    /// (`std::env::set_var` is unsafe here).
+    #[test]
+    fn task_reasoning_effort_reads_the_nested_env_form() {
+        if let Ok(case) = std::env::var(TASK_EFFORT_ENV_CHILD) {
+            assert_task_effort_env_case(&case);
+            println!("task-effort-env-applied");
+            return;
+        }
+        for (case, name, value) in [
+            (
+                "task",
+                "AI_MEMORY_LLM__QUERY_ANSWER__REASONING_EFFORT",
+                "low",
+            ),
+            ("global", "AI_MEMORY_LLM_REASONING_EFFORT", "low"),
+            (
+                "invalid",
+                "AI_MEMORY_LLM__QUERY_ANSWER__REASONING_EFFORT",
+                "turbo",
+            ),
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("config::tests::task_reasoning_effort_reads_the_nested_env_form")
+                .arg("--test-threads=1")
+                .arg("--nocapture")
+                .env(TASK_EFFORT_ENV_CHILD, case)
+                .env(name, value)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("task-effort-env-applied"),
+                "child test failed for {case}:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
     #[test]
     fn task_explicit_missing_key_does_not_inherit_native_key() {
         let tmp = TempDir::new().unwrap();
@@ -12411,6 +12647,101 @@ headers = ['x-request-id: static']
                 vec!["ws-fallback".to_string()]
             ],
             "each candidate must send exactly its own workspace header"
+        );
+        server.abort();
+    }
+
+    /// Reads one HTTP request and returns its JSON body, honouring
+    /// `Content-Length` so a body split across reads is never cut short.
+    async fn read_json_request_body(
+        socket: &mut tokio::net::TcpStream,
+    ) -> Option<serde_json::Value> {
+        use tokio::io::AsyncReadExt;
+        let mut request = Vec::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = socket.read(&mut buf).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            request.extend_from_slice(&buf[..n]);
+            let Some(head_end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&request[..head_end]).to_lowercase();
+            let length: usize = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse().ok())?;
+            let body = head_end + 4;
+            if request.len() >= body + length {
+                return serde_json::from_slice(&request[body..body + length]).ok();
+            }
+        }
+    }
+
+    /// On the wire, a task's primary and the fallback that takes over both
+    /// send the task's effort, and a workload without a profile still sends
+    /// the global one. The task primary answers OpenRouter's out-of-credit
+    /// 402 (<https://openrouter.ai/docs/api-reference/errors>) so the chain
+    /// moves to its first fallback, which has no value of its own.
+    #[tokio::test]
+    async fn task_reasoning_effort_reaches_the_provider_request() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let recorder = Arc::clone(&seen);
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let Some(body) = read_json_request_body(&mut socket).await else {
+                    continue;
+                };
+                let model = body["model"].as_str().unwrap_or_default().to_string();
+                let effort = body["reasoning_effort"].as_str().unwrap_or("<absent>");
+                recorder
+                    .lock()
+                    .unwrap()
+                    .push((model.clone(), effort.to_string()));
+                let (status, reply) = if model == "answer" {
+                    (
+                        "402 Payment Required",
+                        r#"{"error":{"message":"Insufficient credits","code":402}}"#.to_string(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        format!(
+                            r#"{{"model":"{model}","choices":[{{"message":{{"content":"ok"}}}}]}}"#
+                        ),
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        let cfg = load_with_toml(&task_effort_chains_toml(&format!("{uri}/v1"))).unwrap();
+        let routes = cfg.llm_providers().unwrap();
+        for workload in [LlmWorkload::QueryAnswer, LlmWorkload::Bootstrap] {
+            routes
+                .get(workload)
+                .unwrap()
+                .complete(ai_memory_llm::ChatRequest::user_prompt("hi"))
+                .await
+                .unwrap_or_else(|error| panic!("{workload:?}: {error}"));
+        }
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                ("answer".to_string(), "low".to_string()),
+                ("answer-backup".to_string(), "low".to_string()),
+                ("global".to_string(), "high".to_string()),
+            ]
         );
         server.abort();
     }

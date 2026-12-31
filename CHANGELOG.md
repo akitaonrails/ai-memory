@@ -126,6 +126,12 @@ version in [`docs/changelog/`](docs/changelog/):
   `rerank_endpoint.model` is still sent and the new key is ignored with a
   startup warning, as it is under the other rerankers. Google asks to re-tune
   thresholds when switching models, so re-tune `min_relevance` too. (#3422)
+- Added `reasoning_effort` to `[llm.<task>]` profiles (env
+  `AI_MEMORY_LLM__<TASK>__REASONING_EFFORT`) and to each `[[llm_fallbacks]]` and
+  `[[llm.<task>.fallbacks]]` entry, so one task, such as `query_answer`, can
+  think less than the others without switching model. Each candidate sends its
+  own value, else its task's, else `llm_reasoning_effort`. Without the new key
+  nothing changes. (#3424)
 
 ### Changed
 

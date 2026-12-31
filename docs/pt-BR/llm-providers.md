@@ -184,8 +184,8 @@ outros modelos, então eles ficam em `auto` e podem responder com o JSON em
 texto, que é interpretado da mesma forma. Modelos Claude que rejeitam
 `temperature` diferente do padrão ou uma ferramenta forçada na API da
 Anthropic recebem o mesmo tratamento aqui. `AI_MEMORY_LLM_REASONING_EFFORT` não
-é enviado, e os embeddings não mudam: `bedrock` cobre apenas o provedor de
-chat. Em `[[llm_fallbacks]]`, `bedrock` lê a chave de `api_key_env` como
+é enviado, nem o `reasoning_effort` de uma tarefa ou entrada de fallback, e os
+embeddings não mudam: `bedrock` cobre apenas o provedor de chat. Em `[[llm_fallbacks]]`, `bedrock` lê a chave de `api_key_env` como
 `anthropic`, e o host de `base_url`, senão da região.
 
 ```bash
@@ -212,7 +212,9 @@ atuais: `thinkingBudget: 0` em `gemini-2.5-flash` (incluindo `-lite`),
 demais modelos para que o padrão do modelo seja usado. Defina
 `llm_reasoning_effort = "low"` ao usar `gemini-4-hydrogen` ou `gemini-4-neon`
 para consolidação ou auto-improve, evitando gastar o orçamento padrão `HIGH` de
-pensamento em cada chamada. Tokens de pensamento contam dentro de
+pensamento em cada chamada. Para baixar o esforço de uma tarefa só, defina
+`reasoning_effort` no perfil `[llm.<task>]` dela (veja
+[esforço de raciocínio por tarefa](llm-provider-fallback.md#esforço-de-raciocínio-por-tarefa)). Tokens de pensamento contam dentro de
 `maxOutputTokens`, portanto elevar o esforço em cargas estruturadas pode exigir
 um orçamento de saída maior.
 
@@ -731,7 +733,9 @@ perfil `[llm.<task>]` para ela (consulte `config.default.toml`); todas as outras
 usam o provedor global e sua cadeia de fallback. `[[llm_fallbacks]]`, `[llm.<task>]`
 e `[[llm.<task>.fallbacks]]` também aceitam um mapa opcional `headers` sobreposto sem
 distinção de maiúsculas/minúsculas sobre `llm_headers` global para roteamento em
-gateways ou cabeçalhos customizados de autenticação.
+gateways ou cabeçalhos customizados de autenticação, e um `reasoning_effort`
+opcional que substitui `llm_reasoning_effort` naquela cadeia de tarefa ou
+candidato.
 
 Embeddings são opcionais e separados do provedor de LLM. Defina
 `AI_MEMORY_EMBEDDING_PROVIDER=openai`, `voyage`, `google`/`gemini`,

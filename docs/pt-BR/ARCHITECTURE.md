@@ -1895,6 +1895,8 @@ de tarefa (`consolidation`, `bootstrap`, `auto_improve`, `experience`, `dream`,
 `lint`, `profile`, `rerank`, `query_answer`) constrói sua própria cadeia primária (incluindo
 `headers` opcionais por tarefa, `#2553`) e de
 `fallbacks` na inicialização com as mesmas regras de validação e credenciais.
+O esforço de raciocínio de cada candidato é o seu `reasoning_effort`, senão o da
+tarefa, senão `llm_reasoning_effort`, fixado quando a cadeia é montada.
 `ai_memory_llm::LlmProviders::get(workload)` retorna essa cadeia ou, para uma tarefa
 sem tabela, a cadeia padrão compartilhada. Uma cadeia de tarefa nunca anexa as contingências
 globais nem herda o endpoint global, e uma tabela de tarefas funciona sem provedor global

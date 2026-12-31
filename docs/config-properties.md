@@ -51,7 +51,7 @@ Defaults that come from a named constant or from another crate say so in the Def
 | `bootstrap_max_concurrent` | `1` | `AI_MEMORY_BOOTSTRAP_MAX_CONCURRENT` | How many live `bootstrap` runs may call the LLM at once across projects. Runs for the same project always wait for each other. Must be at least 1. |
 | `llm_max_concurrent` | `4` (`ai_memory_llm::DEFAULT_LLM_MAX_CONCURRENT`) | `AI_MEMORY_LLM_MAX_CONCURRENT` | Server-wide cap on concurrent LLM calls across all workloads (`0` disables gating). When `>= 2`, one slot stays reserved for foreground interactive calls (`query_answer`, `rerank`) and queued foreground calls wake before background calls. |
 | `llm_max_background_per_project` | `2` (`ai_memory_llm::DEFAULT_LLM_MAX_BACKGROUND_PER_PROJECT`) | `AI_MEMORY_LLM_MAX_BACKGROUND_PER_PROJECT` | Maximum concurrent background LLM calls for one `(workspace, project)` scope (`consolidation`, `auto_improve`, `bootstrap`, `lint`, `profile`, `dream`, `experience`). Must be at least 1 when `llm_max_concurrent > 0`. |
-| `llm_reasoning_effort` | unset (the model default applies; Gemini/Vertex keep `thinkingBudget: 0` on 2.5/3.5/3.8 Flash non-lite) | `AI_MEMORY_LLM_REASONING_EFFORT` | Reasoning effort: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra` or `persistent`. Mapped per provider (including Gemini / Vertex `thinkingLevel` on Gemini 3/4 and `thinkingBudget` on Gemini 2.5). |
+| `llm_reasoning_effort` | unset (the model default applies; Gemini/Vertex keep `thinkingBudget: 0` on 2.5/3.5/3.8 Flash non-lite) | `AI_MEMORY_LLM_REASONING_EFFORT` | Reasoning effort: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra` or `persistent`. Mapped per provider (including Gemini / Vertex `thinkingLevel` on Gemini 3/4 and `thinkingBudget` on Gemini 2.5). Bedrock, Copilot and Cursor do not send it. An `[llm.<task>]` profile or a fallback entry can replace it with its own `reasoning_effort`. |
 | `llm_temperature` | unset (each workload keeps its own value: 0.2 for consolidation/bootstrap, 0.1 for auto-improvement) | `AI_MEMORY_LLM_TEMPERATURE` | Sampling temperature pinned on every LLM chat request, between `0.0` and `2.0`. For providers that accept only their default temperature (usually `1.0`). Models a provider already sends no temperature to stay that way. |
 | `llm_api_key_file` | unset | `AI_MEMORY_LLM_API_KEY_FILE` | `openai-compat` only: read the API key from this file instead of `LLM_API_KEY`, on first use and once more after a `401`, so a rotated token reaches a running server. Relative paths resolve against the data dir. Wins over an ambient `LLM_API_KEY`. |
 | `llm_headers` | `[]` | `AI_MEMORY_LLM_HEADERS` | Extra HTTP headers on every LLM chat request, as `Name: Value` or `Name=Value` entries. |
@@ -78,6 +78,7 @@ An array of tables. Each entry is tried in order after the primary provider, onl
 | `base_url` | unset | - | Endpoint override for this candidate. Required for `openai-compat`. |
 | `api_key_env` | unset | - | Name of the environment variable holding this candidate's key. Required unless the provider has a native credential source. `copilot` and `anthropic-oauth` use the named key instead of their native token; `openai-oauth`, `codex`, `cursor` and `vertex` reject it. |
 | `headers` | `[]` | - | Extra HTTP headers for this candidate only, in the `llm_headers` format. They are layered over `llm_headers`, and a header named in both takes this entry's value (names compare case-insensitively). Validated like `llm_headers`, and values are never logged. |
+| `reasoning_effort` | unset (the chain's value) | - | Reasoning effort for this candidate only, with the `llm_reasoning_effort` values. Unset takes the chain's value: `llm_reasoning_effort` here, the task's `reasoning_effort` in `[[llm.<task>.fallbacks]]`. |
 
 ## `[llm.<task>]`
 
@@ -95,7 +96,8 @@ which uses the `lint` provider.
 | `base_url` | selected provider's default | `AI_MEMORY_LLM__<TASK>__BASE_URL` | Endpoint override; required for `openai-compat`. The global endpoint is not inherited. |
 | `api_key_env` | provider's normal credential source | `AI_MEMORY_LLM__<TASK>__API_KEY_ENV` | Name of the environment variable holding the credential, never the credential itself. |
 | `headers` | `[]` | - | Extra HTTP headers for this task's primary, layered over `llm_headers` like a fallback entry's `headers`. |
-| `fallbacks` | `[]` | - | Ordered fallback profiles, with the same fields and requirements as `[[llm_fallbacks]]`. |
+| `reasoning_effort` | unset (`llm_reasoning_effort`) | `AI_MEMORY_LLM__<TASK>__REASONING_EFFORT` | Reasoning effort for this task's primary and for each of its fallbacks that sets none of its own, with the `llm_reasoning_effort` values. Replaces `llm_reasoning_effort` for this task only. |
+| `fallbacks` | `[]` | - | Ordered fallback profiles, with the same fields and requirements as `[[llm_fallbacks]]`. A fallback without `reasoning_effort` takes the task's value. |
 
 Replace `<TASK>` with an uppercase task key, for example
 `AI_MEMORY_LLM__BOOTSTRAP__PROVIDER`. Fallback lists are config-only.
@@ -106,10 +108,17 @@ An unset task shares the same default provider instance and chain; if no default
 exists, it has no provider. A task profile works independently when the global
 provider is unset. Its chain contains only its primary and its own fallbacks;
 global fallbacks are not appended. A missing explicitly named credential fails
-`ai-memory serve` startup instead of inheriting the default credential. Timeout,
-compatibility settings and reasoning effort remain global, while global
-`llm_headers` is layered under per-task and per-fallback `headers`. See
-[`llm-provider-fallback.md`](llm-provider-fallback.md) for an example.
+`ai-memory serve` startup instead of inheriting the default credential. Timeout
+and compatibility settings remain global, while global `llm_headers` is layered
+under per-task and per-fallback `headers`. Reasoning effort is resolved per
+candidate: the candidate's own `reasoning_effort`, then the task's, then
+`llm_reasoning_effort`. `none` is a value sent to the provider, not "unset", so
+a task cannot return to the model default while `llm_reasoning_effort` is set.
+`reasoning_effort` does not create a profile: a table (or environment form)
+without `provider` fails config load, so changing only the effort of a task
+means repeating its provider settings, and that task then drops the global
+fallbacks. See [`llm-provider-fallback.md`](llm-provider-fallback.md) for an
+example.
 
 ## `[rerank_endpoint]`
 
