@@ -87,6 +87,9 @@ version in [`docs/changelog/`](docs/changelog/):
   budget could fit only part of the history. It now keeps the most
   recent commits that fit. (#3474)
 
+- Fixed `lint` reporting a clean CRLF source as `code_stale` after
+  `git rm --cached` and missing edits to files still on disk when
+  Git's index marks them `assume-unchanged` or `skip-worktree`. (#3492)
 - Clarified failed launch probes for projects selected by ID. The error now
   names the project ID, says whether it came from `--project-id` or the
   checkout's saved binding, and explains why that requires a reachable

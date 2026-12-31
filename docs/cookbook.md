@@ -97,7 +97,11 @@ ai-memory lint
 `check-diff` lists pages linked to files changed on your branch since it
 diverged from `origin/main`. Matches in `_rules/`, `decisions/`, and
 `gotchas/` sort first. `lint` reports `code_stale` when a linked file is
-missing or has changed since its recorded commit.
+missing or has changed since its recorded commit. For a file still on disk,
+it checks the working copy even after `git rm --cached` or when the index
+marks it `assume-unchanged` or `skip-worktree`. Git line-ending conversions
+still apply. A file omitted by sparse checkout keeps its usual fallback to
+`HEAD`.
 
 For a manual check from the checkout, substitute the page's recorded commit
 and source-file path.
