@@ -591,8 +591,18 @@ async function main() {
       assert(release.markdown.startsWith('## [3.2.2]'));assert(!release.markdown.includes('## [3.2.1]'));
       await cdp.goto(base + '/web/docs/changelog', '#release-version');
       assert.equal(await cdp.evaluate('document.querySelector(".docs-release button")'), null, 'JavaScript users should not need a submit button');
+      const changelog = (await (await request('/web/docs/changelog.md?release=all')).text()).split('\n');
       const selectedRelease = async version => {
-        await until(() => cdp.evaluate(`new URL(location.href).searchParams.get('release')===${literal(version)}&&document.readyState==='complete'&&document.getElementById('release-version')?.value===${literal(version)}&&document.querySelector('.docs-article h2')?.textContent.startsWith(${literal('[' + version + ']')})`), 'Release selection did not load ' + version);
+        const reference = `[${version}]: `;
+        const href = changelog.find(line => line.startsWith(reference))?.slice(reference.length).trim();
+        assert(href, 'Missing changelog link for ' + version);
+        await until(() => cdp.evaluate(`
+          new URL(location.href).searchParams.get('release') === ${literal(version)}
+          && document.readyState === 'complete'
+          && document.getElementById('release-version')?.value === ${literal(version)}
+          && document.querySelector('.docs-article h2 a')?.textContent === ${literal(version)}
+          && document.querySelector('.docs-article h2 a')?.href === ${literal(href)}
+        `), 'Release selection did not load ' + version);
         assert.equal(await cdp.evaluate('document.getElementById("release-version").value'), version);
         assert(await cdp.evaluate(`new URL(document.querySelector('.page-heading a').href).searchParams.get('release')===${literal(version)}&&Array.from(document.querySelectorAll('.docs-outline a')).every(a=>new URL(a.href).searchParams.get('release')===${literal(version)})`), 'Release links must match the displayed content');
       };
