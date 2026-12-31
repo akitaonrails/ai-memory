@@ -194,6 +194,9 @@ version in [`docs/changelog/`](docs/changelog/):
   quote a credential from a token exchange; it now passes the built-in
   sanitizer before it is stored or shown. (#3415)
 
+- Reduced memory use during embedding backfill. The list of current pages
+  now holds only IDs and paths while waiting for the embedding provider. (#3434)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
