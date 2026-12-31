@@ -863,7 +863,7 @@ while [ "${idx}" -lt "${#WRAPPER_ARGS[@]}" ]; do
       # Only upgrade bypasses the CLI parser. Match Language::from_str here
       # so an unsupported locale cannot trigger an image pull.
       if [ "${arg}" = upgrade ] && [ -n "${WRAPPER_LANGUAGE}" ]; then
-        locale_pattern='^[[:space:]]*([cC]|[pP][oO][sS][iI][xX]|([eE][nNsS]|[pP][tT])([-_].*)?)([.@].*)?[[:space:]]*$'
+        locale_pattern='^[[:space:]]*([cC]|[pP][oO][sS][iI][xX]|([eE][nNsS]|[pP][tT]|[tT][rR])([-_].*)?)([.@].*)?[[:space:]]*$'
         [[ "${WRAPPER_LANGUAGE}" =~ ${locale_pattern} ]] || break
       fi
       WRAPPER_SUBCOMMAND="${arg}"
