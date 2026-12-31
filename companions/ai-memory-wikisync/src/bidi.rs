@@ -124,7 +124,7 @@ pub fn decide(
     server: ServerSide<'_>,
     policy: Policy,
 ) -> Action {
-    decide_with_legacy_export(disk, base, server, policy, false)
+    decide_with_legacy_export(disk, base, server, policy, false, None)
 }
 
 fn decide_with_legacy_export(
@@ -133,6 +133,7 @@ fn decide_with_legacy_export(
     server: ServerSide<'_>,
     policy: Policy,
     base_is_old_export: bool,
+    frontmatter_hash: Option<&str>,
 ) -> Action {
     let disk_hash = disk.map(state::sha256_hex);
     let disk_is_base = matches!((&disk_hash, base), (Some(disk), Some(base)) if *disk == base.hash);
@@ -164,6 +165,10 @@ fn decide_with_legacy_export(
                 .and_then(|base| base.page_id.as_deref())
                 .zip(page_id)
                 .map(|(old, current)| old == current);
+            let metadata_changed = base
+                .and_then(|base| base.frontmatter_hash.as_deref())
+                .zip(frontmatter_hash)
+                .is_some_and(|(previous, current)| previous != current);
             let server_is_base = base.is_some_and(|base| {
                 if base.pending_readback {
                     // The index may still return the acknowledged ID after a
@@ -179,9 +184,11 @@ fn decide_with_legacy_export(
             match disk_hash {
                 None if base.is_none() => Action::Export { create: true },
                 None if !policy.propagate_deletes => Action::DeletedInRepo,
-                // A metadata edit can leave the exported bytes identical.
-                // A delete still affects that newer version.
-                None if server_is_base && same_version != Some(false) => Action::DeleteOnServer,
+                // An edit to an unexported field can leave both the bytes
+                // and the indexed ID unchanged until reindexing.
+                None if server_is_base && same_version != Some(false) && !metadata_changed => {
+                    Action::DeleteOnServer
+                }
                 None => match prefer {
                     Some(Prefer::Repo) => Action::DeleteOnServer,
                     Some(Prefer::Server) => Action::Export { create: true },
@@ -302,6 +309,7 @@ struct Import {
 }
 
 struct Export {
+    frontmatter_hash: Option<String>,
     path: String,
     create: bool,
     bytes: String,
@@ -537,7 +545,7 @@ async fn build_plan(
             // An edited file needs metadata and a version id from the same
             // read we classify. Following a 304 with a full read could pick
             // up a concurrent edit and import over it without a conflict.
-            let hint = matching_base.and_then(|base| base.etag.as_deref());
+            let hint = matching_base.and_then(PageState::revalidation_etag);
             let read = api
                 .read_page(&run_args.workspace, &run_args.project, &path, hint)
                 .await?;
@@ -580,12 +588,20 @@ async fn build_plan(
             && old_export
                 .as_ref()
                 .is_some_and(|old| disk.as_deref() == Some(old.as_bytes()));
+        let frontmatter_hash = current.as_ref().map(sync::hash_frontmatter);
         let action = if fresh_old_export {
             // Without a base an earlier build's export would be a conflict;
             // it holds nothing the server lacks, so rewrite it.
             Action::Export { create: false }
         } else {
-            decide_with_legacy_export(disk.as_deref(), base, server, policy, base_is_old_export)
+            decide_with_legacy_export(
+                disk.as_deref(),
+                base,
+                server,
+                policy,
+                base_is_old_export,
+                frontmatter_hash.as_deref(),
+            )
         };
         match action {
             Action::Unchanged => {
@@ -596,6 +612,7 @@ async fn build_plan(
                             hash: state::sha256_hex(bytes.as_bytes()),
                             etag,
                             page_id: current.and_then(|page| page.id),
+                            frontmatter_hash,
                             pending_readback: false,
                             pending_export_hash: None,
                         },
@@ -614,6 +631,7 @@ async fn build_plan(
                     bytes,
                     etag,
                     page_id: current.and_then(|page| page.id),
+                    frontmatter_hash,
                 });
             }
             Action::Import { create } => {
@@ -962,6 +980,7 @@ async fn apply_plan(
                 hash: state::sha256_hex(&import.disk),
                 etag: None,
                 page_id: written,
+                frontmatter_hash: None,
                 pending_readback: true,
                 pending_export_hash: None,
             })
@@ -1018,6 +1037,7 @@ async fn apply_plan(
                 hash: state::sha256_hex(export.bytes.as_bytes()),
                 etag: export.etag.clone(),
                 page_id: export.page_id.clone(),
+                frontmatter_hash: export.frontmatter_hash.clone(),
                 pending_readback: false,
                 pending_export_hash: None,
             },
@@ -1221,6 +1241,7 @@ async fn read_back_import(
     *entry = PageState {
         hash: state::sha256_hex(rendered.as_bytes()),
         etag: read.etag,
+        frontmatter_hash: Some(sync::hash_frontmatter(&page)),
         page_id: page.id,
         pending_readback: false,
         pending_export_hash: None,
@@ -1317,6 +1338,7 @@ mod tests {
 
     fn base(bytes: &[u8]) -> PageState {
         PageState {
+            frontmatter_hash: None,
             hash: state::sha256_hex(bytes),
             etag: Some("\"e\"".to_string()),
             page_id: Some("v1".to_string()),
@@ -1497,6 +1519,7 @@ mod tests {
                 ServerSide::Rendered(rerendered, Some("v1")),
                 none,
                 true,
+                None,
             ),
             Action::Import { create: false }
         );
@@ -1516,6 +1539,7 @@ mod tests {
                 ServerSide::Rendered(rerendered, Some("v2")),
                 none,
                 true,
+                None,
             ),
             Action::Conflict
         );

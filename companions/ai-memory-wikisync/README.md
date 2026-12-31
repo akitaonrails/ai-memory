@@ -105,8 +105,10 @@ import, because the tool clears whatever a write omits. Server-generated keys
 
 All local bookkeeping lives in one state file,
 `.ai-memory-wikisync/state.json` (mode 0600, atomically replaced after
-each successful write batch): per page, the SHA-256 of the bytes last
-written plus the server `ETag` and version id observed at that write.
+each successful write batch). For each page it stores SHA-256 hashes of
+the bytes last written and the server's parsed frontmatter, plus the
+server `ETag` and version ID. Older entries still load. The next export
+or sync with `--apply` reads the full page to fill in the missing hash.
 If the server accepts an import but reading it back fails, sync also
 records the hash of the expected export. Before applying another edit or
 propagating a deletion, it checks both the version ID and the exported
@@ -252,8 +254,10 @@ Safety rules:
   again. With it, a side is deleted only if it is unchanged since the last
   sync; a delete against an edit is a conflict like any other. When both
   server version IDs are available, a newer version conflicts with a
-  repository delete even if only unexported metadata changed. Pages gone
-  from both sides drop out of the state.
+  repository delete even if only unexported metadata changed. With a saved
+  frontmatter hash, sync also detects changes to fields such as `abstract`
+  before the index assigns a new ID. A backlink change alone does not
+  block deletion. Pages gone from both sides drop out of the state.
 - **Delete safety.** More than `--max-deletes` deletes (default 10) refuses
   the whole run. A pin in the server's wiki file or index blocks deletion
   unless you pass `--prefer repo`. A file is deleted only through the

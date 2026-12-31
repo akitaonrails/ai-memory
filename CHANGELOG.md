@@ -101,6 +101,10 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed `ai-memory-wikisync` reporting a conflict on the first edit of an
   older export when the server page had a null or blank `title`. The title
   now keeps following the heading after the edit. (#3431)
+
+- Stopped `ai-memory-wikisync sync --propagate-deletes` from deleting a page
+  whose wiki frontmatter changed before reindexing. New sync and export
+  baselines also track fields omitted from Git, such as `abstract`. (#3450)
 ## [3.8.5] - 2026-12-27
 
 ### Fixed
