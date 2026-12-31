@@ -489,6 +489,9 @@ async fn adopted_codex_args(help: &str) -> String {
             argv.display()
         ),
     );
+    // An automatic run probes whichever `opencode` is on PATH; shadow the
+    // contributor's own install so the real one never runs.
+    fx.harness("opencode", "echo 1.0.0");
 
     fx.run(&[]);
     fs::read_to_string(argv).unwrap()
