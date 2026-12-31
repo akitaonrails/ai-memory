@@ -105,6 +105,10 @@ version in [`docs/changelog/`](docs/changelog/):
 - Stopped `ai-memory-wikisync sync --propagate-deletes` from deleting a page
   whose wiki frontmatter changed before reindexing. New sync and export
   baselines also track fields omitted from Git, such as `abstract`. (#3450)
+
+- Fixed `ai-memory-importer agentmemory-vault` turning Obsidian table links
+  such as `[[beta\|Beta]]` into plain text. A rerun repairs the links on
+  unchanged pages imported by earlier versions. (#3451)
 ## [3.8.5] - 2026-12-27
 
 ### Fixed
