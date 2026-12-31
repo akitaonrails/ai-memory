@@ -93,6 +93,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed `bootstrap --resume` repeating completed work when the file system
   listed unchanged docs or Rust modules in a different order. (#3468)
+
+- Documented how to count session pages with missing vectors per question
+  in a retained retrieval benchmark, even when the query's vector stream
+  ran. (#1854)
 ## [3.8.5] - 2026-12-27
 
 ### Fixed
