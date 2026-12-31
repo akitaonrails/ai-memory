@@ -1239,7 +1239,7 @@ fn print_git_rm_hint(args: &RunArgs, deleted: &[String]) {
         .collect();
     println!(
         "this tool never runs git; to commit the deletes you may run (POSIX sh / Git Bash):\
-         \n  git rm --quiet --ignore-unmatch -- {}",
+         \n  git --literal-pathspecs rm --quiet --ignore-unmatch -- {}",
         files.join(" ")
     );
 }
