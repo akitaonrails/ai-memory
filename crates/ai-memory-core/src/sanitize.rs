@@ -48,6 +48,11 @@
 //! matches nothing is stored byte for byte, so emoji sequences and scripts
 //! that need joiners (Persian, the Indic scripts) are never altered.
 //!
+//! The patterns see through the JSON string escapes a stringified tool result
+//! is stored with. When decoding them uncovers more escapes (the tool printed
+//! JSON) or a control character, that decoded text is scrubbed as well, and
+//! what only it shows is redacted on top of the first result (#3365).
+//!
 //! Terminal escape sequences, NUL and bidi overrides are stripped rather
 //! than redacted: they are not secrets, but stored text is replayed to a
 //! terminal by the CLI, and a NUL makes the markdown file binary. Tag
@@ -220,21 +225,7 @@ impl Shadows {
             }
             index += len;
         }
-        let decoded_only = (saw_escape && dropped_ignorable).then(|| {
-            let mut dec_text = String::with_capacity(text.len());
-            let mut dec_origin = Vec::with_capacity(text.len());
-            let mut index = 0;
-            while let Some(c) = text[index..].chars().next() {
-                let (c, len) = json_escape_at(text.as_bytes(), index).unwrap_or((c, c.len_utf8()));
-                dec_text.push(c);
-                dec_origin.extend(std::iter::repeat_n(index, c.len_utf8()));
-                index += len;
-            }
-            Shadow {
-                text: dec_text,
-                origin: dec_origin,
-            }
-        });
+        let decoded_only = (saw_escape && dropped_ignorable).then(|| Shadow::decoded(text));
         Some(Self {
             fused: Shadow {
                 text: fused_text,
@@ -246,6 +237,95 @@ impl Shadows {
 }
 
 impl Shadow {
+    /// `text` with one layer of JSON string escapes decoded and every other
+    /// character kept.
+    fn decoded(text: &str) -> Self {
+        let mut decoded = String::with_capacity(text.len());
+        let mut origin = Vec::with_capacity(text.len());
+        let mut index = 0;
+        while let Some(c) = text[index..].chars().next() {
+            let (c, len) = json_escape_at(text.as_bytes(), index).unwrap_or((c, c.len_utf8()));
+            decoded.push(c);
+            origin.extend(std::iter::repeat_n(index, c.len_utf8()));
+            index += len;
+        }
+        Self {
+            text: decoded,
+            origin,
+        }
+    }
+
+    /// The decoded text when a scrub of `text` cannot see all of it: a JSON
+    /// escape stood for a control character, which is stripped only when it is
+    /// raw, or for the backslash of another escape, because the text was JSON
+    /// before it was stored as JSON. `None` for everything else, which keeps
+    /// ordinary text at one scrub.
+    fn hidden_layer(text: &str) -> Option<Self> {
+        if !text.contains('\\') {
+            return None;
+        }
+        let layer = Self::decoded(text);
+        if layer.text.len() == text.len() {
+            return None;
+        }
+        let bytes = layer.text.as_bytes();
+        let hides = layer.text.contains(is_stripped_control)
+            || (0..bytes.len()).any(|at| json_escape_at(bytes, at).is_some());
+        hides.then_some(layer)
+    }
+
+    /// What a scrub of this view redacted (`track`), as one label per byte of
+    /// the `text` it was decoded from. An escape is labeled whole. So is what
+    /// the scrub dropped between two redacted characters: a control character
+    /// inside a credential must not leave a gap in it.
+    fn redactions_in(&self, text: &str, track: &RedactionTracker) -> Vec<Option<&'static str>> {
+        let mut visible = vec![false; self.text.len()];
+        for &at in &track.origin {
+            if let Some(slot) = visible.get_mut(at) {
+                *slot = true;
+            }
+        }
+        let syntax = json_syntax(text);
+        let mut found = vec![None; text.len()];
+        let mut at = 0;
+        while at < self.text.len() {
+            let Some(label) = track.label[at] else {
+                at += 1;
+                continue;
+            };
+            let start = at;
+            let mut end = at;
+            // Where a dropped character last joined two redacted stretches.
+            let mut glued = None;
+            while at < self.text.len() && !visible[at] {
+                if track.label[at].is_some() {
+                    if at > end {
+                        glued = Some(at);
+                    }
+                    end = at + 1;
+                }
+                at += 1;
+            }
+            let end = before_an_orphaned_value(&self.text, start, end, glued);
+            let (from, to) = self.original_span(text, start, end);
+            // A run ends with its JSON string, or with the value of the key it
+            // starts in, and never takes the syntax around either.
+            let mut next = from;
+            while next < to {
+                let stop = (next..to).find(|&i| syntax[i]).unwrap_or(to);
+                found[next..stop].fill(Some(label));
+                next = (stop..to).find(|&i| !syntax[i]).unwrap_or(to);
+                let between = text[stop..next]
+                    .bytes()
+                    .filter(|b| !b.is_ascii_whitespace());
+                if stop == from || !between.eq(*b"\":\"") {
+                    break;
+                }
+            }
+        }
+        found
+    }
+
     /// The span of `text` a view match `start..end` covers: from the first
     /// byte of its first character through the last byte of its last,
     /// invisible characters between them and the escapes they were decoded
@@ -276,6 +356,72 @@ impl Shadow {
         }
         mapped
     }
+}
+
+/// Which bytes of `text` are JSON syntax rather than string contents, on each
+/// line that is a JSON value; a line that is not has none.
+fn json_syntax(text: &str) -> Vec<bool> {
+    let bytes = text.as_bytes();
+    let mut syntax = vec![false; bytes.len()];
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        let end = start + line.len();
+        if line.contains('\\') && serde_json::from_str::<serde::de::IgnoredAny>(line).is_ok() {
+            let mut in_string = false;
+            let mut at = start;
+            while at < end {
+                if in_string && bytes[at] == b'\\' {
+                    at += 2;
+                    continue;
+                }
+                let quote = bytes[at] == b'"';
+                syntax[at] = quote || !in_string;
+                in_string ^= quote;
+                at += 1;
+            }
+        }
+        start = end;
+    }
+    syntax
+}
+
+/// Where a redaction of `text[start..end]` has to stop so that it does not
+/// take the name of a `name=value` secret and leave its value: a later scrub,
+/// the server's after a client's, needs the name to find the value. `glued` is
+/// where a dropped control character joined another word onto the run.
+fn before_an_orphaned_value(text: &str, start: usize, end: usize, glued: Option<usize>) -> usize {
+    const HINTS: [&str; 7] = ["pass", "pwd", "secret", "token", "key", "auth", "cred"];
+    let secret_name = |word: &str| {
+        let word = word.to_ascii_lowercase();
+        HINTS.iter().any(|hint| word.contains(hint))
+    };
+    let wrapping = ['\\', '"', '\'', ' ', '\t'];
+    let run = &text[start..end];
+    // The run stops inside the quoted value of a name it holds.
+    if let Some(delimiter) = run.rfind(['=', ':']) {
+        let name_end = run[..delimiter].trim_end_matches(wrapping).len();
+        let name_start = run[..name_end]
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+            .map_or(0, |at| next_char_boundary(run, at));
+        let value = text[start + delimiter + 1..].trim_start_matches([' ', '\t', '\\']);
+        let opened = text.len() - value.len() + 1;
+        if secret_name(&run[name_start..name_end])
+            && let Some(quote @ ('"' | '\'')) = value.chars().next()
+            && !text.get(opened..end).unwrap_or_default().contains(quote)
+        {
+            return start + name_start;
+        }
+    }
+    // The word glued onto the run is the name, or the start of it.
+    if let Some(glued) = glued {
+        let rest = text[end..]
+            .trim_start_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+        let name = &text[glued..text.len() - rest.len()];
+        if secret_name(name) && rest.trim_start_matches(wrapping).starts_with(['=', ':']) {
+            return glued;
+        }
+    }
+    end
 }
 
 /// The byte length of the escape or character at `text[index..]`, as
@@ -516,8 +662,14 @@ impl RedactionTracker {
     const MARKER: usize = usize::MAX;
 
     fn new(len: usize) -> Self {
+        Self::from_origin((0..len).collect(), len)
+    }
+
+    /// Track a text whose bytes came from `origin` in a starting text of
+    /// `len` bytes.
+    fn from_origin(origin: Vec<usize>, len: usize) -> Self {
         Self {
-            origin: (0..len).collect(),
+            origin,
             label: vec![None; len],
         }
     }
@@ -616,11 +768,16 @@ fn redact_labeled_spans(
 
 /// Replace each run of `text` bytes that `missed` labels (one entry per byte)
 /// with a `[REDACTED:<label>]` marker named by the run's first label.
-fn redact_missed_bytes(text: &str, missed: &[Option<&'static str>]) -> String {
+fn redact_missed_bytes(
+    text: &str,
+    missed: &[Option<&'static str>],
+    tracker: Option<&mut RedactionTracker>,
+) -> String {
     if missed.iter().all(Option::is_none) {
         return text.to_owned();
     }
     let mut out = String::with_capacity(text.len());
+    let mut rewritten = Vec::new();
     let mut copied = 0;
     let mut at = 0;
     while at < text.len() {
@@ -636,13 +793,18 @@ fn redact_missed_bytes(text: &str, missed: &[Option<&'static str>]) -> String {
         let start = text.floor_char_boundary(at);
         let end = text.ceil_char_boundary(end);
         out.push_str(&text[copied..start]);
+        let marker_start = out.len();
         out.push_str("[REDACTED:");
         out.push_str(label);
         out.push(']');
+        rewritten.push((start, end, out.len() - marker_start, label));
         copied = end;
         at = end;
     }
     out.push_str(&text[copied..]);
+    if let Some(tracker) = tracker {
+        tracker.rewrite(&rewritten);
+    }
     out
 }
 
@@ -2081,13 +2243,41 @@ impl Sanitizer {
     /// allowlist entry, in which case it is left alone.
     #[must_use]
     pub fn scrub(&self, input: &str) -> String {
+        let Some(layer) = Shadow::hidden_layer(input) else {
+            return self.scrub_layer(input, None);
+        };
+        // What the text itself shows is redacted first, exactly as without the
+        // hidden layer; what only the layer shows is then redacted on top, so
+        // looking deeper can never uncover anything.
+        let mut track = RedactionTracker::new(input.len());
+        let out = self.scrub_layer(input, Some(&mut track));
+        let mut layer_track = RedactionTracker::new(layer.text.len());
+        let _ = self.scrub_layer(&layer.text, Some(&mut layer_track));
+        let found = layer.redactions_in(input, &layer_track);
+        let missed: Vec<Option<&'static str>> = track
+            .origin
+            .iter()
+            .map(|&at| found.get(at).copied().flatten())
+            .collect();
+        redact_missed_bytes(&out, &missed, None)
+    }
+
+    /// Scrub `input` as it is written, seeing through one layer of JSON
+    /// escapes. `track`, new for `input`, records which bytes were redacted.
+    fn scrub_layer(&self, input: &str, track: Option<&mut RedactionTracker>) -> String {
         // Before the redaction passes: an escape inside a secret would
         // otherwise split it out of reach of every pattern below, while
         // `boundaries` preserves removed-character separation between a word
         // and a following or preceding anchored key.
         if !input.contains('\x1b') {
-            let (out, boundaries) = self.strip_control_with_boundaries(input);
-            return self.scrub_stripped(out, boundaries, None);
+            let Some(track) = track else {
+                let (out, boundaries) = self.strip_control_with_boundaries(input);
+                return self.scrub_stripped(out, boundaries, None);
+            };
+            track.origin.clear();
+            let (out, boundaries) =
+                self.strip_controls(input, EscapeMode::Whole, Some(&mut track.origin));
+            return self.scrub_stripped(out, boundaries, Some(track));
         }
         // An escape sequence's last byte can be the first character of a
         // credential glued after it (`\x1bPASSWORD=…`, `\x1b[AKIA…`), so two
@@ -2106,15 +2296,12 @@ impl Sanitizer {
             })
             .filter(|(_, text, ..)| *text != stored)
             .collect();
-        if views.is_empty() {
-            return self.scrub_stripped(stored, stored_bounds, None);
-        }
-        let mut stored_track = RedactionTracker::new(stored.len());
-        let out = self.scrub_stripped(stored, stored_bounds, Some(&mut stored_track));
         let mut in_stored = vec![false; input.len()];
         for &at in &stored_origin {
             in_stored[at] = true;
         }
+        let mut own_track = RedactionTracker::from_origin(stored_origin, input.len());
+        let out = self.scrub_stripped(stored, stored_bounds, Some(&mut own_track));
         // For each input byte, the label a view redacted it with.
         let mut view_label: Vec<Option<&'static str>> = vec![None; input.len()];
         for (mode, text, bounds, origin) in views {
@@ -2142,12 +2329,16 @@ impl Sanitizer {
                 start = end;
             }
         }
-        let missed: Vec<Option<&'static str>> = stored_track
+        let missed: Vec<Option<&'static str>> = own_track
             .origin
             .iter()
-            .map(|&at| view_label.get(*stored_origin.get(at)?).copied().flatten())
+            .map(|&at| view_label.get(at).copied().flatten())
             .collect();
-        redact_missed_bytes(&out, &missed)
+        let out = redact_missed_bytes(&out, &missed, Some(&mut own_track));
+        if let Some(track) = track {
+            *track = own_track;
+        }
+        out
     }
 
     /// Whether a redaction found only in an escape view (`run`, with
@@ -2406,7 +2597,14 @@ impl Sanitizer {
     /// is already scrubbed, so a secret in the key itself cannot count against
     /// the value.
     fn scrub_json_entry_value(&self, key: &str, text: &str) -> String {
-        let scrubbed = self.scrub(text);
+        // The pair is judged on the value as written: a marker from the hidden
+        // layer would otherwise end a value the key redacts whole.
+        let value = self.scrub_layer(text, None);
+        self.scrub(&self.scrub_pair_value(key, value))
+    }
+
+    /// `scrubbed`, or what the `{key: scrubbed}` pair leaves of it.
+    fn scrub_pair_value(&self, key: &str, scrubbed: String) -> String {
         // An empty value holds no secret, but its pair can still match.
         if scrubbed.is_empty() {
             return scrubbed;
@@ -5375,7 +5573,11 @@ mod tests {
                 assert!(out.starts_with("key ") && out.ends_with(" end"), "{out:?}");
             }
         }
-        for field in vectors["credential_fields"].as_array().unwrap() {
+        // `stored_json_fields` are results already stored as JSON (#3365).
+        for field in ["credential_fields", "stored_json_fields"]
+            .into_iter()
+            .flat_map(|key| vectors[key].as_array().unwrap())
+        {
             let input = field["input"].as_str().unwrap();
             let out = s().scrub(input);
             assert!(
@@ -7960,5 +8162,111 @@ mod tests {
             checked += 1;
         }
         assert!(checked > 400, "only {checked} recorded cases");
+    }
+
+    /// Text that was JSON before it was stored as JSON, and a control
+    /// character stored as its JSON escape inside a credential (#3365).
+    /// Looking one layer deeper only adds to what a scrub of the text as
+    /// written redacts, leaves its JSON parsing and its markers whole.
+    #[test]
+    fn the_hidden_json_layer_only_adds_redactions() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/sanitizer_vectors.json"
+        ))
+        .unwrap();
+        let mut texts: Vec<(String, String)> = shared_vector_strings(&vectors, "credentials")
+            .into_iter()
+            .map(|secret| (format!("use {secret} now"), secret))
+            .collect();
+        for field in vectors["credential_fields"].as_array().unwrap() {
+            texts.push((
+                field["input"].as_str().unwrap().to_owned(),
+                field["secret"].as_str().unwrap().to_owned(),
+            ));
+        }
+        let sanitizer = s();
+        let mut deeper = 0;
+        for (text, secret) in &texts {
+            let (head, tail) = secret.split_at(secret.floor_char_boundary(secret.len() / 2));
+            for control in ["", "\u{7}", "\u{1b}", "\u{1b}[0m"] {
+                let text = text.replace(secret.as_str(), &format!("{head}{control}{tail}"));
+                let once = serde_json::json!({ "stdout": text, "code": 0 }).to_string();
+                let twice = serde_json::json!({ "stdout": once, "code": 0 }).to_string();
+                for stored in [once, twice] {
+                    let shallow = sanitizer.scrub_layer(&stored, None);
+                    let out = sanitizer.scrub(&stored);
+                    for part in [head, tail] {
+                        assert!(
+                            shallow.contains(part) || !out.contains(part),
+                            "uncovered {part:?}: {shallow:?} -> {out:?}"
+                        );
+                    }
+                    let parses = |text: &str| {
+                        serde_json::from_str::<serde_json::Value>(text)
+                            .is_ok_and(|value| value["code"] == 0)
+                    };
+                    assert!(!parses(&shallow) || parses(&out), "{stored:?} -> {out:?}");
+                    assert_eq!(
+                        out.matches("[REDACTED:").count(),
+                        out.matches("[REDACTED").count()
+                    );
+                    deeper += usize::from(out != shallow);
+                }
+            }
+        }
+        assert!(deeper > 200, "the layer changed only {deeper} texts");
+    }
+
+    /// A value the hidden layer redacts ends with its JSON string, even when
+    /// dropping an escaped control makes the closing quote look like an
+    /// opening one.
+    #[test]
+    fn a_hidden_layer_redaction_stays_inside_its_json_string() {
+        for text in [
+            r#"{"stdout":"--password \u001b","code":0}"#,
+            r#"{"stdout":"ghp_FAKE0123456789ABCDEFGHIJ0123\u001b[1;2","code":0}"#,
+        ] {
+            let out = s().scrub(text);
+            let value: serde_json::Value = serde_json::from_str(&out).expect(&out);
+            assert_eq!(value["code"], 0, "{text} -> {out}");
+        }
+    }
+
+    /// A marker from the hidden layer must not cut short a value that its key
+    /// redacts whole.
+    #[test]
+    fn a_secret_key_still_redacts_a_value_with_a_hidden_credential_whole() {
+        let value = concat!("AKIA", "FAKE\\u001bFAKEFAKEFAKE battery horse");
+        let out = s().scrub_json(serde_json::json!({ "password": value, "note": value }));
+        assert_eq!(out["password"], "[REDACTED:password]");
+        assert_eq!(out["note"], "[REDACTED:aws_key] battery horse");
+    }
+
+    #[test]
+    fn the_hidden_layer_pass_is_linear_on_one_long_line() {
+        for unit in [
+            r"AKIAFAKE\u001bFAKE ",
+            r#"\\\"password\\\": \\\"FAKEfake0123\\\", "#,
+            r"\u0007",
+            r"\\",
+        ] {
+            let time = |len: usize| {
+                let text = format!(r#"{{"stdout":"{}"}}"#, unit.repeat(len / unit.len()));
+                (0..3)
+                    .map(|_| {
+                        let start = std::time::Instant::now();
+                        std::hint::black_box(s().scrub(&text));
+                        start.elapsed()
+                    })
+                    .min()
+                    .unwrap()
+            };
+            let small = time(4 * 1024);
+            let large = time(32 * 1024);
+            assert!(
+                large < small * 24,
+                "{unit:?} grew super-linearly: {small:?} -> {large:?}"
+            );
+        }
     }
 }

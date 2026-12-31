@@ -367,3 +367,43 @@ async fn selected_stop_still_requires_both_server_and_client_opt_ins() {
         }
     }
 }
+
+/// A command that prints JSON has its result escaped twice in the stored
+/// body, and a control character inside a credential is stored as its escape;
+/// neither may hide the credential (#3365).
+#[tokio::test]
+async fn a_result_escaped_twice_or_split_by_a_control_is_redacted_in_the_stored_tool_body() {
+    let tmp = TempDir::new().unwrap();
+    let state = make_state(&tmp).await;
+    for (stdout, secret) in [
+        (
+            serde_json::json!({"command": "curl --user \"admin:FAKEfake0123456789\" https://example.test"})
+                .to_string(),
+            "FAKEfake0123456789",
+        ),
+        (
+            serde_json::json!({"stdout": "machine git.example.com\n  login ci\n  password FAKEfake0123\n"})
+                .to_string(),
+            "FAKEfake0123",
+        ),
+        (
+            concat!("AKIA", "FAKE\u{1b}FAKEFAKEFAKE end").to_owned(),
+            "FAKEFAKE",
+        ),
+        (
+            concat!("id\u{7}AKIA", "FAKEFAKE\u{7}FAKEFAKE\u{7}tail").to_owned(),
+            "FAKEFAKE",
+        ),
+    ] {
+        let response = serde_json::json!({"stdout": stdout, "stderr": "", "interrupted": false});
+        let body = stored_tool_body(&state, "command-code", response).await;
+        assert!(
+            !body.contains(secret) && body.contains("[REDACTED:"),
+            "secret stored verbatim: {body:?}"
+        );
+        assert!(
+            body.contains(r#""interrupted":false"#),
+            "redaction swallowed the rest of the result: {body:?}"
+        );
+    }
+}

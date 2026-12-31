@@ -388,7 +388,11 @@ fn shared_sanitizer_vectors_hold() {
             assert!(out.starts_with("key ") && out.ends_with(" end"), "{out:?}");
         }
     }
-    for field in vectors["credential_fields"].as_array().unwrap() {
+    // `stored_json_fields` are results already stored as JSON (#3365).
+    for field in ["credential_fields", "stored_json_fields"]
+        .into_iter()
+        .flat_map(|key| vectors[key].as_array().unwrap())
+    {
         let input = field["input"].as_str().unwrap();
         let out = sanitize_external_text(input);
         assert!(
@@ -820,4 +824,29 @@ fn nothing_the_3_8_4_release_redacted_is_left_visible() {
         checked += 1;
     }
     assert!(checked > 350, "only {checked} recorded cases");
+}
+
+/// A token glued to the name of another secret by a written-out control
+/// character does not take the name with it: the server has rules this scrub
+/// lacks, and needs the name to find the value (#3365).
+#[test]
+fn a_hidden_layer_redaction_leaves_the_name_of_the_next_secret() {
+    for (text, kept) in [
+        (
+            r"sk-leak-0123456789abcdef0123\u0007my_passcode=1234",
+            "my_passcode=1234",
+        ),
+        (
+            r"machine h login u password \\u001b[0mOPENAI_API_KEY='first word second word'",
+            "OPENAI_API_KEY=",
+        ),
+        (
+            r"EAAFAKEfakeFAKEfake0123\u001b[0m456789OPENAI_API_KEY='first word second word'",
+            "OPENAI_API_KEY=",
+        ),
+    ] {
+        let out = sanitize_external_text(text);
+        assert!(out.contains(kept), "{text} -> {out}");
+        assert!(!out.contains("sk-leak-0123"), "{text} -> {out}");
+    }
 }

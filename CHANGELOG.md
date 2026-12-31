@@ -13,6 +13,14 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed credentials left in clear when a tool result is stored as JSON and the
+  text was already JSON, or when a control character splits the credential. A
+  command that prints JSON gets its quotes and line breaks escaped twice, which
+  hid a `curl --user "name:password"` or a printed `.netrc` entry; a stray
+  control character inside a key was stored as `\u001b` or `\u0007` and hid
+  the key. The server and the client companions now look one JSON layer
+  deeper. (#3365)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
