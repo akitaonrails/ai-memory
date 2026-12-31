@@ -108,9 +108,13 @@ otherwise the bundle-root page (#2839). For an extensionless link such as
 it exists. A trailing slash such as `guide/` still opens the directory.
 A literal percent sequence in a filename uses `%25` in a
 Markdown URL, while `[[wikilinks]]` continue to name literal page paths.
-Exported wikilink destinations also encode `&` as `%26`, so a filename such
-as `notes/a&copy;.md` keeps its literal spelling when a Markdown reader
-interprets character references.
+When exporting a wikilink such as `[[notes/my note#first step]]`, the
+exporter encodes spaces in the destination as `%20` for OKF readers (§6)
+and leaves the label unchanged. If encoding would push the destination
+past the link indexer's scan limit, the wikilink stays literal so reimport
+keeps the target. Exported wikilink destinations also encode `&` as `%26`,
+so a filename such as `notes/a&copy;.md` keeps its literal spelling when
+a Markdown reader interprets character references.
 
 | OKF key | ai-memory source |
 |---|---|

@@ -72,6 +72,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed the shell eval example counting CRLF twice toward the 2,400-character
   rule limit. Changing line endings alone could make a proposal fail. (#3467)
+
+- Fixed `export-okf` links that strict OKF readers could not resolve when
+  a wikilink contained a space in the page name or fragment. The exported
+  destination now uses `%20` and keeps literal percent signs in filenames
+  distinct from URL escapes. (#3489)
 - Refused Vertex AI credentials files whose `token_uri` points at a plain
   `http` host off loopback. The token exchange used to POST the refresh
   token, client secret or signed assertion to whatever endpoint the file named,
