@@ -189,6 +189,11 @@ version in [`docs/changelog/`](docs/changelog/):
   inside `ai-memory run --jail`). Marker-selected server profiles keep using
   only their own stored token. (#3521)
 
+- Scrubbed the error message the health snapshot and `llm-test` report for
+  every LLM error, not only for provider response bodies. An auth error can
+  quote a credential from a token exchange; it now passes the built-in
+  sanitizer before it is stored or shown. (#3415)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
