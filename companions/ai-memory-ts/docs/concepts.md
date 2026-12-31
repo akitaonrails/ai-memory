@@ -65,6 +65,11 @@ field to `null` in the change to clear it. For profile entries, this includes
 `appliesTo` and `enforcedBy`. Use the explicit profile scope, for example
 `{ workspace: "default", project: "_global" }` for a single-operator profile.
 
+Use `pages.write` or `pages.update` for profile metadata. If any entry sets
+`appliesTo` or `enforcedBy`, `pages.writeBatch` raises `ArgumentError` before
+sending the batch. Omitting these fields from a batch replacement clears
+the existing values.
+
 Hand-edited YAML can contain values a write cannot represent. For example,
 `tags: [rust, 2026]` contains a number, and `pages.write` takes only strings
 as tags. In this case `update` raises `ProtocolError` before writing. Return

@@ -55,6 +55,13 @@ describe("pages", () => {
   it("writes conditional pages as one exact atomic batch", async () => {
     const { server, memory } = setup();
     server.tools.set("memory_write_pages_batch", () => payloads.batchWrite);
+    const existing = {
+      path: "notes/b.md",
+      body: "# B",
+      expectedPageId: payloads.PAGE_ID,
+      appliesTo: undefined,
+      enforcedBy: undefined,
+    };
     const result = await memory.pages.writeBatch({
       target: { workspace: "demo", projectId: payloads.resolvedWriteTarget.project_id },
       pages: [
@@ -65,7 +72,7 @@ describe("pages", () => {
           tags: ["import"],
           sourceFiles: [{ path: "src/a.rs", commit: "3f2a9c1" }],
         },
-        { path: "notes/b.md", body: "# B", expectedPageId: payloads.PAGE_ID },
+        existing,
       ],
     });
     assert.deepEqual(server.lastArgs(), {
@@ -93,6 +100,27 @@ describe("pages", () => {
       ArgumentError,
     );
     assert.equal(server.requests.length, before);
+  });
+
+  it("rejects either profile field before sending any part of a batch", async () => {
+    const { server, memory } = setup();
+    server.tools.set("memory_write_pages_batch", () => payloads.batchWrite);
+    for (const metadata of [{ appliesTo: ["typescript"] }, { enforcedBy: "eslint rule" }]) {
+      const page = {
+        path: "profile/style/types.md",
+        body: "# Types",
+        expectedPageId: payloads.PAGE_ID,
+        ...metadata,
+      };
+      await assert.rejects(
+        memory.pages.writeBatch({
+          target: { workspace: "default", project: "_global" },
+          pages: [{ path: "notes/a.md", body: "# A", createOnly: true }, page],
+        }),
+        (error) => error instanceof ArgumentError && error.message.includes("pages[1]"),
+      );
+    }
+    assert.equal(server.requests.length, 0);
   });
 
   it("write sends wire names, omits unset options and decodes the result", async () => {

@@ -100,6 +100,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a body edit. `pages.write` and `pages.update` accept `appliesTo` and
   `enforcedBy` for profile entries. (#2207)
 
+- `pages.writeBatch` now rejects entries that set `appliesTo` or `enforcedBy`.
+  Reusing a single-page input could silently clear both profile fields. (#3394)
+
 - Pinned TypeDoc's transitive `minimatch` to `^11.0.10` (`11.0.10`), which fixes
   GHSA-g3hv-75wg-m249 and GHSA-cf2h-pxjq-68xw while preserving the generated API
   documentation on Node 22 and 24.

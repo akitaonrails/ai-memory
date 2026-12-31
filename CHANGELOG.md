@@ -67,6 +67,9 @@ version in [`docs/changelog/`](docs/changelog/):
   word `null` in observation and token usage queries. Unset filters and
   paging options now use server defaults. (#3357)
 
+- Fixed the TypeScript SDK silently dropping `appliesTo` and `enforcedBy`
+  when a single-page input was reused in `pages.writeBatch`. The SDK now
+  rejects the batch before it can erase profile metadata. (#3394)
 ## [3.8.5] - 2026-12-27
 
 ### Fixed

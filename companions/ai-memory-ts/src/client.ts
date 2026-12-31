@@ -300,6 +300,12 @@ export class PagesNamespace {
       if (typeof item.body !== "string") {
         throw new ArgumentError(`${itemWhere}: body must be a string`);
       }
+      // A reused single-page object can satisfy BatchWritePage with extra
+      // fields. Omitting those fields on a whole-page write clears them.
+      const metadata: PageMetadata = item;
+      if (metadata.appliesTo !== undefined || metadata.enforcedBy !== undefined) {
+        throw new ArgumentError(`${itemWhere}: use pages.write for appliesTo or enforcedBy`);
+      }
       if ((item.expectedPageId === undefined) === (item.createOnly !== true)) {
         throw new ArgumentError(`${itemWhere}: pass exactly one of expectedPageId or createOnly`);
       }
