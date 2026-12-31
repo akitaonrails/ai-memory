@@ -17,6 +17,11 @@ version in [`docs/changelog/`](docs/changelog/):
   a code fence or HTML comment when the edit repeated the heading or the
   heading had no title. (#3379)
 
+- Applied the handoff body gate to the pending-handoff card on the
+  `/api/v1` workspace and project overviews. Like the handoff listing, an
+  unnamed non-root caller now gets the card's metadata with `redacted: true`
+  and no `summary`, `open_questions` or `next_steps`; root and a named
+  caller still get the body. (#3401)
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.

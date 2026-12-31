@@ -580,7 +580,7 @@ plus `briefing` and `health` aggregated across all of its projects:
 
 ```json
 {
-  "handoff":  { "agent": "claude-code", "at": "…", "project": "ai-memory", "summary": "…", "open_questions": [ … ], "next_steps": [ … ] },
+  "handoff":  { "agent": "claude-code", "at": "…", "project": "ai-memory", "summary": "…", "open_questions": [ … ], "next_steps": [ … ], "redacted": false },
   "briefing": { "counts": { … }, "activity_7d": { … }, "rules": [ … ], "recent_pages": [ … ] },
   "health":   { "stale": 4, "duplicates": 1, "contradictions": 0, "orphans": 12,
                 "audited_at": null, "stale_pages": [HealthPage, …],
@@ -589,11 +589,14 @@ plus `briefing` and `health` aggregated across all of its projects:
 ```
 
 **Project overview** uses the same response shape, scoped to that project. In
-either response, `handoff` is `null` when no open handoff matches the scope:
+either response, `handoff` is `null` when no open handoff matches the scope.
+The card follows the handoff listing's body gate: a caller that is neither
+named nor root gets `redacted: true` without `summary`, `open_questions` and
+`next_steps`:
 
 ```json
 {
-  "handoff":  { "agent": "claude-code", "at": "…", "project": "ai-memory", "summary": "…", "open_questions": [ … ], "next_steps": [ … ] },
+  "handoff":  { "agent": "claude-code", "at": "…", "project": "ai-memory", "summary": "…", "open_questions": [ … ], "next_steps": [ … ], "redacted": false },
   "briefing": { … },
   "health":   { … }
 }
