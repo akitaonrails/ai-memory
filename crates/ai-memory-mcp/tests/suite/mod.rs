@@ -48,6 +48,7 @@ mod oauth_authorize;
 mod oauth_bearer;
 mod oauth_clients;
 mod oauth_token;
+mod open_sessions_routes;
 mod proxy_reserved_scopes;
 mod query_answer;
 mod query_default_limit;
