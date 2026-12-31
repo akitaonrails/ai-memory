@@ -837,7 +837,7 @@ mod tests {
     /// auto-wire from adding the same hooks to the user-level file.
     #[test]
     fn project_scoped_claude_hooks_suppress_the_user_level_wire() {
-        let project = tempfile::TempDir::new().unwrap();
+        let project = ai_memory_test_support::tempdir_outside_any_checkout();
         let local = install_hooks::project_claude_settings_local(project.path());
         assert_eq!(
             project_scoped_claude_hooks(AgentChoice::ClaudeCode, project.path()),
@@ -876,9 +876,9 @@ mod tests {
     /// a later launch from another checkout still wires hooks there.
     #[test]
     fn a_project_scoped_checkout_suppresses_hooks_without_gating_other_checkouts() {
-        let home = tempfile::tempdir().unwrap();
-        let data = tempfile::tempdir().unwrap();
-        let project = tempfile::tempdir().unwrap();
+        let home = ai_memory_test_support::tempdir_outside_any_checkout();
+        let data = ai_memory_test_support::tempdir_outside_any_checkout();
+        let project = ai_memory_test_support::tempdir_outside_any_checkout();
         let local = install_hooks::project_claude_settings_local(project.path());
         std::fs::create_dir_all(local.parent().unwrap()).unwrap();
         std::fs::write(
@@ -926,7 +926,7 @@ mod tests {
         assert!(project_sentinel.exists(), "the attempt is still recorded");
 
         // Another checkout has no project install: its own sentinel, so hooks wire.
-        let elsewhere = tempfile::tempdir().unwrap();
+        let elsewhere = ai_memory_test_support::tempdir_outside_any_checkout();
         let other_sentinel = wire_targets(
             &config,
             ManagedHarness::Claude,
@@ -1612,8 +1612,8 @@ mod tests {
     /// paths is covered by the plan tests above.
     #[test]
     fn a_second_config_home_is_wired_after_the_first() {
-        let home = tempfile::tempdir().unwrap();
-        let data = tempfile::tempdir().unwrap();
+        let home = ai_memory_test_support::tempdir_outside_any_checkout();
+        let data = ai_memory_test_support::tempdir_outside_any_checkout();
         let config = test_config(home.path(), data.path());
         let account = |name: &str| {
             let dir = data.path().join(name);
@@ -1817,8 +1817,8 @@ mod tests {
     /// written, so the next online launch completes the MCP half.
     #[test]
     fn skip_mcp_wires_hooks_only_and_writes_no_sentinel() {
-        let home = tempfile::tempdir().unwrap();
-        let data = tempfile::tempdir().unwrap();
+        let home = ai_memory_test_support::tempdir_outside_any_checkout();
+        let data = ai_memory_test_support::tempdir_outside_any_checkout();
         let settings = data.path().join("claude-settings.json");
         std::fs::write(&settings, "{}").unwrap();
         let mcp = data.path().join("claude.json");
@@ -1894,8 +1894,8 @@ mod tests {
     /// both, so the plugin state is what decided it.
     #[test]
     fn an_enabled_plugin_leaves_the_harness_unwired() {
-        let home = tempfile::tempdir().unwrap();
-        let data = tempfile::tempdir().unwrap();
+        let home = ai_memory_test_support::tempdir_outside_any_checkout();
+        let data = ai_memory_test_support::tempdir_outside_any_checkout();
         crate::commands::agent_plugins::test_support::install_claude_plugin(
             home.path(),
             "3.0.0",
@@ -1954,8 +1954,8 @@ mod tests {
     /// injected so the test never touches the developer's real `$HOME`.
     #[test]
     fn wiring_installs_and_preserves_user_config_then_is_idempotent() {
-        let home = tempfile::tempdir().unwrap();
-        let data = tempfile::tempdir().unwrap();
+        let home = ai_memory_test_support::tempdir_outside_any_checkout();
+        let data = ai_memory_test_support::tempdir_outside_any_checkout();
         let settings = data.path().join("claude-settings.json");
         std::fs::write(&settings, r#"{"existingUserKey":"keep me"}"#).unwrap();
         let mcp = data.path().join("claude.json");
@@ -2095,8 +2095,8 @@ mod tests {
     /// installed for that account is kept too.
     #[test]
     fn wiring_preserves_a_session_aware_bridge_in_the_relocated_home() {
-        let home = tempfile::tempdir().unwrap();
-        let data = tempfile::tempdir().unwrap();
+        let home = ai_memory_test_support::tempdir_outside_any_checkout();
+        let data = ai_memory_test_support::tempdir_outside_any_checkout();
         let root = data.path().join("claude-home");
         std::fs::create_dir_all(&root).unwrap();
         let mcp = root.join(".claude.json");
@@ -2240,8 +2240,8 @@ mod tests {
     /// the wiring logic were otherwise reached.
     #[test]
     fn a_present_sentinel_leaves_config_untouched() {
-        let home = tempfile::tempdir().unwrap();
-        let data = tempfile::tempdir().unwrap();
+        let home = ai_memory_test_support::tempdir_outside_any_checkout();
+        let data = ai_memory_test_support::tempdir_outside_any_checkout();
         let config = test_config(home.path(), data.path());
         let settings = data.path().join("claude-settings.json");
         std::fs::write(&settings, r#"{"existingUserKey":1}"#).unwrap();
@@ -2288,8 +2288,8 @@ mod tests {
     /// launch wire again; `uninstall` and the gate must agree on the directory.
     #[test]
     fn clearing_autowire_state_rewires_the_next_launch() {
-        let home = tempfile::tempdir().unwrap();
-        let data = tempfile::tempdir().unwrap();
+        let home = ai_memory_test_support::tempdir_outside_any_checkout();
+        let data = ai_memory_test_support::tempdir_outside_any_checkout();
         let config = test_config(home.path(), data.path());
         let settings = data.path().join("claude-settings.json");
         let mcp = data.path().join("claude.json");

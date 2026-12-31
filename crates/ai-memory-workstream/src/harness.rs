@@ -3562,7 +3562,7 @@ mod tests {
     /// in `<cwd>/.crush`; outside a worktree it looks only in the cwd.
     #[test]
     fn crush_data_dir_takes_the_closest_crush_dir_in_the_worktree() {
-        let root = tempfile::tempdir().unwrap();
+        let root = ai_memory_test_support::tempdir_outside_any_checkout();
         let root = std::fs::canonicalize(root.path()).unwrap();
         let home = root.join("home");
         let repo = root.join("repo");

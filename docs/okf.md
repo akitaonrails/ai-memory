@@ -40,8 +40,8 @@ escapes the `!` so Markdown readers keep the punctuation and follow the link.
 Ordinary images such as `![map](map.png)` keep their image syntax.
 
 Backup and OKF export downloads replace their output only after the whole
-response arrives and its first bytes match the gzip signature. An interrupted
-download or a response without that signature keeps the previous archive intact.
+response arrives and the CLI checks the tar records and gzip trailer. An
+interrupted download or a gzipped HTML response leaves the previous archive intact.
 New files and replacement symlinks are private; existing regular files keep
 their permissions and still require write access. Read-only files and
 directory destinations are refused. A symlink target is never changed.

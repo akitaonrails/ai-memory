@@ -152,10 +152,6 @@ async fn start_serve_on(
 }
 
 /// Write the JSONL lines (each already a `Value`) as one transcript file.
-///
-/// Only the POSIX-gated fixtures plant transcripts, so this is unused on
-/// non-unix targets where those modules are compiled out.
-#[cfg_attr(not(unix), allow(dead_code))]
 pub fn write_jsonl(path: &Path, lines: &[Value]) {
     let mut body = String::new();
     for line in lines {

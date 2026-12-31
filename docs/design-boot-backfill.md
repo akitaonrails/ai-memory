@@ -40,8 +40,10 @@ match the full session ID and checkout. The automatic scan and `--max-sessions`
 limit still apply to the normal newest-session listing.
 Failed imports are always written to stderr (the detached worker's
 `logs/backfill.log`), including with `--quiet`. Any failed session makes the
-command exit nonzero after emitting its report; `--json` still produces the
-complete report on stdout. Other selected sessions are still attempted, and
+command exit nonzero after emitting its report. `--json` produces the
+complete report on stdout. If a pipeline stops reading the report early,
+the exit status still reflects the import result.
+Other selected sessions are still attempted, and
 the one-attempt sentinel policy is unchanged.
 
 Surfacing the count in the next session's on-start context is a possible follow-up

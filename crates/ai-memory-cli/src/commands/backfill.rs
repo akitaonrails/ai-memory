@@ -31,6 +31,7 @@
 //! backfill of before-install history do not overlap), and it runs at most once
 //! per checkout (a local sentinel).
 
+use std::ffi::OsString;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
@@ -44,7 +45,7 @@ use ai_memory_hooks::capture_policy::metadata_only_body;
 use ai_memory_hooks::payload::BACKFILL_EXTENSION;
 use ai_memory_workstream::{
     ExportedTranscriptPage, LaunchRoots, ManagedHarness, OVERSIZED_RECORD_LOSS,
-    build_launch_plan_with_env, export_transcript_delta_page, export_transcript_page,
+    build_launch_plan_with_env_lookup, export_transcript_delta_page, export_transcript_page,
     export_transcript_prompts, export_transcript_range, find_native_session, list_native_sessions,
     wait_for_transcript_flush,
 };
@@ -54,6 +55,7 @@ use super::run;
 use super::transcript_capture::{EventCapture, TranscriptCapture};
 use crate::config::Config;
 use crate::http_client::{ServerEndpoint, get_json, http_client, post_json};
+use crate::terminal::outln;
 
 /// Circuit breaker on total imported events across the whole bootstrap. Once
 /// reached, no further sessions are started; the remaining sessions are
@@ -441,8 +443,9 @@ async fn run_in(config: &Config, args: crate::cli::BackfillArgs, cwd: PathBuf) -
     }
 
     // Enumerate local sessions for this cwd across every supported harness.
+    let env = |name: &str| config.runtime_env.var_os(name);
     let (candidates, _limit_hit) =
-        collect_local_sessions(&home, &cwd, args.session.as_deref()).await;
+        collect_local_sessions(&home, &cwd, args.session.as_deref(), &env).await;
     let selected = select_sessions(candidates, args.max_sessions.max(1));
     report.selected = selected.len();
 
@@ -459,7 +462,7 @@ async fn run_in(config: &Config, args: crate::cli::BackfillArgs, cwd: PathBuf) -
             continue;
         }
         let session_dir = cached_session_dir(&mut session_dirs, session.harness, || {
-            import_session_dir(&home, &cwd, session.harness)
+            import_session_dir(&home, &cwd, session.harness, &env)
         });
         match import_one_with_session_dir(
             &endpoint,
@@ -636,9 +639,10 @@ pub(crate) async fn collect_local_sessions(
     home: &Path,
     cwd: &Path,
     only_session: Option<&str>,
+    env: &dyn Fn(&str) -> Option<OsString>,
 ) -> (Vec<SessionRef>, Vec<ManagedHarness>) {
     collect_local_sessions_with(home, cwd, only_session, |harness| {
-        relocated_session_dir(harness, home, cwd)
+        relocated_session_dir(harness, home, cwd, env)
     })
     .await
 }
@@ -773,6 +777,10 @@ fn acknowledged_items(ack: &HookBatchAck, items: &[&HookItem]) -> Result<Vec<usi
 /// every event, so retroactive text crosses the same trust boundary as live
 /// capture, and `capture` drops or strips tool events the checkout's
 /// `[capture] ignore_paths` excludes before anything is posted.
+///
+/// The session store resolves from `home` alone, never from the process
+/// environment, so a developer's `CLAUDE_CONFIG_DIR` cannot hide a fixture
+/// planted under a temporary `$HOME`.
 #[cfg(all(test, unix))]
 async fn import_one(
     endpoint: &ServerEndpoint,
@@ -783,7 +791,7 @@ async fn import_one(
     capture: &TranscriptCapture,
     session: &SessionRef,
 ) -> Result<usize> {
-    let session_dir = import_session_dir(home, cwd, session.harness);
+    let session_dir = import_session_dir(home, cwd, session.harness, &|_| None);
     import_one_with_session_dir(
         endpoint,
         workspace,
@@ -798,11 +806,26 @@ async fn import_one(
     .await
 }
 
-fn import_session_dir(home: &Path, cwd: &Path, harness: ManagedHarness) -> Option<PathBuf> {
+/// The store `backfill` imports `harness` sessions from, with `env` the
+/// environment `Config::load` captured. `repair-backfill-timestamps` reads
+/// the same store, so it finds every session this imported.
+pub(crate) fn import_session_dir(
+    home: &Path,
+    cwd: &Path,
+    harness: ManagedHarness,
+    env: &dyn Fn(&str) -> Option<OsString>,
+) -> Option<PathBuf> {
     let roots = LaunchRoots { home, cwd };
-    build_launch_plan_with_env(harness, None, Vec::new(), None, &[], Some(roots))
-        .ok()
-        .and_then(|plan| plan.session_dir)
+    build_launch_plan_with_env_lookup(
+        harness,
+        None,
+        Vec::new(),
+        None,
+        |name: &str| env(name),
+        Some(roots),
+    )
+    .ok()
+    .and_then(|plan| plan.session_dir)
 }
 
 fn cached_session_dir(
@@ -1712,14 +1735,14 @@ fn finish(
     report: &BackfillReport,
 ) -> Result<()> {
     if args.json {
-        println!("{}", serde_json::to_string_pretty(report)?);
+        outln!("{}", serde_json::to_string_pretty(report)?)?;
         return Ok(());
     }
     if args.quiet {
         return Ok(());
     }
     if report.skipped_not_admitted {
-        println!(
+        outln!(
             "{}",
             crate::localization::format(
                 i18n,
@@ -1729,11 +1752,11 @@ fn finish(
                     ("value1", report.project.to_string())
                 ]
             )
-        );
+        )?;
         return Ok(());
     }
     if report.skipped_non_empty {
-        println!(
+        outln!(
             "{}",
             crate::localization::format(
                 i18n,
@@ -1743,11 +1766,11 @@ fn finish(
                     ("value1", report.project.to_string())
                 ]
             )
-        );
+        )?;
         return Ok(());
     }
     if report.dry_run {
-        println!(
+        outln!(
             "{}",
             crate::localization::format(
                 i18n,
@@ -1758,11 +1781,11 @@ fn finish(
                     ("value2", report.project.to_string())
                 ]
             )
-        );
+        )?;
         return Ok(());
     }
     if report.imported_sessions == 0 && report.failed_sessions == 0 {
-        println!(
+        outln!(
             "{}",
             crate::localization::format(
                 i18n,
@@ -1772,7 +1795,7 @@ fn finish(
                     ("value1", report.project.to_string())
                 ]
             )
-        );
+        )?;
         return Ok(());
     }
     let mut line = format!(
@@ -1789,7 +1812,7 @@ fn finish(
         ));
     }
     line.push_str(" Opt out with AI_MEMORY_BACKFILL_ON_START=false.");
-    println!("{line}");
+    outln!("{line}")?;
     Ok(())
 }
 

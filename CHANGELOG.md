@@ -102,6 +102,65 @@ version in [`docs/changelog/`](docs/changelog/):
   an offset such as `-0300` or omitted the seconds. New writes and startup
   repair now preserve the deadline in an OKF timestamp. (#3499)
 
+- Fixed `move-session --from-project` omitting the resolved workspace from
+  the confirmation command. Running it from another checkout on the same
+  server could move sessions from the wrong workspace. (#3396)
+
+- Refused `ai-memory install-hooks --agent claude-code --scope project --apply`
+  when the checkout's `.claude/settings.local.json`, or the `.claude` directory
+  holding it, is a symlink (a Windows junction counts). The install used to
+  follow the link and rewrite the file it named. `uninstall` skips the same
+  link with a warning instead of rewriting it. The user-level
+  `~/.claude/settings.json` dotfile symlink still works as before. (#3399)
+
+- Fixed `backup` and `export-okf` replacing a usable archive with a gzipped
+  error page or a truncated tar entry. Both commands now check the tar
+  records before replacing the destination. (#3407)
+
+- Created a missing data directory owner-only when `store_hook_auth_token`
+  writes the hook credential pair (0700 on Unix, an owner-only ACL on
+  Windows), as the other private directories already are. It used to take the
+  process umask (0755 on a typical setup). The token files themselves were
+  already 0600. (#3413)
+
+- Percent-encoded the credential and pending-write IDs in the `/admin`
+  request paths the `api-key rotate|revoke` and `pending-writes
+  show|diff|approve|reject` CLI commands build. An ID containing `/`, `?`
+  or `#` could change the request path or query. (#3414)
+
+- Bounded `ai-memory run --env-file` like a `[run.profiles.*.env]` table:
+  at most 128 entries, a key of at most 256 bytes, a value of at most 64 KiB
+  and no NUL byte in either. The file used to be loaded without any limit
+  and passed straight into the child environment. A file that exceeds a
+  bound is refused before the harness starts. (#3419)
+
+- Fixed `backup-agents` archiving the same file twice when both scopes
+  found it. Running the backup from the home directory could produce
+  an archive that `restore-agents` refused there. (#3452)
+
+- Fixed `ai-memory show` listing recently active projects behind idle ones.
+  The picker now counts session starts and observations when sorting
+  projects and showing their age, even before the first wiki page. (#3453)
+
+- Fixed `ai-memory lint` panicking after the server had finished a lint
+  pass when a downstream reader closed the report pipe early. Other
+  output errors now return a regular command failure. (#3490)
+
+- Fixed `message pop`, `api-key add`/`rotate` and `user add-human`/`reset-password`
+  losing track of what the server already did when writing to stdout failed
+  for a reason other than a closed pipe, such as a full disk. `message pop`
+  now copies the claimed message to stderr and names its ID and inbox; the
+  key and password commands name the command that issues a new secret. The
+  original I/O error is kept. (#3476, #3501)
+
+- Warned at startup about a key a fallback entry does not recognise, in
+  `[[llm_fallbacks]]` or a task's `fallbacks`. A misspelt `api_key_env` used to
+  load silently and only failed once the primary was down. The warning names
+  the full path, such as `llm_fallbacks[3].api_key_evn`; the key is still
+  ignored, so existing configs keep starting. The warning about blank
+  `[sanitize] allowlist` entries now appears too: it was emitted before
+  logging started and never reached the log. (#3503)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
@@ -149,6 +208,10 @@ version in [`docs/changelog/`](docs/changelog/):
   destination now uses `%20` and keeps literal percent signs in filenames
   distinct from URL escapes. (#3489)
 
+- Fixed `backup`, `backup-agents` and `export-okf` exiting with a panic after
+  writing an archive if the reader closed stdout. An empty `backup-agents`
+  selection still signals the Docker wrapper to skip its file check. (#3478)
+
 - Refused Vertex AI credentials files whose `token_uri` points at a plain
   `http` host off loopback. The token exchange used to POST the refresh
   token, client secret or signed assertion to whatever endpoint the file named,
@@ -190,6 +253,13 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed the web UI adding a wiki path to the recipient of an email link
   written as `<dev@example.org>`. (#3500)
+
+- Preserved the server's page evidence count and the number of vectors on
+  latest page versions in `ai-memory status --json`. The CLI previously
+  reported only the vector total across all versions. (#3374)
+
+- Fixed `backfill` panicking when a pipeline stopped reading its report.
+  The exit status now reflects whether all selected sessions were imported. (#3454)
 
 - Clarified failed launch probes for projects selected by ID. The error now
   names the project ID, says whether it came from `--project-id` or the
@@ -258,6 +328,23 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed wikilink labels such as `<dev@example.org>` opening an email or
   web link instead of the wiki page in the web UI and OKF exports. (#3497)
+
+- Fixed `repair-backfill-timestamps` skipping Qwen Code sessions or
+  taking dates from a stale copy in the default store. Repair now reads
+  from the same configured directory as `backfill`, including one moved by
+  `QWEN_RUNTIME_DIR`, `QWEN_HOME` or `advanced.runtimeOutputDir`. `doctor`,
+  `backfill` and the repair also resolve relocated stores from the captured
+  environment, not the live one. (#3359, #3511)
+
+- Fixed Codex token counts when a rollout has no numeric `input_tokens`
+  in a usage record. Even a record with an output count could make the next
+  response count earlier input again or hide the last session total. (#3377)
+
+- Fixed Claude Code sessions being recorded with the model `<synthetic>` when
+  the last answer in the transcript was a notice from Claude Code itself, such
+  as an API error. The session now keeps the last model that used tokens.
+  (#3443)
+
 ## [3.8.5] - 2026-12-27
 
 ### Fixed
