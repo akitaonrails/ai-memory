@@ -1059,7 +1059,6 @@ async fn overview_handler(
     level: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
     actor: Option<axum::Extension<ai_memory_core::ActorContext>>,
-    auth: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     Path(workspace): Path<String>,
     Query(query): Query<LimitQuery>,
 ) -> Result<Response, Response> {
@@ -1102,7 +1101,7 @@ async fn overview_handler(
     // that stamps an owner, while `pending_handoff_count` in the briefing beside
     // it — which does apply the actor's filter — kept counting the same row.
     let owner_filter = owner_filter_for(actor);
-    let with_body = serves_handoff_body(&owner_filter, auth);
+    let with_body = serves_handoff_body(&owner_filter, level);
     let handoff = match state
         .reader
         .latest_open_handoff_for_workspace(workspace_id, owner_filter.clone(), caller)
@@ -1433,7 +1432,6 @@ async fn project_overview_handler(
     level: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
     actor: Option<axum::Extension<ai_memory_core::ActorContext>>,
-    auth: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     Path((workspace, project)): Path<(String, String)>,
     Query(query): Query<LimitQuery>,
 ) -> Result<Response, Response> {
@@ -1444,7 +1442,7 @@ async fn project_overview_handler(
     // Same scoping as `overview_handler`; computed once and reused for the
     // briefing below so both halves of the response agree on visibility.
     let owner_filter = owner_filter_for(actor);
-    let with_body = serves_handoff_body(&owner_filter, auth);
+    let with_body = serves_handoff_body(&owner_filter, level);
     let handoff = state
         .reader
         .latest_open_handoff(workspace_id, project_id, None, owner_filter.clone())
