@@ -4604,14 +4604,18 @@ fn resolve_jail_auth_token(config: &Config) -> Result<Option<String>> {
                 path.display()
             ));
         };
-        if let Some(auth_token) = config
-            .auth
-            .bearer_token
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            && bool::from(token.as_bytes().ct_eq(auth_token.as_bytes()))
-        {
+        // The trusted-proxy bearer lets its holder assert any operator,
+        // root included, so it is refused exactly like the root bearer.
+        let matches_server_secret = [
+            config.auth.bearer_token.as_deref(),
+            config.auth.actor_proxy_bearer_token.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .any(|secret| bool::from(token.as_bytes().ct_eq(secret.as_bytes())));
+        if matches_server_secret {
             return Err(anyhow!(
                 "[run].jail_bearer_token_file ({}) holds the same bearer as [auth]; \
                  use a separate least-privilege token (such as an aim_ API key) for --jail",
@@ -16702,6 +16706,17 @@ mod tests {
         same_secret.run.jail_bearer_token_file = Some(PathBuf::from("copy-of-root.token"));
         assert!(
             resolve_jail_auth_token(&same_secret)
+                .unwrap_err()
+                .to_string()
+                .contains("holds the same bearer as [auth]")
+        );
+
+        // Adversarial 3b: a file holding the trusted-proxy bearer is refused.
+        let mut proxy_secret = base_config();
+        proxy_secret.auth.actor_proxy_bearer_token = Some("aim_jail_least_priv".into());
+        proxy_secret.run.jail_bearer_token_file = Some(PathBuf::from("jail.token"));
+        assert!(
+            resolve_jail_auth_token(&proxy_secret)
                 .unwrap_err()
                 .to_string()
                 .contains("holds the same bearer as [auth]")
