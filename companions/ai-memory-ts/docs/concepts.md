@@ -149,8 +149,11 @@ takes no scope, and its hits carry `workspace` and `project`. Multi-project hits
 do not say which project they came from; read with an explicit scope if you
 need it.
 
-Use `asOf` with a single project to search at a historical instant. Combining
-it with `global: true` or `scopes` raises `ScopeError` before any request.
+Use `memory.query` with `asOf` and a single project to search at a historical
+instant. Combining it with `global: true` or `scopes` raises `ScopeError`.
+The HTTP methods `api.search` and `api.searchExplain` search current pages
+only. Reusing a query object with a nonblank `asOf` there raises
+`ArgumentError` before any request.
 
 Expired pages (past their `expiresAt`) and superseded versions are hidden
 unless `includeExpired` or `includeSuperseded` is set. `kind`, `tier`,

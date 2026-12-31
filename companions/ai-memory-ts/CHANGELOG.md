@@ -69,6 +69,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   change function, pointing callers to `pages.patch`. Rewriting such a page
   through `pages.write` dropped the marker and let automatic `SessionEnd`
   consolidation overwrite the edit. (#3369)
+
+- `api.search` and `api.searchExplain` now reject a nonblank `asOf` before
+  sending a request. Reusing a historical query could return current pages. (#3405)
 - `pages.update` now refuses to drop a relation name or a source-file key
   that a write cannot carry, such as `depends_on` or a `lines` range. It
   raises `ProtocolError` unless the change replaces or clears the field. (#3328)

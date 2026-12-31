@@ -33,6 +33,10 @@ version in [`docs/changelog/`](docs/changelog/):
   on agent-curated session summaries, which let automatic `SessionEnd`
   consolidation overwrite the edit. It now raises `ProtocolError` before
   calling the change function and directs callers to `pages.patch`. (#3369)
+
+- Fixed the TypeScript SDK returning current pages when a historical query
+  was reused with `api.search` or `api.searchExplain`. Both methods now
+  reject a nonblank `asOf` and direct callers to `query`. (#3405)
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.

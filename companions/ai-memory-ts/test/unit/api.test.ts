@@ -239,6 +239,22 @@ describe("api listings and search", () => {
     assert.ok(server.requests.every((r) => r.query.size === 0));
   });
 
+  it("refuses a reused historical query before either HTTP search sends it", async () => {
+    const { server, memory } = setup();
+    server.routes.set("GET /api/v1/search", () => json([]));
+    server.routes.set("POST /api/v1/search/explain", () => json({ hits: [], streams_active: [] }));
+    const historical = { query: "retry", asOf: "2020-01-01T00:00:00Z" };
+    await assert.rejects(memory.api.search(historical), ArgumentError);
+    await assert.rejects(
+      memory.api.searchExplain({ ...historical, scopes: [{ workspace: "demo", project: "app" }] }),
+      ArgumentError,
+    );
+    assert.equal(server.requests.length, 0);
+
+    const current = { ...historical, asOf: "  " };
+    assert.deepEqual(await memory.api.search(current), []);
+  });
+
   it("raises ProtocolError on invalid JSON", async () => {
     const { server, memory } = setup();
     server.routes.set("GET /api/v1/workspaces", () => text("<html>"));
