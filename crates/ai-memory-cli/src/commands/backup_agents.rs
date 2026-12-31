@@ -83,10 +83,10 @@ pub fn run(config: &Config, args: BackupAgentsArgs) -> Result<i32> {
     discovered.sort_by(|a, b| a.archive_path.cmp(&b.archive_path));
 
     if discovered.is_empty() {
-        println!(
+        crate::terminal::outln!(
             "{}",
             i18n.text("cli-backup-agents-no-ai-agent-assets-detected-for-backup")
-        );
+        )?;
         let report_empty = config
             .runtime_env
             .var_os("AI_MEMORY_WRAPPER_EMPTY_BACKUP_STATUS")
@@ -99,7 +99,7 @@ pub fn run(config: &Config, args: BackupAgentsArgs) -> Result<i32> {
     }
 
     if args.dry_run {
-        print_dry_run(i18n, &discovered);
+        print_dry_run(i18n, &discovered)?;
         return Ok(0);
     }
 
@@ -152,7 +152,7 @@ pub fn run(config: &Config, args: BackupAgentsArgs) -> Result<i32> {
     let size = fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
     info!(path = %dest.display(), bytes = size, count, "agent assets backup written");
 
-    println!(
+    crate::terminal::outln!(
         "{}",
         i18n.format(
             "cli-backup-agents-backed-up-agent-assets-to",
@@ -162,7 +162,7 @@ pub fn run(config: &Config, args: BackupAgentsArgs) -> Result<i32> {
                 ("value2", human_bytes(size).to_string())
             ]
         )
-    );
+    )?;
 
     if args.include_secrets {
         eprintln!(
@@ -172,16 +172,19 @@ pub fn run(config: &Config, args: BackupAgentsArgs) -> Result<i32> {
     Ok(0)
 }
 
-fn print_dry_run(i18n: &ai_memory_core::i18n::Localizer, discovered: &[DiscoveredAsset]) {
-    println!(
+fn print_dry_run(
+    i18n: &ai_memory_core::i18n::Localizer,
+    discovered: &[DiscoveredAsset],
+) -> Result<()> {
+    crate::terminal::outln!(
         "{}",
         i18n.format(
             "cli-backup-agents-found-assets-across-ai-agents-dry-run",
             &[("value0", format!("{}", discovered.len()))]
         )
-    );
+    )?;
     for asset in discovered {
-        println!(
+        crate::terminal::outln!(
             "  [{:?}] {:<12} {:<8} -> {}",
             asset.agent,
             asset.kind.label(),
@@ -190,8 +193,9 @@ fn print_dry_run(i18n: &ai_memory_core::i18n::Localizer, discovered: &[Discovere
                 AgentAssetScope::Project => "project",
             },
             asset.source_path.display()
-        );
+        )?;
     }
+    Ok(())
 }
 
 /// Discover agent assets based on configuration and scopes.

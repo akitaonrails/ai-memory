@@ -103,6 +103,40 @@ fn empty_agent_backup_reports_reserved_status_only_when_requested() {
     assert!(fs::read(&destination).unwrap().starts_with(&[0x1f, 0x8b]));
 }
 
+#[test]
+fn closed_report_pipe_preserves_agent_backup_status() {
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let dest = home.path().join("agents.tar.gz");
+    let backup = |dry_run| {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let mut cmd = command_with_env(home.path(), project.path());
+        cmd.args([
+            "backup-agents",
+            "--agents",
+            "claude",
+            "--scope",
+            "project",
+            "--to",
+        ])
+        .arg(&dest)
+        .env("AI_MEMORY_WRAPPER_EMPTY_BACKUP_STATUS", "1")
+        .stdout(writer);
+        if dry_run {
+            cmd.arg("--dry-run");
+        }
+        cmd.output().unwrap()
+    };
+    assert_eq!(backup(false).status.code(), Some(42));
+    fs::write(project.path().join("CLAUDE.md"), "# Test instructions").unwrap();
+    assert!(backup(true).status.success());
+    assert!(!dest.exists());
+    assert!(backup(false).status.success());
+    assert!(fs::read(dest).unwrap().starts_with(&[0x1f, 0x8b]));
+}
+
 // Sparse files keep this cheap: the selection is refused from metadata
 // before any asset is read, so the 525 MiB are never touched.
 #[cfg(unix)]

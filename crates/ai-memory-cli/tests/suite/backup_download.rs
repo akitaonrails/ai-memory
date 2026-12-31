@@ -3,7 +3,7 @@
 use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, TcpListener};
 use std::path::Path;
-use std::process::Output;
+use std::process::{Output, Stdio};
 use std::time::{Duration, Instant};
 
 use super::e2e_support::hermetic;
@@ -28,6 +28,16 @@ enum Reply {
 }
 
 fn download(home: &Path, dest: &Path, export: bool, reply: Reply) -> Output {
+    download_with_stdout(home, dest, export, reply, Stdio::piped())
+}
+
+fn download_with_stdout(
+    home: &Path,
+    dest: &Path,
+    export: bool,
+    reply: Reply,
+    stdout: Stdio,
+) -> Output {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -115,9 +125,28 @@ fn download(home: &Path, dest: &Path, export: bool, reply: Reply) -> Output {
     } else {
         command.arg("backup");
     }
-    let output = command.arg("--to").arg(dest).output().unwrap();
+    let output = command
+        .arg("--to")
+        .arg(dest)
+        .stdout(stdout)
+        .output()
+        .unwrap();
     server.join().unwrap();
     output
+}
+
+#[test]
+fn closed_report_pipe_keeps_the_download_successful() {
+    for export in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let dest = home.path().join("backup.tar.gz");
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output =
+            download_with_stdout(home.path(), &dest, export, Reply::Complete, writer.into());
+        assert_eq!(std::fs::read(dest).unwrap(), archive_body());
+        assert!(output.status.success(), "export={export}: {output:?}");
+    }
 }
 
 #[test]
