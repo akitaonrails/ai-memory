@@ -1287,7 +1287,11 @@ que toquem na área relevante.
    cognee #2840.)
 8. **`{provider, model, dim}` desnormalizados ao lado de cada embedding.**
    Avisa e ignora vetores obsoletos em divergências até que o reembedding termine.
-   (agentmemory #469.)
+   (agentmemory #469.) Uma renomeação de modelo que o provedor documenta como
+   mantendo o espaço de embeddings não é divergência: a tabela em
+   `ai-memory-llm::google` (`gemini-embedding-2-preview` -> `gemini-embedding-2`)
+   faz o `serve` regravar o rótulo dessas linhas pelo writer na partida, em vez
+   de reprocessá-las.
 9. **Verificação de processo ativo antes de operações de ciclo de vida direto no disco.** `ai-memory reset`,
    `restore`, `reindex` e `uninstall --purge-data` consultam `sysinfo`; a
    guarda de desinstalação é condicional a `--purge-data`. `backup` é um cliente HTTP leve
@@ -1331,7 +1335,7 @@ de ambiente prefixadas com `AI_MEMORY_*`; listas como `[[llm_fallbacks]]` são e
 
 ```toml
 language = "en"                    # human-facing terminal language: "en", "pt-BR",
-                                   # "es-AR" or "zh-CN"; --language overrides it. JSON,
+                                   # "es-AR", "zh-CN" or "tr"; --language overrides it. JSON,
                                    # MCP and stored content keep their format
                                    # (docs/localization.md)
 bind = "127.0.0.1:49374"
@@ -1830,6 +1834,7 @@ AI_MEMORY_RERANKER         optional `local` (alias `hs-rerank-1`), `llm`,
                            `decisions-choice`, `gemini-decisions`, or `rerank-api`; reranks
                            project/scopes query candidates
 AI_MEMORY_RERANK_LLM_FORMAT optional reply shape for reranker=llm: `indexed` (default) or `array`
+AI_MEMORY_GEMINI_DECISIONS_MODEL optional model for direct reranker=gemini-decisions (default `gemini-decision-1`)
 AI_MEMORY_RERANK_TIMEOUT_SECS optional rerank budget in seconds (default 20, minimum 1)
 AI_MEMORY_RERANK_OVERFETCH optional rerank candidates per requested hit (default 3, 1..=3)
 COPILOT_GITHUB_TOKEN       optional GitHub token for copilot
@@ -1890,6 +1895,8 @@ de tarefa (`consolidation`, `bootstrap`, `auto_improve`, `experience`, `dream`,
 `lint`, `profile`, `rerank`, `query_answer`) constrói sua própria cadeia primária (incluindo
 `headers` opcionais por tarefa, `#2553`) e de
 `fallbacks` na inicialização com as mesmas regras de validação e credenciais.
+O esforço de raciocínio de cada candidato é o seu `reasoning_effort`, senão o da
+tarefa, senão `llm_reasoning_effort`, fixado quando a cadeia é montada.
 `ai_memory_llm::LlmProviders::get(workload)` retorna essa cadeia ou, para uma tarefa
 sem tabela, a cadeia padrão compartilhada. Uma cadeia de tarefa nunca anexa as contingências
 globais nem herda o endpoint global, e uma tabela de tarefas funciona sem provedor global

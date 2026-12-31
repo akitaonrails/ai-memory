@@ -1,7 +1,7 @@
 ## Clap help. IDs follow command/argument paths, never translated command names.
 
 cli-help-root-about = { "Ponto de entrada do binário `ai-memory`." }
-cli-help-root-language-help = { "Idioma das mensagens para pessoas (en, pt-BR, es-AR ou zh-CN)" }
+cli-help-root-language-help = { "Idioma das mensagens para pessoas (en, pt-BR, es-AR, zh-CN ou tr)" }
 cli-help-root-data-dir-help = { "Substituir o diretório de dados" }
 cli-help-root-data-dir-long-help = { "Substituir o diretório de dados.\u000A\u000APor padrão, usa um caminho da plataforma em `dirs::data_local_dir()`. O carregador de configurações também respeita `AI_MEMORY_DATA_DIR`." }
 cli-help-root-config-help = { "Caminho de um arquivo de configuração explícito (padrão: `<data_dir>/config.toml`)" }
@@ -468,6 +468,12 @@ cli-help-root-purge-session-confirm-help = { "OBRIGATÓRIO para eliminar. Sem es
 cli-help-root-purge-session-confirm-long-help = { "OBRIGATÓRIO para eliminar. Sem esta flag, a CLI retorna erro — a eliminação é destrutiva e irreversível.\u000A\u000AAntes do erro, solicita ao servidor uma prévia limitada a poucos segundos, incluindo renovação de autenticação: contadores de observações, transferências, páginas, melhorias automáticas e registros colaterais que seriam removidos ou ficariam órfãos em outro projeto vêm das mesmas consultas da eliminação confirmada. A prévia é uma tentativa sem garantia e só muda o que é exibido: erros 404/403 ou inesperados mostram primeiro o erro do servidor; timeout, servidor inacessível ou versão antiga sem prévia produzem a recusa simples anterior." }
 cli-help-root-purge-session-compact-help = { "Recuperar também os bytes liberados: reconstruir índices FTS afetados e executar VACUUM após confirmar a exclusão" }
 cli-help-root-purge-session-compact-long-help = { "Recuperar também os bytes liberados: reconstruir índices FTS afetados e executar VACUUM após confirmar a exclusão.\u000A\u000ASem esta opção, a eliminação é lógica — a sessão desaparece da API e da busca, mas os bytes ficam em páginas livres do banco até sua reescrita, como em qualquer exclusão SQLite.\u000A\u000AReescreve TODO o banco e exige espaço livre próximo ao seu tamanho, podendo levar minutos em armazenamentos grandes. NÃO impede recuperação forense: histórico git da wiki e backups anteriores ainda contêm os dados." }
+cli-help-root-consolidate-backfill-about = { "Visualizar resumos heurísticos ou enfileirar sessões selecionadas para consolidação por LLM" }
+cli-help-root-consolidate-backfill-workspace-help = { "Nome do espaço de trabalho" }
+cli-help-root-consolidate-backfill-project-help = { "Nome do projeto" }
+cli-help-root-consolidate-backfill-min-observations-help = { "Número mínimo de observações retidas" }
+cli-help-root-consolidate-backfill-limit-help = { "Número máximo de sessões neste lote" }
+cli-help-root-consolidate-backfill-confirm-help = { "Enfileirar este UUID de sessão. Repita para incluir outras sessões. Omita para apenas visualizar" }
 cli-help-root-backfill-session-summaries-about = { "Prévia ou preenchimento de resumos determinísticos para sessões encerradas" }
 cli-help-root-backfill-session-summaries-ended-before-days-help = { "Seleciona sessões encerradas há mais dias que o valor informado" }
 cli-help-root-backfill-session-summaries-limit-help = { "Número máximo de sessões selecionadas em uma chamada" }

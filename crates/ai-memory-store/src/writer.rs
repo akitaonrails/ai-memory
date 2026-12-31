@@ -369,6 +369,13 @@ pub(crate) enum WriteCmd {
         ingest_key: String,
         reply: oneshot::Sender<StoreResult<bool>>,
     },
+    EnqueueHeuristic {
+        ws: WorkspaceId,
+        project: ProjectId,
+        min_observations: u32,
+        only: Vec<SessionId>,
+        reply: oneshot::Sender<StoreResult<Vec<SessionId>>>,
+    },
     EnqueueSessionConsolidation {
         workspace_id: WorkspaceId,
         project_id: ProjectId,
@@ -622,6 +629,13 @@ pub(crate) enum WriteCmd {
         project_id: Option<ProjectId>,
         provider: String,
         model: String,
+        dim: u32,
+        reply: oneshot::Sender<StoreResult<u64>>,
+    },
+    RelabelEmbeddingModel {
+        provider: String,
+        from_models: Vec<String>,
+        to_model: String,
         dim: u32,
         reply: oneshot::Sender<StoreResult<u64>>,
     },
@@ -2463,6 +2477,29 @@ impl WriterHandle {
         self.recv(rx).await?
     }
 
+    /// Recheck up to 100 explicitly confirmed IDs and queue eligible summaries atomically.
+    ///
+    /// # Errors
+    /// Propagates actor and database errors.
+    pub async fn enqueue_heuristic(
+        &self,
+        ws: WorkspaceId,
+        project: ProjectId,
+        min_observations: u32,
+        only: Vec<SessionId>,
+    ) -> StoreResult<Vec<SessionId>> {
+        let (reply, rx) = oneshot::channel();
+        self.send(WriteCmd::EnqueueHeuristic {
+            ws,
+            project,
+            min_observations,
+            only,
+            reply,
+        })
+        .await?;
+        self.recv(rx).await?
+    }
+
     /// Persist one opt-in SessionEnd consolidation job for the current
     /// observation generation. Duplicate generations are idempotent.
     pub async fn enqueue_session_consolidation(
@@ -3033,6 +3070,35 @@ impl WriterHandle {
             project_id,
             provider,
             model,
+            dim,
+            reply: tx,
+        })
+        .await?;
+        self.recv(rx).await?
+    }
+
+    /// Relabel every stored body and abstract vector from `from_models` to
+    /// `to_model` for one provider and dimension, in one transaction, without
+    /// touching the vectors. Returns the rows relabeled.
+    ///
+    /// Used at server start when the provider documents an embedding model
+    /// rename that keeps the embedding space (`gemini-embedding-2-preview` ->
+    /// `gemini-embedding-2`), so the corpus is not re-embedded for a label.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::WriterClosed`] or propagates SQL errors.
+    pub async fn relabel_embedding_model(
+        &self,
+        provider: String,
+        from_models: Vec<String>,
+        to_model: String,
+        dim: u32,
+    ) -> StoreResult<u64> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::RelabelEmbeddingModel {
+            provider,
+            from_models,
+            to_model,
             dim,
             reply: tx,
         })
@@ -6036,6 +6102,22 @@ fn worker_loop(
                 );
                 send_or_warn(reply, result, "complete_observation_ingest_if_claimed");
             }
+            WriteCmd::EnqueueHeuristic {
+                ws,
+                project,
+                min_observations,
+                only,
+                reply,
+            } => {
+                let result = crate::session_consolidation::enqueue_heuristic(
+                    &mut conn,
+                    ws,
+                    project,
+                    min_observations,
+                    &only,
+                );
+                send_or_warn(reply, result, "enqueue_heuristic");
+            }
             WriteCmd::EnqueueSessionConsolidation {
                 workspace_id,
                 project_id,
@@ -6486,6 +6568,22 @@ fn worker_loop(
                     dim,
                 );
                 send_or_warn(reply, result, "delete_stale_page_embeddings");
+            }
+            WriteCmd::RelabelEmbeddingModel {
+                provider,
+                from_models,
+                to_model,
+                dim,
+                reply,
+            } => {
+                let result = ops::relabel_embedding_model(
+                    &mut conn,
+                    &provider,
+                    &from_models,
+                    &to_model,
+                    dim,
+                );
+                send_or_warn(reply, result, "relabel_embedding_model");
             }
             WriteCmd::PurgeProject {
                 workspace_id,

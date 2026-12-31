@@ -75,6 +75,84 @@ enum EnqueueEligibility {
     AnySession,
 }
 
+/// Read the latest rule-based page that the session end actually recorded.
+/// A newer edit breaks the page-id join even if it kept the original footer.
+/// A resumed session keeps its end time, so also check the capture watermark.
+pub(crate) fn heuristic_candidates(
+    conn: &Connection,
+    ws: WorkspaceId,
+    project: ProjectId,
+    min_observations: u32,
+    limit: u32,
+    only: &[SessionId],
+) -> StoreResult<Vec<SessionId>> {
+    // On the writer, seek the confirmed primary keys instead of walking the
+    // entire project while holding the write lock.
+    let selection = if only.is_empty() {
+        ""
+    } else {
+        "AND s.id IN (SELECT unhex(replace(value, '-', '')) FROM json_each(?5))"
+    };
+    let sql = format!(
+        "SELECT s.id FROM sessions s
+         JOIN pages p ON p.id = s.summary_page_id AND p.is_latest = 1
+           AND p.workspace_id = s.workspace_id AND p.project_id = s.project_id
+         WHERE s.workspace_id = ?1 AND s.project_id = ?2 AND s.ended_at IS NOT NULL
+           AND s.ended_observation_count >= ?3
+           AND (p.expires_at IS NULL OR p.expires_at > ?4)
+           AND p.tier = 'episodic' AND p.pinned = 0
+           AND json_extract(p.frontmatter_json, '$.consolidated_by') IS NULL
+           AND p.path = 'sessions/' || json_extract(p.frontmatter_json, '$.session_id') || '.md'
+           AND replace(json_extract(p.frontmatter_json, '$.session_id'), '-', '') = lower(hex(s.id))
+           AND coalesce(json_extract(p.frontmatter_json, '$.consolidated'), 0) = 0
+           AND rtrim(p.body, char(10) || char(13) || ' ') GLOB '*_Synthesised by ai-memory (M3, no-LLM heuristic)._'
+           {selection}
+           AND NOT EXISTS (SELECT 1 FROM session_consolidation_jobs WHERE session_id = s.id)
+           AND NOT EXISTS (SELECT 1 FROM purged_sessions WHERE session_id = s.id)
+           AND NOT EXISTS (SELECT 1 FROM observations WHERE session_id = s.id
+                           AND (workspace_id != s.workspace_id OR project_id != s.project_id))
+           AND (SELECT count(*) FROM observations WHERE session_id = s.id) = s.ended_observation_count
+           AND EXISTS (SELECT 1 FROM observations WHERE session_id = s.id AND {substantive})
+         ORDER BY s.ended_at, s.id LIMIT ?6",
+        substantive = crate::reader::SUBSTANTIVE_OBSERVATION_KIND_SQL,
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(params![
+        ws.as_bytes(),
+        project.as_bytes(),
+        min_observations,
+        Timestamp::now().as_microsecond(),
+        serde_json::to_string(only)?,
+        limit
+    ])?;
+    let mut ids = Vec::new();
+    while let Some(row) = rows.next()? {
+        ids.push(parse_session_id(&row.get::<_, Vec<u8>>(0)?)?);
+    }
+    Ok(ids)
+}
+
+pub(crate) fn enqueue_heuristic(
+    conn: &mut Connection,
+    ws: WorkspaceId,
+    project: ProjectId,
+    min_observations: u32,
+    only: &[SessionId],
+) -> StoreResult<Vec<SessionId>> {
+    if only.is_empty() || only.len() > 100 {
+        return Ok(Vec::new());
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut queued = Vec::new();
+    for id in heuristic_candidates(&tx, ws, project, min_observations, 100, only)? {
+        if enqueue_in_tx(&tx, ws, project, id)? {
+            queued.push(id);
+        }
+    }
+    tx.commit()?;
+    Ok(queued)
+}
+
 /// Enqueue the current observation generation for an ended session.
 ///
 /// Returns `true` only when a new generation was inserted. A duplicate end,

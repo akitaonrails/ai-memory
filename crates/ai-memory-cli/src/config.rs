@@ -284,6 +284,10 @@ pub struct FallbackProfile {
     /// that only work with a per-account header, such as Anthropic's
     /// `anthropic-workspace-id`, where one global value cannot fit two keys.
     pub headers: Vec<String>,
+    /// Reasoning effort for this candidate only, same values as
+    /// `llm_reasoning_effort`. Unset takes the chain's value: the task's
+    /// `reasoning_effort` for a task fallback, else `llm_reasoning_effort`.
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 /// Formats `Name: Value` / `Name=Value` header entries for `Debug` without
@@ -320,6 +324,7 @@ impl std::fmt::Debug for FallbackProfile {
             .field("base_url", &self.base_url)
             .field("api_key_env", &self.api_key_env)
             .field("headers", &RedactedHeaders(&self.headers))
+            .field("reasoning_effort", &self.reasoning_effort)
             .finish()
     }
 }
@@ -373,6 +378,10 @@ pub struct TaskLlmSettings {
     /// Extra headers for this task's primary, layered over `llm_headers`
     /// the same way as [`FallbackProfile::headers`].
     pub headers: Vec<String>,
+    /// Reasoning effort for this task's primary and fallbacks, replacing
+    /// `llm_reasoning_effort`, which applies when this is unset. A fallback's
+    /// own [`FallbackProfile::reasoning_effort`] still wins for that fallback.
+    pub reasoning_effort: Option<ReasoningEffort>,
     pub fallbacks: Vec<FallbackProfile>,
 }
 
@@ -384,6 +393,7 @@ impl std::fmt::Debug for TaskLlmSettings {
             .field("base_url", &self.base_url)
             .field("api_key_env", &self.api_key_env)
             .field("headers", &RedactedHeaders(&self.headers))
+            .field("reasoning_effort", &self.reasoning_effort)
             .field("fallbacks", &self.fallbacks)
             .finish()
     }
@@ -585,7 +595,8 @@ pub struct Config {
     /// native request field (OpenAI `reasoning_effort`, OpenRouter
     /// `reasoning`, xAI Grok `reasoning_effort`, Anthropic
     /// `output_config.effort`, Codex `reasoning.effort`, Gemini / Vertex
-    /// `generationConfig.thinkingConfig`).
+    /// `generationConfig.thinkingConfig`). An `[llm.<task>]` profile or a
+    /// fallback entry can replace it with its own `reasoning_effort`.
     pub llm_reasoning_effort: Option<ReasoningEffort>,
     /// Optional temperature pinned on every LLM chat request, replacing the
     /// value each workload picks (consolidation and bootstrap use `0.2`, the
@@ -770,12 +781,21 @@ pub struct Config {
     /// warning, under any other reranker. Set with
     /// `AI_MEMORY_RERANK_LLM_FORMAT`.
     pub rerank_llm_format: ai_memory_llm::LlmRerankFormat,
+    /// Model the direct `reranker = "gemini-decisions"` path sends to Google
+    /// (for example `gemini-decision-2`). Unset keeps
+    /// `ai_memory_llm::GEMINI_DECISIONS_DEFAULT_MODEL` (`gemini-decision-1`).
+    /// With `[rerank_endpoint]`, `rerank_endpoint.model` is sent instead and
+    /// this key is ignored with a startup warning, as it is under any other
+    /// reranker. Validated at load. Set with
+    /// `AI_MEMORY_GEMINI_DECISIONS_MODEL`.
+    pub gemini_decisions_model: Option<String>,
     /// Opt-in post-RRF reranker for `memory_query`.
     /// `llm` uses the configured generative provider; `decisions-choice` uses
     /// OpenAI Decisions with OPENAI_API_KEY and an explicit llm_model, or the
     /// gateway named by `[rerank_endpoint]`; `gemini-decisions` uses Google's
-    /// Gemini Decisions API (`gemini-decision-1`) with GEMINI_API_KEY or
-    /// GOOGLE_API_KEY, or the gateway named by `[rerank_endpoint]`;
+    /// Gemini Decisions API (`gemini-decision-1`, or `gemini_decisions_model`)
+    /// with GEMINI_API_KEY or GOOGLE_API_KEY, or the gateway named by
+    /// `[rerank_endpoint]`;
     /// `rerank-api` posts to the `/rerank` endpoint `[rerank_endpoint]` names;
     /// `local` (alias `hs-rerank-1`) runs the pinned
     /// `hindsight-ai/hs-rerank-1` cross-encoder in process with no API key or
@@ -1683,15 +1703,22 @@ fn configured_bearer_token_file(auth: &AuthSettings) -> Option<&Path> {
         .filter(|path| !path.as_os_str().is_empty())
 }
 
-/// Resolve a `[auth].bearer_token_file` path against the data dir and make
-/// the token it holds the bearer, as a file-sourced token.
-fn load_bearer_token_file(auth: &mut AuthSettings, raw: &Path, data_dir: &Path) {
+/// Resolve a configured token-file path against `data_dir` and read its
+/// trimmed, BOM-stripped secret if present and non-blank.
+pub(crate) fn read_token_file(raw: &Path, data_dir: &Path) -> (PathBuf, Option<String>) {
     let path = if raw.is_absolute() {
         raw.to_path_buf()
     } else {
         data_dir.join(raw)
     };
     let token = read_trimmed_secret(&path);
+    (path, token)
+}
+
+/// Resolve a `[auth].bearer_token_file` path against the data dir and make
+/// the token it holds the bearer, as a file-sourced token.
+fn load_bearer_token_file(auth: &mut AuthSettings, raw: &Path, data_dir: &Path) {
+    let (path, token) = read_token_file(raw, data_dir);
     auth.token_file = Some(ResolvedTokenFile {
         path,
         loaded: token.is_some(),
@@ -2035,6 +2062,7 @@ impl Default for Config {
             admission_webhooks: Vec::new(),
             rerank_endpoint: RerankEndpointSettings::default(),
             rerank_llm_format: ai_memory_llm::LlmRerankFormat::default(),
+            gemini_decisions_model: None,
             runtime_env: RuntimeEnv::default(),
         }
     }
@@ -2064,6 +2092,17 @@ pub struct RunSettings {
     /// 200 ms (#3347). `AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES` overrides it.
     /// At most [`MAX_LAUNCH_PROBE_RETRIES`].
     pub launch_probe_retries: u32,
+    /// File holding a least-privilege bearer token (such as an `aim_` API key)
+    /// to pass as `AI_MEMORY_AUTH_TOKEN` when `ai-memory run` re-execs inside
+    /// `ai-jail`. A relative path resolves against the data dir, matching
+    /// `[auth].bearer_token_file`.
+    ///
+    /// Read only on the jailed re-exec path (never by `serve` or persistent
+    /// wiring). `AI_MEMORY_AUTH_TOKEN` in the environment always wins, and
+    /// `AI_MEMORY_SERVER_URL` from the environment disables it because the
+    /// file's token was not issued for that server. Refused if it points to
+    /// `[auth].bearer_token_file` or holds the same secret as `[auth]`.
+    pub jail_bearer_token_file: Option<PathBuf>,
 }
 
 /// The default launch probe deadline: short, so a launch whose server is down
@@ -2085,6 +2124,14 @@ impl RunSettings {
     pub fn launch_probe_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_millis(self.launch_probe_timeout_ms)
     }
+
+    /// `[run].jail_bearer_token_file`, unless unset or empty.
+    #[must_use]
+    pub(crate) fn configured_jail_bearer_token_file(&self) -> Option<&Path> {
+        self.jail_bearer_token_file
+            .as_deref()
+            .filter(|path| !path.as_os_str().is_empty())
+    }
 }
 
 impl Default for RunSettings {
@@ -2095,6 +2142,7 @@ impl Default for RunSettings {
             require_server: false,
             launch_probe_timeout_ms: DEFAULT_LAUNCH_PROBE_TIMEOUT_MS,
             launch_probe_retries: 0,
+            jail_bearer_token_file: None,
         }
     }
 }
@@ -2981,6 +3029,10 @@ pub struct FtsSettings {
     /// that happens to contain them (issue #953). Configuring this list does
     /// not retroactively fix anything by itself — an install has to opt in.
     pub stopwords: Option<Vec<String>>,
+    /// Expand Turkish dotless-i / dotted-i variants (`ı` ↔ `i`) in bare
+    /// natural-language FTS queries (`ai_memory_store::fts_query::prepare_fts5_query`).
+    /// Default: `false`. Env equivalent: `AI_MEMORY_SEARCH__FTS__TURKISH_FOLD`.
+    pub turkish_fold: bool,
 }
 
 impl FtsSettings {
@@ -2989,10 +3041,11 @@ impl FtsSettings {
     /// length bounds) — this method does not re-validate.
     #[must_use]
     pub fn stopwords(&self) -> ai_memory_store::FtsStopwords {
-        match &self.stopwords {
+        let base = match &self.stopwords {
             None => ai_memory_store::FtsStopwords::default(),
             Some(words) => ai_memory_store::FtsStopwords::new(words),
-        }
+        };
+        base.with_turkish_fold(self.turkish_fold)
     }
 
     /// Validate and normalize `stopwords` in place: trims each entry's ends
@@ -3200,7 +3253,8 @@ pub enum RerankerBackend {
     Llm,
     /// Compare candidates with one direct OpenAI Decisions Choice request.
     DecisionsChoice,
-    /// Score candidates with one direct Gemini Decisions (`gemini-decision-1`) request.
+    /// Score candidates with one direct Gemini Decisions request
+    /// (`gemini-decision-1`, or `gemini_decisions_model`).
     GeminiDecisions,
     /// Score candidates with one request to the `[rerank_endpoint]` API.
     RerankApi,
@@ -3312,6 +3366,12 @@ impl Config {
                 .ok()
                 .as_deref(),
         );
+        if let Some(raw) = runtime_env.var_os("AI_MEMORY_SEARCH__FTS__TURKISH_FOLD") {
+            config.search.fts.turkish_fold = raw
+                .to_str()
+                .and_then(|value| value.trim().parse().ok())
+                .context("AI_MEMORY_SEARCH__FTS__TURKISH_FOLD must be true or false")?;
+        }
         apply_hook_spool_max_attempts_env(&mut config, runtime_env.hook_spool_max_attempts());
         apply_antigravity_transcript_roots_env(
             &mut config,
@@ -3828,6 +3888,8 @@ impl Config {
                  set AI_MEMORY_RERANK_CANDIDATE_CHARS alongside AI_MEMORY_RERANK_CANDIDATE_WINDOW"
             );
         }
+        config.gemini_decisions_model =
+            validate_gemini_decisions_model(config.gemini_decisions_model.take())?;
         // Parsed (and discarded) here so a malformed header list is rejected
         // at startup rather than on the first consolidation pass. The typed
         // value is rebuilt by `llm_provider_config`: `ExtraHeaders` is not
@@ -3854,8 +3916,12 @@ impl Config {
         // `require_llm_fallback_credentials` at `serve` startup and by
         // `llm_provider_chain`, so the server still fails closed.
         let mut unresolved = Vec::new();
-        config.llm_fallback_configs =
-            config.resolve_fallbacks("llm_fallbacks", &config.llm_fallbacks, &mut unresolved)?;
+        config.llm_fallback_configs = config.resolve_fallbacks(
+            "llm_fallbacks",
+            &config.llm_fallbacks,
+            config.llm_reasoning_effort,
+            &mut unresolved,
+        )?;
         let mut tasks = BTreeMap::new();
         for (name, task) in &config.llm {
             if LlmWorkload::from_config_key(name).is_none() {
@@ -3897,9 +3963,14 @@ impl Config {
             primary.extra_headers = config
                 .profile_extra_headers(&path, &task.headers)
                 .with_context(|| format!("validating LLM task profile {path}"))?;
+            // One effort for the whole task chain, so a fallback that takes
+            // over does not think harder (or less) than the task asked for.
+            let task_effort = task.reasoning_effort.or(config.llm_reasoning_effort);
+            primary.reasoning_effort = task_effort;
             let fallbacks = config.resolve_fallbacks(
                 &format!("{path}.fallbacks"),
                 &task.fallbacks,
+                task_effort,
                 &mut unresolved,
             )?;
             tasks.insert(name.clone(), ResolvedTaskLlm { primary, fallbacks });
@@ -4038,10 +4109,13 @@ impl Config {
         Some(SecretString::from(UNRESOLVED_FALLBACK_KEY))
     }
 
+    /// `chain_effort` is the reasoning effort of the chain these profiles
+    /// belong to; a profile's own `reasoning_effort` replaces it.
     fn resolve_fallbacks(
         &self,
         path: &str,
         profiles: &[FallbackProfile],
+        chain_effort: Option<ReasoningEffort>,
         unresolved: &mut Vec<String>,
     ) -> Result<Vec<ProviderConfig>> {
         let mut configs = Vec::with_capacity(profiles.len());
@@ -4050,7 +4124,7 @@ impl Config {
             let before = unresolved.len();
             let key = self.resolve_profile_key(&item, profile.api_key_env.as_deref(), unresolved);
             let cfg = self
-                .fallback_provider_config_named(&item, profile, key)
+                .fallback_provider_config_named(&item, profile, key, chain_effort)
                 .with_context(|| format!("validating LLM fallback profile {item}"))?;
             build_provider(cfg.clone())
                 .with_context(|| format!("building LLM fallback provider {item}"))?;
@@ -4085,6 +4159,7 @@ impl Config {
             &format!("llm_fallbacks[{index}]"),
             profile,
             resolved_key,
+            self.llm_reasoning_effort,
         )
     }
 
@@ -4093,6 +4168,7 @@ impl Config {
         path: &str,
         profile: &FallbackProfile,
         resolved_key: Option<SecretString>,
+        chain_effort: Option<ReasoningEffort>,
     ) -> LlmResult<ProviderConfig> {
         let provider_raw = non_empty(Some(profile.provider.as_str()))
             .ok_or_else(|| LlmError::NotConfigured(format!("{path}.provider must not be empty")))?;
@@ -4131,6 +4207,7 @@ impl Config {
             non_empty(profile.base_url.as_deref()).map(str::to_string),
         )?;
         config.extra_headers = self.profile_extra_headers(path, &profile.headers)?;
+        config.reasoning_effort = profile.reasoning_effort.or(chain_effort);
         Ok(config)
     }
 
@@ -5288,6 +5365,37 @@ fn non_empty(s: Option<&str>) -> Option<&str> {
     s.map(str::trim).filter(|s| !s.is_empty())
 }
 
+/// Trim `gemini_decisions_model` and refuse a value Google could never serve.
+///
+/// The model travels as the JSON `model` field of `POST /v1beta/decisions`
+/// (<https://aistudio.google.com/docs/decisions-api>), so serde escaping
+/// already keeps any value from breaking the body or the fixed URL. What is
+/// left is a value that would fail every rerank with a 400 while the stage
+/// quietly keeps local order: blank, longer than the reranker accepts, or
+/// with characters no Gemini model code uses (spaces, slashes, control
+/// characters that would also reach startup logs).
+fn validate_gemini_decisions_model(model: Option<String>) -> Result<Option<String>> {
+    let Some(raw) = model else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    let well_formed = !trimmed.is_empty()
+        && trimmed.len() <= ai_memory_llm::GEMINI_DECISIONS_MAX_MODEL_BYTES
+        && trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'));
+    if !well_formed {
+        anyhow::bail!(
+            "gemini_decisions_model must be a Gemini Decisions model ID such as \
+             `gemini-decision-2`: 1 to {} ASCII letters, digits, '.', '-' or '_' (got {:?}); \
+             AI_MEMORY_GEMINI_DECISIONS_MODEL sets the model of the direct gemini-decisions reranker",
+            ai_memory_llm::GEMINI_DECISIONS_MAX_MODEL_BYTES,
+            raw
+        );
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
 /// `<data_dir>/auth-token` — the raw bearer, `0600`.
 #[must_use]
 pub fn hook_auth_token_path_in(data_dir: &Path) -> PathBuf {
@@ -5770,6 +5878,7 @@ mod tests {
                 "X-Tenant=tenant_eq_secret".into(),
                 "bare-pasted-token-secret".into(),
             ],
+            reasoning_effort: None,
         };
         let task = TaskLlmSettings {
             provider: "anthropic".into(),
@@ -5777,6 +5886,7 @@ mod tests {
             base_url: None,
             api_key_env: Some("TASK_ANTHROPIC_KEY".into()),
             headers: vec!["anthropic-workspace-id: wrkspc_TASK_SECRET".into()],
+            reasoning_effort: None,
             fallbacks: vec![fallback.clone()],
         };
 
@@ -6912,10 +7022,51 @@ mod tests {
     fn absent_search_fts_defaults_to_builtin_english_list() {
         let cfg = Config::default();
         assert_eq!(cfg.search.fts.stopwords, None);
+        assert!(!cfg.search.fts.turkish_fold);
         assert_eq!(
             cfg.search.fts.stopwords(),
             ai_memory_store::FtsStopwords::default()
         );
+    }
+
+    /// The Turkish example in docs/examples must stay a config that loads.
+    #[test]
+    fn the_turkish_example_config_loads() {
+        const EXAMPLE: &str = include_str!("../../../docs/examples/turkish/config.tr.toml");
+        let cfg = load_with_toml(EXAMPLE).expect("docs/examples/turkish/config.tr.toml must load");
+        assert_eq!(cfg.language, ai_memory_core::i18n::Language::Turkish);
+        assert!(cfg.search.fts.turkish_fold);
+        assert!(cfg.search.fts.stopwords().turkish_fold());
+    }
+
+    #[test]
+    fn search_fts_turkish_fold_parses_from_toml_and_env() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, "[search.fts]\nturkish_fold = true\n").unwrap();
+        let cfg = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+        assert!(cfg.search.fts.turkish_fold);
+        assert!(cfg.search.fts.stopwords().turkish_fold());
+
+        std::fs::write(&config_path, "").unwrap();
+        let env_cfg = Config::load_with_runtime_env(
+            Some(&config_path),
+            Some(tmp.path().to_path_buf()),
+            RuntimeEnv {
+                process_env: CapturedProcessEnv(
+                    [(
+                        std::ffi::OsString::from("AI_MEMORY_SEARCH__FTS__TURKISH_FOLD"),
+                        std::ffi::OsString::from("true"),
+                    )]
+                    .into_iter()
+                    .collect(),
+                ),
+                ..RuntimeEnv::default()
+            },
+        )
+        .unwrap();
+        assert!(env_cfg.search.fts.turkish_fold);
+        assert!(env_cfg.search.fts.stopwords().turkish_fold());
     }
 
     /// An explicit empty list parses to `Some(vec![])`, which resolves to
@@ -7370,6 +7521,71 @@ mod tests {
     }
 
     #[test]
+    fn run_jail_bearer_token_file_loads_without_affecting_auth_or_persistent_wiring() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("root.token"), "root-secret\n").unwrap();
+        std::fs::write(tmp.path().join("jail.token"), "\u{feff}aim_jail_secret\r\n").unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[auth]\nbearer_token_file = \"root.token\"\n\n[run]\njail_bearer_token_file = \"jail.token\"\n",
+        )
+        .unwrap();
+        let config = Config::load_with_runtime_env(
+            Some(&config_path),
+            Some(tmp.path().to_path_buf()),
+            RuntimeEnv::default(),
+        )
+        .expect("[run].jail_bearer_token_file must be accepted by Config::load");
+        // `[auth]` and `for_persistent_wiring()` keep the `[auth]` bearer untouched.
+        assert_eq!(config.auth.bearer_token.as_deref(), Some("root-secret"));
+        assert_eq!(
+            config.run.configured_jail_bearer_token_file(),
+            Some(Path::new("jail.token"))
+        );
+        let (resolved_path, token) = read_token_file(
+            config.run.configured_jail_bearer_token_file().unwrap(),
+            &config.data_dir,
+        );
+        assert_eq!(resolved_path, config.data_dir.join("jail.token"));
+        assert_eq!(token.as_deref(), Some("aim_jail_secret"));
+        let wiring = config.for_persistent_wiring();
+        assert_eq!(wiring.auth.bearer_token.as_deref(), Some("root-secret"));
+
+        // Absolute path works as-is and empty string counts as unset.
+        let abs = tmp.path().join("jail.token");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[run]\njail_bearer_token_file = {}\n",
+                toml_edit::Value::from(abs.to_string_lossy().as_ref())
+            ),
+        )
+        .unwrap();
+        let abs_cfg = Config::load_with_runtime_env(
+            Some(&config_path),
+            Some(tmp.path().to_path_buf()),
+            RuntimeEnv::default(),
+        )
+        .unwrap();
+        let (abs_resolved, abs_tok) = read_token_file(
+            abs_cfg.run.configured_jail_bearer_token_file().unwrap(),
+            &abs_cfg.data_dir,
+        );
+        assert_eq!(abs_resolved, abs);
+        assert_eq!(abs_tok.as_deref(), Some("aim_jail_secret"));
+
+        std::fs::write(&config_path, "[run]\njail_bearer_token_file = \"\"\n").unwrap();
+        let blank_cfg = Config::load_with_runtime_env(
+            Some(&config_path),
+            Some(tmp.path().to_path_buf()),
+            RuntimeEnv::default(),
+        )
+        .unwrap();
+        assert_eq!(blank_cfg.run.configured_jail_bearer_token_file(), None);
+    }
+
+    #[test]
     fn run_require_server_config_and_runtime_env() {
         let tmp = TempDir::new().unwrap();
         let config_path = tmp.path().join("config.toml");
@@ -7597,6 +7813,7 @@ mod tests {
             search: SearchSettings {
                 fts: FtsSettings {
                     stopwords: Some(vec!["de".to_string()]),
+                    ..FtsSettings::default()
                 },
             },
             ..Config::default()
@@ -7641,6 +7858,7 @@ mod tests {
         assert!(FtsSettings::default().validate().is_ok());
         let mut empty = FtsSettings {
             stopwords: Some(Vec::new()),
+            ..FtsSettings::default()
         };
         assert!(empty.validate().is_ok());
     }
@@ -7651,6 +7869,7 @@ mod tests {
     fn fts_settings_validate_trims_entry_ends_without_rejecting() {
         let mut fts = FtsSettings {
             stopwords: Some(vec![" de".to_string(), "que ".to_string()]),
+            ..FtsSettings::default()
         };
         fts.validate().unwrap();
         assert_eq!(
@@ -7666,6 +7885,7 @@ mod tests {
     fn fts_settings_validate_rejects_internal_whitespace_entry() {
         let mut fts = FtsSettings {
             stopwords: Some(vec!["de la".to_string()]),
+            ..FtsSettings::default()
         };
         let err = fts.validate().unwrap_err();
         assert!(err.contains("internal whitespace"), "{err}");
@@ -7675,6 +7895,7 @@ mod tests {
     fn fts_settings_validate_rejects_blank_entry() {
         let mut fts = FtsSettings {
             stopwords: Some(vec!["  ".to_string()]),
+            ..FtsSettings::default()
         };
         let err = fts.validate().unwrap_err();
         assert!(err.contains("empty or whitespace-only"), "{err}");
@@ -7684,6 +7905,7 @@ mod tests {
     fn fts_settings_validate_rejects_oversized_entry() {
         let mut fts = FtsSettings {
             stopwords: Some(vec!["a".repeat(MAX_FTS_STOPWORD_LEN + 1)]),
+            ..FtsSettings::default()
         };
         let err = fts.validate().unwrap_err();
         assert!(err.contains("character limit"), "{err}");
@@ -7697,6 +7919,7 @@ mod tests {
                     .map(|i| format!("w{i}"))
                     .collect(),
             ),
+            ..FtsSettings::default()
         };
         let err = fts.validate().unwrap_err();
         assert!(err.contains("at most"), "{err}");
@@ -8697,6 +8920,106 @@ input_token_safety_margin = {margin}
             format!("{error:#}").contains("rerank_llm_format"),
             "unexpected error: {error:#}"
         );
+    }
+
+    /// `gemini_decisions_model` has no default of its own (unset keeps the
+    /// built-in `gemini-decision-1`), loads trimmed, and refuses at startup
+    /// any value Google could never serve, naming the key and the value.
+    #[test]
+    fn load_validates_the_gemini_decisions_model() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        let load = |toml: &str| {
+            std::fs::write(&config_path, toml).unwrap();
+            Config::load(Some(&config_path), Some(tmp.path().to_path_buf()))
+        };
+        assert_eq!(load("").unwrap().gemini_decisions_model, None);
+        for (raw, expected) in [
+            ("gemini-decision-2", "gemini-decision-2"),
+            ("  gemini-decision-2  ", "gemini-decision-2"),
+            ("gemini-decision-1", "gemini-decision-1"),
+            ("gemini_decision.3-preview", "gemini_decision.3-preview"),
+        ] {
+            let cfg = load(&format!("gemini_decisions_model = {raw:?}\n")).unwrap();
+            assert_eq!(cfg.gemini_decisions_model.as_deref(), Some(expected));
+        }
+        let longest = "m".repeat(ai_memory_llm::GEMINI_DECISIONS_MAX_MODEL_BYTES);
+        let cfg = load(&format!("gemini_decisions_model = {longest:?}\n")).unwrap();
+        assert_eq!(
+            cfg.gemini_decisions_model.as_deref(),
+            Some(longest.as_str())
+        );
+
+        let too_long = "m".repeat(ai_memory_llm::GEMINI_DECISIONS_MAX_MODEL_BYTES + 1);
+        for bad in [
+            "",
+            "   ",
+            "gemini decision 2",
+            "models/gemini-decision-2",
+            "gemini-decision-2?alt=sse",
+            "gemini-decision-2\"}",
+            "gemini-decision-2\u{1b}[31m",
+            "gemini-decisión-2",
+            too_long.as_str(),
+        ] {
+            // A TOML basic string, so control characters arrive as written.
+            let quoted = toml_edit::Value::from(bad).to_string();
+            let error = load(&format!("gemini_decisions_model = {quoted}\n"))
+                .expect_err("a malformed Gemini Decisions model must fail closed");
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("gemini_decisions_model must be a Gemini Decisions model ID")
+                    && message.contains(&format!("(got {bad:?})"))
+                    && message.contains("AI_MEMORY_GEMINI_DECISIONS_MODEL"),
+                "{bad:?}: {message}"
+            );
+        }
+    }
+
+    /// `AI_MEMORY_GEMINI_DECISIONS_MODEL` reaches the field through the real
+    /// figment `Env` provider (a child process, so the runner's environment
+    /// is never mutated), overrides the file, and is validated the same way.
+    #[test]
+    fn gemini_decisions_model_env_overrides_the_file_and_is_validated() {
+        const CHILD: &str = "TEST_GEMINI_DECISIONS_MODEL_CHILD";
+        const KEY: &str = "AI_MEMORY_GEMINI_DECISIONS_MODEL";
+        if std::env::var_os(CHILD).is_some() {
+            match load_with_toml("gemini_decisions_model = \"gemini-decision-1\"\n") {
+                Ok(cfg) => println!(
+                    "gdm-env-ok={}",
+                    cfg.gemini_decisions_model.unwrap_or_default()
+                ),
+                Err(error) => {
+                    let message = format!("{error:#}");
+                    assert!(message.contains("gemini_decisions_model"), "{message}");
+                    println!("gdm-env-refused");
+                }
+            }
+            return;
+        }
+        for (raw, expected) in [
+            ("gemini-decision-2", "gdm-env-ok=gemini-decision-2"),
+            ("gemini decision 2", "gdm-env-refused"),
+            ("", "gdm-env-refused"),
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "config::tests::gemini_decisions_model_env_overrides_the_file_and_is_validated",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env(KEY, raw)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains(expected),
+                "{raw:?} must print {expected}:\nstdout: {stdout}\nstderr: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     #[test]
@@ -11252,6 +11575,214 @@ headers = [{ name = "Authorization", value_file = "secrets/wake" }]
         }
     }
 
+    /// Every chain shape a `reasoning_effort` can reach. The global value is
+    /// `high` and every override differs from it, so an assertion below fails
+    /// whenever a candidate keeps the wrong layer's value.
+    fn task_effort_chains_toml(base: &str) -> String {
+        format!(
+            "llm_provider = 'openai-compat'\nllm_model = 'global'\n\
+             llm_base_url = '{base}'\nllm_reasoning_effort = 'high'\n\
+             [[llm_fallbacks]]\nprovider = 'openai-compat'\nmodel = 'global-backup'\n\
+             base_url = '{base}'\n\
+             [[llm_fallbacks]]\nprovider = 'openai-compat'\nmodel = 'global-own'\n\
+             base_url = '{base}'\nreasoning_effort = 'medium'\n\
+             [llm.query_answer]\nprovider = 'openai-compat'\nmodel = 'answer'\n\
+             base_url = '{base}'\nreasoning_effort = 'low'\n\
+             [[llm.query_answer.fallbacks]]\nprovider = 'openai-compat'\n\
+             model = 'answer-backup'\nbase_url = '{base}'\n\
+             [[llm.query_answer.fallbacks]]\nprovider = 'openai-compat'\n\
+             model = 'answer-own'\nbase_url = '{base}'\nreasoning_effort = 'minimal'\n\
+             [llm.consolidation]\nprovider = 'openai-compat'\nmodel = 'consolidate'\n\
+             base_url = '{base}'\nreasoning_effort = 'none'\n\
+             [llm.lint]\nprovider = 'openai-compat'\nmodel = 'lint'\n\
+             base_url = '{base}'\n\
+             [[llm.lint.fallbacks]]\nprovider = 'openai-compat'\nmodel = 'lint-backup'\n\
+             base_url = '{base}'\n"
+        )
+    }
+
+    fn chain_efforts(configs: &[ProviderConfig]) -> Vec<Option<ReasoningEffort>> {
+        configs.iter().map(|cfg| cfg.reasoning_effort).collect()
+    }
+
+    #[test]
+    fn task_reasoning_effort_replaces_the_global_value_for_the_task_chain() {
+        let cfg = load_with_toml(&task_effort_chains_toml("http://127.0.0.1:9/v1")).unwrap();
+        let tasks = &cfg.llm_task_configs;
+
+        let answer = &tasks["query_answer"];
+        assert_eq!(answer.primary.reasoning_effort, Some(ReasoningEffort::Low));
+        // The first fallback inherits the task's value, not the global one;
+        // the second keeps its own.
+        assert_eq!(
+            chain_efforts(&answer.fallbacks),
+            [Some(ReasoningEffort::Low), Some(ReasoningEffort::Minimal)]
+        );
+        // `none` is a wire value that beats the global `high`, not "unset".
+        assert_eq!(
+            tasks["consolidation"].primary.reasoning_effort,
+            Some(ReasoningEffort::None)
+        );
+        // A task profile without the key keeps the global value everywhere.
+        let lint = &tasks["lint"];
+        assert_eq!(lint.primary.reasoning_effort, Some(ReasoningEffort::High));
+        assert_eq!(
+            chain_efforts(&lint.fallbacks),
+            [Some(ReasoningEffort::High)]
+        );
+        // The default chain, which every task without a profile shares, is
+        // untouched by the task overrides.
+        let default = cfg.llm_provider_config().unwrap().unwrap();
+        assert_eq!(default.reasoning_effort, Some(ReasoningEffort::High));
+        assert_eq!(
+            chain_efforts(&cfg.llm_fallback_configs),
+            [Some(ReasoningEffort::High), Some(ReasoningEffort::Medium)]
+        );
+        let routes = cfg.llm_providers().unwrap();
+        assert!(Arc::ptr_eq(
+            routes.default.as_ref().unwrap(),
+            routes.get(LlmWorkload::Bootstrap).unwrap()
+        ));
+    }
+
+    #[test]
+    fn task_reasoning_effort_without_a_global_value_stays_on_its_task() {
+        let cfg = load_with_toml(
+            "[llm.query_answer]\nprovider = 'openai-compat'\nmodel = 'answer'\n\
+             base_url = 'http://127.0.0.1:9/v1'\nreasoning_effort = 'xhigh'\n\
+             [[llm.query_answer.fallbacks]]\nprovider = 'openai-compat'\n\
+             model = 'answer-backup'\nbase_url = 'http://127.0.0.1:9/v1'\n\
+             [llm.lint]\nprovider = 'openai-compat'\nmodel = 'lint'\n\
+             base_url = 'http://127.0.0.1:9/v1'\n",
+        )
+        .unwrap();
+        let answer = &cfg.llm_task_configs["query_answer"];
+        assert_eq!(
+            answer.primary.reasoning_effort,
+            Some(ReasoningEffort::XHigh)
+        );
+        assert_eq!(
+            chain_efforts(&answer.fallbacks),
+            [Some(ReasoningEffort::XHigh)]
+        );
+        // Neither another task nor the global setting picks the value up.
+        assert_eq!(cfg.llm_task_configs["lint"].primary.reasoning_effort, None);
+        assert_eq!(cfg.llm_reasoning_effort, None);
+    }
+
+    #[rstest]
+    #[case::task_unknown(
+        "[llm.lint]\nprovider = 'openai-compat'\nmodel = 'm'\n\
+         base_url = 'http://127.0.0.1:9/v1'\nreasoning_effort = 'ludicrous'\n"
+    )]
+    #[case::task_uppercase(
+        "[llm.lint]\nprovider = 'openai-compat'\nmodel = 'm'\n\
+         base_url = 'http://127.0.0.1:9/v1'\nreasoning_effort = 'HIGH'\n"
+    )]
+    #[case::task_fallback(
+        "[llm.lint]\nprovider = 'openai-compat'\nmodel = 'm'\n\
+         base_url = 'http://127.0.0.1:9/v1'\n\
+         [[llm.lint.fallbacks]]\nprovider = 'openai-compat'\nmodel = 'b'\n\
+         base_url = 'http://127.0.0.1:9/v1'\nreasoning_effort = 'turbo'\n"
+    )]
+    #[case::global_fallback(
+        "[[llm_fallbacks]]\nprovider = 'openai-compat'\nmodel = 'b'\n\
+         base_url = 'http://127.0.0.1:9/v1'\nreasoning_effort = 'turbo'\n"
+    )]
+    fn profile_reasoning_effort_rejects_invalid_values(#[case] toml: &str) {
+        let error = load_with_toml(toml).expect_err("invalid reasoning effort must fail closed");
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("reasoning_effort") && rendered.contains("unknown variant"),
+            "unexpected error: {rendered}"
+        );
+    }
+
+    /// The key tunes a task profile; it does not create one. A table holding
+    /// only `reasoning_effort` would otherwise silently route the task to
+    /// nothing, so it fails like any profile without a provider.
+    #[test]
+    fn task_reasoning_effort_alone_is_not_a_task_profile() {
+        let error = load_with_toml("[llm.query_answer]\nreasoning_effort = 'low'\n")
+            .expect_err("a task table needs a provider");
+        assert!(
+            format!("{error:#}").contains("llm.query_answer.provider must not be empty"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    const TASK_EFFORT_ENV_CHILD: &str = "AI_MEMORY_TEST_TASK_EFFORT_ENV_CHILD";
+    const TASK_EFFORT_ENV_TOML: &str = "[llm.query_answer]\nprovider = 'openai-compat'\n\
+         model = 'answer'\nbase_url = 'http://127.0.0.1:9/v1'\nreasoning_effort = 'high'\n\
+         [[llm.query_answer.fallbacks]]\nprovider = 'openai-compat'\n\
+         model = 'answer-backup'\nbase_url = 'http://127.0.0.1:9/v1'\n";
+
+    /// Child side of `task_reasoning_effort_reads_the_nested_env_form`: loads
+    /// the TOML under the environment the parent set for `case`.
+    fn assert_task_effort_env_case(case: &str) {
+        let loaded = load_with_toml(TASK_EFFORT_ENV_TOML);
+        if case == "invalid" {
+            let rendered = format!("{:#}", loaded.expect_err("an unknown env value must fail"));
+            assert!(rendered.contains("unknown variant"), "{rendered}");
+            return;
+        }
+        let cfg = loaded.unwrap();
+        let answer = &cfg.llm_task_configs["query_answer"];
+        let (expected, global) = match case {
+            // The nested variable beats the task's TOML value, fallback included.
+            "task" => (ReasoningEffort::Low, None),
+            // The flat global variable never beats a task's own value.
+            "global" => (ReasoningEffort::High, Some(ReasoningEffort::Low)),
+            other => panic!("unknown case {other:?}, expected task, global or invalid"),
+        };
+        assert_eq!(answer.primary.reasoning_effort, Some(expected));
+        assert_eq!(chain_efforts(&answer.fallbacks), [Some(expected)]);
+        assert_eq!(cfg.llm_reasoning_effort, global);
+    }
+
+    /// `AI_MEMORY_LLM__<TASK>__REASONING_EFFORT` goes through figment's `__`
+    /// split like the other task scalars. Figment reads the process
+    /// environment itself, so each case runs in a child process
+    /// (`std::env::set_var` is unsafe here).
+    #[test]
+    fn task_reasoning_effort_reads_the_nested_env_form() {
+        if let Ok(case) = std::env::var(TASK_EFFORT_ENV_CHILD) {
+            assert_task_effort_env_case(&case);
+            println!("task-effort-env-applied");
+            return;
+        }
+        for (case, name, value) in [
+            (
+                "task",
+                "AI_MEMORY_LLM__QUERY_ANSWER__REASONING_EFFORT",
+                "low",
+            ),
+            ("global", "AI_MEMORY_LLM_REASONING_EFFORT", "low"),
+            (
+                "invalid",
+                "AI_MEMORY_LLM__QUERY_ANSWER__REASONING_EFFORT",
+                "turbo",
+            ),
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("config::tests::task_reasoning_effort_reads_the_nested_env_form")
+                .arg("--test-threads=1")
+                .arg("--nocapture")
+                .env(TASK_EFFORT_ENV_CHILD, case)
+                .env(name, value)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("task-effort-env-applied"),
+                "child test failed for {case}:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
     #[test]
     fn task_explicit_missing_key_does_not_inherit_native_key() {
         let tmp = TempDir::new().unwrap();
@@ -12175,6 +12706,101 @@ headers = ['x-request-id: static']
                 vec!["ws-fallback".to_string()]
             ],
             "each candidate must send exactly its own workspace header"
+        );
+        server.abort();
+    }
+
+    /// Reads one HTTP request and returns its JSON body, honouring
+    /// `Content-Length` so a body split across reads is never cut short.
+    async fn read_json_request_body(
+        socket: &mut tokio::net::TcpStream,
+    ) -> Option<serde_json::Value> {
+        use tokio::io::AsyncReadExt;
+        let mut request = Vec::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = socket.read(&mut buf).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            request.extend_from_slice(&buf[..n]);
+            let Some(head_end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&request[..head_end]).to_lowercase();
+            let length: usize = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse().ok())?;
+            let body = head_end + 4;
+            if request.len() >= body + length {
+                return serde_json::from_slice(&request[body..body + length]).ok();
+            }
+        }
+    }
+
+    /// On the wire, a task's primary and the fallback that takes over both
+    /// send the task's effort, and a workload without a profile still sends
+    /// the global one. The task primary answers OpenRouter's out-of-credit
+    /// 402 (<https://openrouter.ai/docs/api-reference/errors>) so the chain
+    /// moves to its first fallback, which has no value of its own.
+    #[tokio::test]
+    async fn task_reasoning_effort_reaches_the_provider_request() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let recorder = Arc::clone(&seen);
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let Some(body) = read_json_request_body(&mut socket).await else {
+                    continue;
+                };
+                let model = body["model"].as_str().unwrap_or_default().to_string();
+                let effort = body["reasoning_effort"].as_str().unwrap_or("<absent>");
+                recorder
+                    .lock()
+                    .unwrap()
+                    .push((model.clone(), effort.to_string()));
+                let (status, reply) = if model == "answer" {
+                    (
+                        "402 Payment Required",
+                        r#"{"error":{"message":"Insufficient credits","code":402}}"#.to_string(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        format!(
+                            r#"{{"model":"{model}","choices":[{{"message":{{"content":"ok"}}}}]}}"#
+                        ),
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        let cfg = load_with_toml(&task_effort_chains_toml(&format!("{uri}/v1"))).unwrap();
+        let routes = cfg.llm_providers().unwrap();
+        for workload in [LlmWorkload::QueryAnswer, LlmWorkload::Bootstrap] {
+            routes
+                .get(workload)
+                .unwrap()
+                .complete(ai_memory_llm::ChatRequest::user_prompt("hi"))
+                .await
+                .unwrap_or_else(|error| panic!("{workload:?}: {error}"));
+        }
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                ("answer".to_string(), "low".to_string()),
+                ("answer-backup".to_string(), "low".to_string()),
+                ("global".to_string(), "high".to_string()),
+            ]
         );
         server.abort();
     }

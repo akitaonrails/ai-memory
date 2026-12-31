@@ -116,10 +116,14 @@ ai-jail --network --agent-state --no-save-config \
   the outer run resolved from config: an explicit or bind-derived `server_url`
   and a non-empty `base_path`. A bearer read from `config.toml` or
   `[auth].bearer_token_file` is different: copying it into the environment
-  would expose server-root authority to the harness. The jailed launch refuses
-  that case and asks for a least-privilege `AI_MEMORY_AUTH_TOKEN` or an
-  unjailed run. An operator-supplied environment token was already inside the
-  child-process boundary and is forwarded unchanged.
+  would expose server-root authority to the harness. Unless
+  `[run].jail_bearer_token_file` names a separate least-privilege token file
+  (refused if it resolves to `[auth].bearer_token_file`, holds the same secret
+  as `[auth]`, is missing/blank, or when `AI_MEMORY_SERVER_URL` comes from the
+  environment), the jailed launch refuses that case and asks for
+  `[run].jail_bearer_token_file`, a least-privilege `AI_MEMORY_AUTH_TOKEN`, or
+  an unjailed run. An operator-supplied `AI_MEMORY_AUTH_TOKEN` always wins and
+  is forwarded unchanged.
   The jailed re-exec also runs with auto-wiring off (`AI_MEMORY_RUN_AUTOWIRE=false`),
   and so does any `ai-memory run` that finds itself inside ai-jail, including a
   jail started by hand. Wire each harness once with an unjailed `ai-memory run

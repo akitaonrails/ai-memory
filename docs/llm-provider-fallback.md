@@ -39,18 +39,53 @@ back to the default provider's key.
 When a task has no profile, it shares the same default provider instance and
 fallback chain. A task profile replaces that chain with its own primary and
 ordered fallbacks; global fallbacks are not appended. Task profiles work when
-the global provider is unset, without enabling other tasks. Existing timeout,
-compatibility and reasoning settings apply globally, and so does
+the global provider is unset, without enabling other tasks. Existing timeout
+and compatibility settings apply globally, and so does
 `llm_quota_cooldown_secs` (see
 [Credit and quota exhaustion](#credit-and-quota-exhaustion)). `llm_headers`
 also applies to every candidate, and a task primary or fallback can layer its
 own `headers` on top (see [Per-candidate headers](#per-candidate-headers)).
+Reasoning effort can differ per task and per candidate (see
+[Per-task reasoning effort](#per-task-reasoning-effort)).
 
 Scalar fields have nested environment forms, such as
-`AI_MEMORY_LLM__BOOTSTRAP__PROVIDER` and `AI_MEMORY_LLM__BOOTSTRAP__MODEL`.
+`AI_MEMORY_LLM__BOOTSTRAP__PROVIDER`, `AI_MEMORY_LLM__BOOTSTRAP__MODEL` and
+`AI_MEMORY_LLM__BOOTSTRAP__REASONING_EFFORT`.
 Fallback lists are configured in `config.toml`, not through environment
 variables. For each fallback's required fields, see
 [`config-properties.md`](config-properties.md#llm_fallbacks).
+
+### Per-task reasoning effort
+
+`llm_reasoning_effort` applies to every chain unless something closer sets
+`reasoning_effort`. A task profile's value applies to its primary and to each
+of its fallbacks, and a fallback entry (global or task) can set its own value.
+Each candidate sends the first value it finds: its own, then the task's, then
+`llm_reasoning_effort`. A task without a profile keeps the default chain and
+the global value. The values are those of `llm_reasoning_effort`, mapped to
+each provider's own field; Bedrock, Copilot and Cursor send none.
+
+This lets one task answer quickly while the others keep a deeper setting.
+For example, with a model that thinks hard by default, interactive answers can
+think less:
+
+```toml
+llm_provider = "openai"
+llm_model = "gpt-5.5"
+llm_reasoning_effort = "high"
+
+[llm.query_answer]
+provider = "openai"
+model = "gpt-5.5"
+reasoning_effort = "low"
+```
+
+`reasoning_effort` does not create a task profile. `provider` is still
+required, so the profile repeats the provider settings, and the task chain
+then holds only its own fallbacks, not the global ones. `none` is a value the
+provider receives (it turns thinking off where the backend allows it), not
+"unset": while `llm_reasoning_effort` is set, a task cannot fall back to the
+model's own default.
 
 ## Original chain design
 

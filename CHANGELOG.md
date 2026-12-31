@@ -13,6 +13,30 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added `[run] jail_bearer_token_file` to configure a dedicated
+  least-privilege bearer token file (for example an `aim_` API key) that
+  `ai-memory run` injects as `AI_MEMORY_AUTH_TOKEN` when re-execing inside
+  `ai-jail` (explicit `--jail` or an accepted `--yolo` jail offer), removing
+  the need for a shell wrapper while keeping `[auth].bearer_token_file` for
+  admin commands and unjailed sessions. Relative paths resolve against the data
+  dir like `[auth].bearer_token_file`. Explicit `AI_MEMORY_AUTH_TOKEN` always
+  wins, `AI_MEMORY_SERVER_URL` from the environment disables it so the key is
+  never sent to another server, and launches fail closed if the file is
+  missing/blank, points to `[auth].bearer_token_file`, or holds the same
+  secret as `[auth]` (#3518).
+- Added `consolidate-backfill` to preview existing rule-based session
+  summaries and queue selected IDs for LLM consolidation. (#3388)
+- Added Turkish FTS5 retrieval and hook heuristics: fold Turkish dotted `'İ'`
+  (`i\u{0307}`) in `FtsStopwords`, expand literal `'ı'` query terms with
+  dotless/dotted variants, add opt-in `[search.fts] turkish_fold`
+  (`AI_MEMORY_SEARCH__FTS__TURKISH_FOLD`, default `false`) for zero-migration
+  ASCII-to-Turkish query matching, and recognize Turkish session-recall
+  prompts and acknowledgment phrases. (#3428)
+- Added Turkish (`tr`) interface language across the CLI, help, diagnostics,
+  and built-in web UI (`crates/ai-memory-core/locales/tr/`, 5 Fluent catalogs
+  covering all 3,524 messages), with regional tag folding (`tr-*`), web
+  selector option (`Türkçe`), and Turkish confirmation/refusal words
+  (`e`/`evet`, `h`/`hayır`/`hayir`/`iptal`). (#3429)
 - Added `[run] launch_probe_timeout_ms` (env
   `AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS`) to set how long a managed launch
   waits for the server's `/healthz` answer. The default stays 2000 ms; 100 to
@@ -105,6 +129,20 @@ version in [`docs/changelog/`](docs/changelog/):
   `取消`. The `doctor` agent table now measures text in terminal columns, so
   Chinese text no longer misaligns it. The bundled web guides stay in English
   under `zh-CN`. (#3076, refs #2567)
+- Added `gemini_decisions_model` (env `AI_MEMORY_GEMINI_DECISIONS_MODEL`) to
+  choose the model the direct `reranker = "gemini-decisions"` sends to Google,
+  such as `gemini-decision-2`, without a `[rerank_endpoint]` table pointing at
+  Google's own URL. Unset keeps `gemini-decision-1`. A blank value or one with
+  characters no model ID uses refuses startup. With `[rerank_endpoint]`,
+  `rerank_endpoint.model` is still sent and the new key is ignored with a
+  startup warning, as it is under the other rerankers. Google asks to re-tune
+  thresholds when switching models, so re-tune `min_relevance` too. (#3422)
+- Added `reasoning_effort` to `[llm.<task>]` profiles (env
+  `AI_MEMORY_LLM__<TASK>__REASONING_EFFORT`) and to each `[[llm_fallbacks]]` and
+  `[[llm.<task>.fallbacks]]` entry, so one task, such as `query_answer`, can
+  think less than the others without switching model. Each candidate sends its
+  own value, else its task's, else `llm_reasoning_effort`. Without the new key
+  nothing changes. (#3424)
 
 ### Changed
 
@@ -136,9 +174,33 @@ version in [`docs/changelog/`](docs/changelog/):
   re-run the wrapper install block in `docs/windows.md` (Scenario B), then
   `ai-memory upgrade` and `ai-memory install-hooks --agent <agent> --apply`.
   (#3124)
+- Changed startup to keep the stored vectors when `embedding_model` moves
+  from `gemini-embedding-2-preview` to `gemini-embedding-2`; they were
+  previously treated as stale and re-embedded. Google retired the preview
+  name on November 6, 2026, routed its requests to `gemini-embedding-2`, and
+  documented the two as the same embedding space
+  ([model page](https://aistudio.google.com/docs/models/gemini-embedding-2-preview)).
+  With the new name configured, the server now relabels vectors stored under
+  the preview name (same provider and dimension) at startup, in one
+  transaction, and logs how many it moved, so nothing is re-embedded. A store
+  that an older release already partly re-embedded under the new name
+  converges the same way. Added a startup warning, while the preview name is
+  still configured, that names its replacement. (#3420)
 
 ### Fixed
 
+- `ai-memory finalize-session` and managed `ai-memory run` exit finalization
+  for hookless harnesses (such as Antigravity, Kiro and Command Code) now work
+  with a normal API key on a multi-user server. They used to return 403 because
+  they called the root-only `GET /admin/open-sessions` route. The new
+  `GET /open-sessions` route behind the machine bearer middleware applies
+  per-project read grants, private-profile isolation and owner filtering while
+  keeping `all_owners=true` root-only once operators are distinguished. The CLI
+  falls back to `GET /admin/open-sessions` only when an older server has no
+  `/open-sessions` route, and `/admin/open-sessions` stays root-only (#3520).
+- Sped up `ai-memory purge-session` and its preview on large stores. Migration
+  V133 adds an index, so neither reads the text of every transcript event while
+  other writes wait. (#3364)
 - `ai-memory purge-session` now also removes the messages the session sent and
   the transcript that `ai-memory run` imported for it. It used to leave both.
   The preview, the report, the CLI line, the web console and the TypeScript SDK

@@ -243,18 +243,42 @@ const SESSION_RECALL_PT_BR: &[&str] = &[
     "decisão anterior",
     "decisao anterior",
 ];
+// Require an explicit historical phrase: generic words like "oturum" or "önce"
+// also appear in technical queries unrelated to recalling past work.
+const SESSION_RECALL_TR: &[&str] = &[
+    "son oturum",
+    "önceki oturum",
+    "onceki oturum",
+    "geçen sefer",
+    "gecen sefer",
+    "geçen hafta",
+    "gecen hafta",
+    "geçen gün",
+    "gecen gun",
+    "dün ne yaptık",
+    "dun ne yaptik",
+    "dünkü oturum",
+    "dunku oturum",
+    "nerede kalmıştık",
+    "nerede kalmistik",
+    "önceki karar",
+    "onceki karar",
+    "en son ne yaptık",
+    "en son ne yaptik",
+];
 
 /// Route a query to session-recall retrieval by lexical markers. Deliberately
 /// zero-LLM: it gates a bounded ranking nudge, not a retrieval mode, and a
 /// false positive costs a few rank positions rather than a wrong answer.
 #[must_use]
 pub fn is_session_recall_query(query: &str) -> bool {
-    let lowered = query.to_lowercase();
+    let lowered = query.to_lowercase().replace("i\u{0307}", "i");
     let padded = latin_word_padded(&lowered);
     SESSION_RECALL_ZH.iter().any(|m| lowered.contains(m))
         || SESSION_RECALL_EN
             .iter()
             .chain(SESSION_RECALL_PT_BR.iter())
+            .chain(SESSION_RECALL_TR.iter())
             .any(|m| padded.contains(&format!(" {m} ")))
 }
 
@@ -386,6 +410,26 @@ mod tests {
             "decisao anteriormente tomada",
             "xonde paramos ontem",
             "onde paramos ontemx",
+        ] {
+            assert!(!is_session_recall_query(q), "{q}");
+        }
+    }
+
+    #[test]
+    fn detects_turkish_session_recall_queries() {
+        for q in [
+            "geçen sefer ne yaptık",
+            "Önceki oturum hakkında",
+            "nerede kalmıştık?",
+            "dün ne yaptık SQLite konusunda",
+            "GEÇEN HAFTA aldığımız karar",
+        ] {
+            assert!(is_session_recall_query(q), "{q}");
+        }
+        for q in [
+            "oturum yönetimi nasıl çalışır",
+            "oturum süresi doldu",
+            "karar tablosu",
         ] {
             assert!(!is_session_recall_query(q), "{q}");
         }

@@ -919,10 +919,17 @@ where
             auth.clone(),
             require_mcp_bearer,
         ));
+    let trusted_proxy_identity = auth.actor_proxy_bearer().is_some();
     let rest = machine
         .merge(ai_memory_mcp::identity::router(
-            reader,
-            auth.actor_proxy_bearer().is_some(),
+            reader.clone(),
+            trusted_proxy_identity,
+        ))
+        .merge(ai_memory_mcp::open_sessions::router(
+            ai_memory_mcp::open_sessions::OpenSessionsState {
+                reader,
+                trusted_proxy_identity,
+            },
         ))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(axum::middleware::from_fn_with_state(auth, require_bearer));
@@ -4284,6 +4291,14 @@ async fn configure_embedder(
     // actually stored under, which a configured document prefix changes.
     // See `Embedder::model_identity`.
     let configured_model_identity = embedder.model_identity();
+    warn_on_renamed_embedding_model(embedder.provider(), &configured_model_identity);
+    relabel_renamed_embedding_model(
+        store,
+        embedder.provider(),
+        &configured_model_identity,
+        embedder.dim(),
+    )
+    .await;
     let mismatch = store
         .reader
         .embedding_meta_for_mismatch(
@@ -4339,6 +4354,75 @@ async fn configure_embedder(
         None => embedder,
     };
     Ok((wiki.with_embedder(embedder.clone()), Some(embedder)))
+}
+
+/// Point an operator still configured with a retired embedding model name at
+/// its successor. The provider keeps answering the old name, so nothing breaks
+/// today; the switch is free because the next start relabels the vectors.
+fn warn_on_renamed_embedding_model(provider: &str, model_identity: &str) {
+    let Some(successor) =
+        ai_memory_llm::google::renamed_embedding_model_successor(provider, model_identity)
+    else {
+        return;
+    };
+    tracing::warn!(
+        configured_model = model_identity,
+        successor,
+        "the configured embedding model is deprecated: Google routes its requests to \
+         the successor, which keeps the same embedding space. Set embedding_model to \
+         the successor; the next start relabels the stored vectors without \
+         re-embedding (https://aistudio.google.com/docs/models/gemini-embedding-2-preview)"
+    );
+}
+
+/// Adopt vectors stored under a retired name of the configured model, when the
+/// provider documents the rename as keeping the embedding space. Without this,
+/// switching to the new name would make every stored vector stale and the
+/// backfill would pay to re-embed the whole corpus into the same space.
+///
+/// Runs on every start, before the embedder reaches the wiki, the watcher or
+/// the backfill, so a restored backup or a partly re-embedded store is
+/// repaired the same way. A failure leaves the old labels in place, which the
+/// mismatch warning that follows already explains, so it does not stop the
+/// server.
+async fn relabel_renamed_embedding_model(
+    store: &Store,
+    provider: &str,
+    model_identity: &str,
+    dim: u32,
+) {
+    let retired =
+        ai_memory_llm::google::renamed_embedding_model_predecessors(provider, model_identity);
+    if retired.is_empty() {
+        return;
+    }
+    let relabeled = store
+        .writer
+        .relabel_embedding_model(
+            provider.to_string(),
+            retired.clone(),
+            model_identity.to_string(),
+            dim,
+        )
+        .await;
+    match relabeled {
+        Ok(0) => {}
+        Ok(count) => info!(
+            count,
+            from = ?retired,
+            to = model_identity,
+            dim,
+            "relabeled stored embeddings to the renamed model; the provider documents \
+             the same embedding space, so nothing is re-embedded"
+        ),
+        Err(error) => tracing::warn!(
+            error = %error,
+            from = ?retired,
+            to = model_identity,
+            "relabeling stored embeddings to the renamed model failed; they stay \
+             stale until re-embedded"
+        ),
+    }
 }
 
 fn start_watcher(args: &ServeArgs, wiki: &Wiki) -> Result<Option<WatcherHandle>> {
@@ -4459,6 +4543,18 @@ fn configure_consolidator(
         && reranker_backend != Some(RerankerBackend::Llm)
     {
         tracing::warn!("rerank_llm_format is set but reranker is not `llm`; it is ignored");
+    }
+    if config.gemini_decisions_model.is_some() {
+        if reranker_backend != Some(RerankerBackend::GeminiDecisions) {
+            tracing::warn!(
+                "gemini_decisions_model is set but reranker is not `gemini-decisions`; it is ignored"
+            );
+        } else if rerank_endpoint.is_some() {
+            tracing::warn!(
+                "gemini_decisions_model is set but [rerank_endpoint] is configured; \
+                 rerank_endpoint.model is sent instead and gemini_decisions_model is ignored"
+            );
+        }
     }
     // Only these two backends read past the 600-byte snippet budget. Every
     // other one would truncate a body prefix back to 600 bytes, so it would
@@ -4584,7 +4680,10 @@ fn configure_consolidator(
                 );
                 let adapter = ai_memory_llm::GeminiDecisionsReranker::new(
                     auth,
-                    ai_memory_llm::GEMINI_DECISIONS_DEFAULT_MODEL,
+                    config
+                        .gemini_decisions_model
+                        .as_deref()
+                        .unwrap_or(ai_memory_llm::GEMINI_DECISIONS_DEFAULT_MODEL),
                 )?
                 .with_timeout_secs(config.rerank_timeout_secs)
                 .with_health(provider_health.clone())
@@ -10217,6 +10316,210 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn machine_router_allows_database_user_to_finalize_own_open_session() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_store_reader(store.reader.clone());
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "target", None)
+            .await
+            .unwrap();
+        let pepper = ai_memory_store::TokenPepper::new("open-sessions-mount-test");
+        let alice_id = store
+            .writer
+            .create_human_user(
+                NewUser {
+                    username: "alice".into(),
+                    name: None,
+                    email: None,
+                },
+                ai_memory_core::UserRole::User,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        let bob_id = store
+            .writer
+            .create_human_user(
+                NewUser {
+                    username: "bob".into(),
+                    name: None,
+                    email: None,
+                },
+                ai_memory_core::UserRole::User,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        let alice_key = ai_memory_store::generate_api_key().unwrap();
+        let bob_key = ai_memory_store::generate_api_key().unwrap();
+        for (uid, key) in [(alice_id, &alice_key), (bob_id, &bob_key)] {
+            store
+                .writer
+                .create_api_credential(
+                    ApiCredentialId::new(),
+                    uid,
+                    "test".into(),
+                    ai_memory_store::hash_token(key, &pepper),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let alice_session = ai_memory_core::SessionId::new();
+        let bob_session = ai_memory_core::SessionId::new();
+        for (sid, owner) in [(alice_session, "user:alice"), (bob_session, "user:bob")] {
+            store
+                .writer
+                .begin_session(ai_memory_core::NewSession {
+                    occurred_at: None,
+                    id: sid,
+                    workspace_id: ws,
+                    project_id: proj,
+                    agent_kind: ai_memory_core::AgentKind::AntigravityCli,
+                    cwd: Some(tmp.path().to_path_buf()),
+                    actor_user: Some(owner.into()),
+                    origin: None,
+                    lineage: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        let auth = Arc::new(
+            AuthState::new(Some("root-test-token".into())).with_multiuser(
+                pepper.clone(),
+                store.reader.clone(),
+                store.writer.clone(),
+            ),
+        );
+        let machine = mount_machine_routes(
+            axum::Router::new(),
+            axum::Router::new().route(
+                "/hook/batch",
+                axum::routing::post(|| async {
+                    axum::Json(serde_json::json!({
+                        "accepted": 1,
+                        "results": [{"index": 0, "outcome": "stored"}]
+                    }))
+                }),
+            ),
+            store.reader.clone(),
+            auth.clone(),
+        );
+        let home_str = tmp.path().to_string_lossy().into_owned();
+        let admin = ai_memory_mcp::admin::admin_router(AdminState {
+            compact_jobs: Default::default(),
+            ingest_metrics: Default::default(),
+            mcp_metrics: Default::default(),
+            writer: store.writer.clone(),
+            reader: store.reader.clone(),
+            wiki,
+            llm_providers: ai_memory_llm::LlmProviders::default(),
+            auto_improve_require_approval: false,
+            auto_improve_require_approval_prefixes: Vec::new(),
+            auto_improve_review_config: Default::default(),
+            embedder: None,
+            provider_health: Default::default(),
+            decay_params: Default::default(),
+            contradiction_band_min: 0.72,
+            contradiction_band_max: 0.85,
+            data_dir: tmp.path().to_path_buf(),
+            db_path: store.db_path().to_path_buf(),
+            bind: "127.0.0.1:0".into(),
+            home_dir: Some(home_str.clone()),
+            bootstrap_gate: ai_memory_mcp::BootstrapGate::default(),
+            token_pepper: Some(pepper),
+            active_project: ai_memory_core::ActiveProject::new(),
+            scope_invalidator: None,
+            trusted_proxy_identity: false,
+        })
+        .layer(axum::middleware::from_fn_with_state(
+            auth,
+            ai_memory_mcp::require_dual_auth,
+        ));
+        let app = machine.merge(admin);
+
+        // /admin/open-sessions stays root-only for DB users in multi-user mode.
+        let admin_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/open-sessions?workspace=default&project=target&agent=antigravity-cli")
+                    .header("authorization", format!("Bearer {alice_key}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admin_resp.status(), StatusCode::FORBIDDEN);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let make_args = |all_owners: bool| crate::cli::FinalizeSessionArgs {
+            agent: ai_memory_core::AgentKind::AntigravityCli,
+            workspace: Some("default".into()),
+            project: Some("target".into()),
+            all_owners,
+            all: true,
+            session_id: None,
+            reopen: false,
+            json: false,
+        };
+
+        let mut alice_cfg = Config {
+            data_dir: tmp.path().to_path_buf(),
+            home_dir: Some(home_str.clone()),
+            server_url: server_url.clone(),
+            ..Config::default()
+        };
+        alice_cfg.auth.bearer_token = Some(alice_key);
+        let (_, _, finalized) =
+            super::super::finalize_session::finalize(&alice_cfg, &make_args(false))
+                .await
+                .expect("database user must finalize their own open sessions");
+        assert_eq!(finalized, vec![alice_session.to_string()]);
+
+        // --all-owners stays root-only in multi-user mode.
+        let err = super::super::finalize_session::finalize(&alice_cfg, &make_args(true))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("403"),
+            "all_owners must be refused for DB user, got: {err:#}"
+        );
+
+        // Control: root can finalize across all owners.
+        let mut root_cfg = Config {
+            data_dir: tmp.path().to_path_buf(),
+            home_dir: Some(home_str),
+            server_url,
+            ..Config::default()
+        };
+        root_cfg.auth.bearer_token = Some("root-test-token".into());
+        let (_, _, finalized_all) =
+            super::super::finalize_session::finalize(&root_cfg, &make_args(true))
+                .await
+                .expect("root must be allowed to finalize across all owners");
+        assert!(finalized_all.contains(&alice_session.to_string()));
+        assert!(finalized_all.contains(&bob_session.to_string()));
+
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn api_only_mode_keeps_data_authenticated_and_web_absent() {
         let tmp = TempDir::new().unwrap();
         let store = Store::open(tmp.path()).unwrap();
@@ -10906,6 +11209,150 @@ mod tests {
             provider_health.snapshot().embedding.status,
             ai_memory_llm::ProviderHealthStatus::Unknown
         );
+    }
+
+    const RETIRED_GEMINI_EMBEDDING: &str = "models/gemini-embedding-2-preview";
+
+    /// A generated stand-in: no network call is made, but the Google embedder
+    /// refuses to build without a key.
+    fn fake_gemini_key(index: u8) -> String {
+        format!("SYNTHETIC_KEY_{index}")
+    }
+
+    /// A page with a body vector stored under the retired Gemini name, the
+    /// state an install embedding with `gemini-embedding-2-preview` left.
+    async fn store_with_retired_gemini_vector(
+        tmp: &TempDir,
+    ) -> (
+        Store,
+        ai_memory_core::WorkspaceId,
+        ai_memory_core::ProjectId,
+    ) {
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "scratch", None)
+            .await
+            .unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+        let page = wiki
+            .write_page(WritePageRequest {
+                workspace_id: ws,
+                project_id: proj,
+                path: PagePath::new("notes/preview-vector.md").unwrap(),
+                frontmatter: serde_json::json!({"title": "preview vector"}),
+                body: "embedded under the preview name".into(),
+                tier: Tier::Semantic,
+                pinned: false,
+                title: None,
+                admission_ctx: None,
+                author_id: None,
+                actor: ai_memory_core::ActorContext::anonymous(),
+                evidence: Vec::new(),
+                trust_class: None,
+            })
+            .await
+            .unwrap();
+        store
+            .writer
+            .store_embedding(
+                page,
+                vec![0u8; 768 * 4],
+                "google".into(),
+                RETIRED_GEMINI_EMBEDDING.into(),
+                768,
+            )
+            .await
+            .unwrap();
+        (store, ws, proj)
+    }
+
+    fn gemini_embedding_config(tmp: &TempDir, model: &str) -> Config {
+        Config {
+            data_dir: tmp.path().to_path_buf(),
+            embedding_provider: Some("gemini".into()),
+            embedding_model: Some(model.into()),
+            runtime_env: crate::config::RuntimeEnv::with_gemini_api_key_for_tests(fake_gemini_key(
+                1,
+            )),
+            ..Config::default()
+        }
+    }
+
+    /// Google documents `gemini-embedding-2` as the same embedding space as
+    /// the retired preview name, so switching the config to it must keep the
+    /// stored vectors: the first start relabels them and the backfill finds
+    /// nothing to pay for.
+    #[tokio::test]
+    async fn switching_to_the_renamed_gemini_model_keeps_the_stored_vectors() {
+        let tmp = TempDir::new().unwrap();
+        let (store, ws, proj) = store_with_retired_gemini_vector(&tmp).await;
+        let cfg = gemini_embedding_config(&tmp, "gemini-embedding-2");
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+
+        let (wiki, embedder) = configure_embedder(&cfg, &store, wiki, &ProviderHealth::default())
+            .await
+            .unwrap();
+        let embedder = embedder.expect("configured embedder should be enabled");
+        assert_eq!(embedder.model_identity(), "models/gemini-embedding-2");
+
+        let mismatch = store
+            .reader
+            .embedding_meta_for_mismatch(
+                embedder.provider().into(),
+                embedder.model_identity(),
+                embedder.dim(),
+            )
+            .await
+            .unwrap();
+        assert!(mismatch.is_empty(), "stale after the rename: {mismatch:?}");
+        let counts = run_embedding_backfill(
+            &store.reader,
+            &store.writer,
+            &wiki,
+            &embedder,
+            ws,
+            proj,
+            EmbedBackfillOptions {
+                dry_run: true,
+                ..EmbedBackfillOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(counts.would_embed, 0, "{counts:?}");
+    }
+
+    /// Control: an install still configured with the retired name keeps its
+    /// labels, since relabeling only ever moves toward the successor.
+    #[tokio::test]
+    async fn the_retired_gemini_model_keeps_its_vectors_under_its_own_name() {
+        let tmp = TempDir::new().unwrap();
+        let (store, _ws, _proj) = store_with_retired_gemini_vector(&tmp).await;
+        let cfg = gemini_embedding_config(&tmp, "gemini-embedding-2-preview");
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+
+        let (_wiki, embedder) = configure_embedder(&cfg, &store, wiki, &ProviderHealth::default())
+            .await
+            .unwrap();
+        let embedder = embedder.expect("configured embedder should be enabled");
+        assert_eq!(embedder.model_identity(), RETIRED_GEMINI_EMBEDDING);
+
+        let mismatch = store
+            .reader
+            .embedding_meta_for_mismatch(
+                embedder.provider().into(),
+                embedder.model_identity(),
+                embedder.dim(),
+            )
+            .await
+            .unwrap();
+        assert!(mismatch.is_empty(), "{mismatch:?}");
     }
 
     #[test]

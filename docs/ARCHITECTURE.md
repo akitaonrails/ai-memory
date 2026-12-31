@@ -783,6 +783,7 @@ prunable rather than only after it ages in place.
 | `observations_cjk_fts` | Derived unigram/bigram companion for unspaced CJK observation text and its normalized Arabic-script runs; V114 rebuilds the rows of Arabic text stored before #2426 (#2439). It follows the same transactional write, scope, owner-visibility, raw fallback, timeline, and session-vote boundaries as `observations_fts`. |
 | `workstreams`, `managed_runs`, `workstream_native_sessions` | Optional lease state plus per-harness native source and delivery cursors for `ai-memory run`. |
 | `workstream_events`, `workstream_events_fts` | Append-only normalized visible transcript events and full-text search; immutable sanitized source batches also live under `raw/workstreams/`. |
+| `workstream_events` session index | V133 (#3364) indexes `(agent_kind, native_session_id, workstream_id)` so `purge-session` and its preview can list one harness's native sessions from the index and fetch events by all three keys. |
 | `links` | Wikilink / markdown cross-references. `to_page_id` (a global PageId) is nullable for unresolved forward links. `to_workspace` / `to_project` carry a cross-project scope (NULL = the source page's own project). A bare Markdown link on a nested page stores the root or the sibling page it resolves to; when a page appears or disappears, the writer re-extracts the links of the same-project pages that depend on it in that transaction (`relink.rs`, #2954). |
 | `handoffs` | Typed cross-agent handoff records (open / accepted / expired). V101 `manual` marks a `memory_handoff_begin` handoff, which may now carry the caller's own session (#2014); a row with `manual = 1` or no `from_session_id` is manual: project-wide for cwd matching, preferred at delivery, and never refreshed or swept as an automatic baton. V129 `scope_inferred` records whether the project of a manual handoff was guessed (1) or named, matched or taken from the caller's session (0); NULL means not recorded (#2620). |
 | `page_embeddings` | Optional vector rows for latest pages, with `(provider, model, dim)` denormalised so hybrid search can ignore stale vectors after an embedding config change and report missing-embedding diagnostics. |
@@ -1258,6 +1259,7 @@ purge-project               rename-project       move-project
 merge-project               move-session          uninstall
 upgrade                     auth                  user
 completions                 handoffs             purge-session
+consolidate-backfill
 backfill-session-summaries
 compact                     api-key              export-okf
 message                     doctor               backfill
@@ -1388,7 +1390,10 @@ that touch the relevant area.
    cognee #2840.)
 8. **`{provider, model, dim}` denormalised next to every embedding.**
    Warn and ignore stale vectors on mismatch until re-embedding completes.
-   (agentmemory #469.)
+   (agentmemory #469.) A model rename the provider documents as keeping the
+   embedding space is not a mismatch: the table in `ai-memory-llm::google`
+   (`gemini-embedding-2-preview` -> `gemini-embedding-2`) lets `serve` relabel
+   those rows through the writer at startup instead of re-embedding them.
 9. **Live-process check before direct-disk lifecycle ops.** `ai-memory reset`,
    `restore`, `reindex`, and `uninstall --purge-data` consult `sysinfo`; the
    uninstall guard is conditional on `--purge-data`. `backup` is a thin HTTP
@@ -1432,7 +1437,7 @@ vars prefixed `AI_MEMORY_*`; lists such as `[[llm_fallbacks]]` are config-only.
 
 ```toml
 language = "en"                    # human-facing terminal language: "en", "pt-BR",
-                                   # "es-AR" or "zh-CN"; --language overrides it. JSON,
+                                   # "es-AR", "zh-CN" or "tr"; --language overrides it. JSON,
                                    # MCP and stored content keep their format
                                    # (docs/localization.md)
 bind = "127.0.0.1:49374"
@@ -1935,6 +1940,7 @@ AI_MEMORY_RERANKER         optional `local` (alias `hs-rerank-1`), `llm`,
                            `decisions-choice`, `gemini-decisions`, or `rerank-api`; reranks
                            project/scopes query candidates
 AI_MEMORY_RERANK_LLM_FORMAT optional reply shape for reranker=llm: `indexed` (default) or `array`
+AI_MEMORY_GEMINI_DECISIONS_MODEL optional model for direct reranker=gemini-decisions (default `gemini-decision-1`)
 AI_MEMORY_RERANK_TIMEOUT_SECS optional rerank budget in seconds (default 20, minimum 1)
 AI_MEMORY_RERANK_OVERFETCH optional rerank candidates per requested hit (default 3, 1..=3)
 COPILOT_GITHUB_TOKEN       optional GitHub token for copilot
@@ -1996,7 +2002,9 @@ deadline.
 table (`consolidation`, `bootstrap`, `auto_improve`, `experience`, `dream`,
 `lint`, `profile`, `rerank`, `query_answer`) builds its own primary (including
 optional per-task `headers`, `#2553`) and `fallbacks` chain at startup with the
-same validation and credential rules.
+same validation and credential rules. Each candidate's reasoning effort is its
+own `reasoning_effort`, else the task's, else `llm_reasoning_effort`, fixed when
+the chain is built.
 `ai_memory_llm::LlmProviders::get(workload)` returns that chain or, for a task
 without a table, the shared default chain. A task chain never appends the
 global fallbacks or inherits the global endpoint, and a task table works with

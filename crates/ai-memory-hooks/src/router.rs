@@ -9319,6 +9319,29 @@ fn is_acknowledgment(text: &str) -> bool {
         "مفهوم",
         "تم",
         "طيب",
+        // Turkish acknowledgments.
+        "tamam",
+        "tamamdır",
+        "tamamdir",
+        "teşekkürler",
+        "tesekkurler",
+        "teşekkür",
+        "tesekkur",
+        "sağol",
+        "sagol",
+        "sağ ol",
+        "sag ol",
+        "eyvallah",
+        "anladım",
+        "anladim",
+        "harika",
+        "süper",
+        "super",
+        "peki",
+        "olur",
+        "evet",
+        "eline sağlık",
+        "eline saglik",
     ];
     if trimmed.chars().count() <= 20 && ACK_PHRASES.contains(&trimmed) {
         return true;
@@ -36471,6 +36494,14 @@ pub(crate) mod tests {
         assert!(is_acknowledgment("تم، شكراً!"));
         assert!(is_acknowledgment("تمام"));
         assert!(!is_acknowledgment("تمكين المصادقة الثنائية"));
+    }
+
+    #[test]
+    fn open_questions_turkish_ack_detected() {
+        assert!(is_acknowledgment("tamam, teşekkürler!"));
+        assert!(is_acknowledgment("eyvallah"));
+        assert!(is_acknowledgment("eline sağlık"));
+        assert!(!is_acknowledgment("tamamlama betiği"));
     }
 
     #[test]

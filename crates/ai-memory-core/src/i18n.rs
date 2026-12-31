@@ -71,6 +71,9 @@ pub enum Language {
     /// Simplified Chinese.
     #[serde(rename = "zh-CN")]
     ChineseSimplified,
+    /// Turkish.
+    #[serde(rename = "tr")]
+    Turkish,
 }
 
 impl Language {
@@ -80,6 +83,7 @@ impl Language {
         Self::PortugueseBrazil,
         Self::SpanishArgentina,
         Self::ChineseSimplified,
+        Self::Turkish,
     ];
 
     /// Canonical HTML/HTTP language tag.
@@ -89,6 +93,7 @@ impl Language {
             Self::PortugueseBrazil => "pt-BR",
             Self::SpanishArgentina => "es-AR",
             Self::ChineseSimplified => "zh-CN",
+            Self::Turkish => "tr",
         }
     }
 
@@ -187,7 +192,8 @@ impl FromStr for Language {
             tag if tag == "pt" || tag.starts_with("pt-") => Ok(Self::PortugueseBrazil),
             tag if tag == "es" || tag.starts_with("es-") => Ok(Self::SpanishArgentina),
             tag if is_simplified_chinese(tag) => Ok(Self::ChineseSimplified),
-            _ => Err("supported languages: en, pt-BR, es-AR, zh-CN"),
+            tag if tag == "tr" || tag.starts_with("tr-") => Ok(Self::Turkish),
+            _ => Err("supported languages: en, pt-BR, es-AR, zh-CN, tr"),
         }
     }
 }
@@ -585,6 +591,7 @@ fn bundle(language: Language) -> FluentBundle<FluentResource> {
         Language::ChineseSimplified => {
             unic_langid::LanguageIdentifier::from_str("zh-CN").unwrap_or_default()
         }
+        Language::Turkish => unic_langid::LanguageIdentifier::from_str("tr").unwrap_or_default(),
     };
     let mut bundle = FluentBundle::new_concurrent(vec![tag]);
     // Paths, flags and identifiers must remain copyable in terminal output.
@@ -694,6 +701,13 @@ fn sources(language: Language) -> [&'static str; 5] {
             include_str!("../locales/zh-CN/cli.ftl"),
             include_str!("../locales/zh-CN/cli-help.ftl"),
             include_str!("../locales/zh-CN/diagnostics.ftl"),
+        ],
+        Language::Turkish => [
+            include_str!("../locales/tr/common.ftl"),
+            include_str!("../locales/tr/web.ftl"),
+            include_str!("../locales/tr/cli.ftl"),
+            include_str!("../locales/tr/cli-help.ftl"),
+            include_str!("../locales/tr/diagnostics.ftl"),
         ],
     }
 }
@@ -812,6 +826,9 @@ mod tests {
         ] {
             assert_eq!(value.parse(), Ok(Language::SpanishArgentina), "{value}");
         }
+        for value in ["tr", "TR", "tr-TR", "TR-tr", "tr-CY", "tr_TR.UTF-8"] {
+            assert_eq!(value.parse(), Ok(Language::Turkish), "{value}");
+        }
         for value in [
             "zh",
             "zh-CN",
@@ -873,6 +890,8 @@ mod tests {
             ("en-US", Language::English),
             ("zh_CN.UTF-8", Language::ChineseSimplified),
             ("zh-Hans", Language::ChineseSimplified),
+            ("tr-TR", Language::Turkish),
+            ("tr_TR.UTF-8", Language::Turkish),
         ] {
             let parsed: Language = serde_json::from_value(value.into()).unwrap();
             assert_eq!(parsed, expected, "{value}");
@@ -914,6 +933,8 @@ mod tests {
             ("zh-CN,zh;q=0.9,en;q=0.8", Language::ChineseSimplified),
             ("zh;q=0.9,en;q=0.8", Language::ChineseSimplified),
             ("zh-SG,en;q=0.9", Language::ChineseSimplified),
+            ("tr-TR,tr;q=0.9,en;q=0.8", Language::Turkish),
+            ("tr,en;q=0.8", Language::Turkish),
             ("en,zh-CN;q=0.9", Language::English),
             ("", Language::English),
         ] {

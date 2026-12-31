@@ -95,6 +95,17 @@ async fn concurrent_languages_are_isolated_and_cookie_overrides_negotiation() {
         .await
         .unwrap();
     assert_eq!(response.headers()[header::CONTENT_LANGUAGE], "zh-CN");
+    let tr = router
+        .clone()
+        .oneshot(request("tr-TR, tr;q=0.9, en;q=0.8"))
+        .await
+        .unwrap();
+    assert_eq!(tr.headers()[header::CONTENT_LANGUAGE], "tr");
+    let tr = body(tr).await;
+    assert!(tr.contains("<html lang=\"tr\""));
+    assert!(tr.contains(r#"<option value="tr" lang="tr" selected>Türkçe</option>"#));
+    assert!(tr.contains("Hafıza paneli"));
+    assert!(!tr.contains("Memory dashboard"));
     let response = router.oneshot(request("fr-CA")).await.unwrap();
     assert_eq!(response.headers()[header::CONTENT_LANGUAGE], "en");
 }

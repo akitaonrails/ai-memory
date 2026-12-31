@@ -1,7 +1,7 @@
 ## Ayuda de clap. Los IDs siguen las rutas de comandos/argumentos, nunca nombres de comandos traducidos.
 
 cli-help-root-about = { "Punto de entrada del binario `ai-memory`." }
-cli-help-root-language-help = { "Idioma de la salida para personas (en, pt-BR, es-AR o zh-CN)" }
+cli-help-root-language-help = { "Idioma de la salida para personas (en, pt-BR, es-AR, zh-CN o tr)" }
 cli-help-root-data-dir-help = { "Sobrescribir el directorio de datos" }
 cli-help-root-data-dir-long-help = { "Sobrescribir el directorio de datos.\u000A\u000APor defecto, usa una ruta de la plataforma bajo `dirs::data_local_dir()`. El cargador de configuración también respeta `AI_MEMORY_DATA_DIR`." }
 cli-help-root-config-help = { "Ruta a un archivo de configuración explícito (por defecto, `<data_dir>/config.toml`)" }
@@ -454,6 +454,12 @@ cli-help-root-purge-session-confirm-help = { "OBLIGATORIO para que se ejecute la
 cli-help-root-purge-session-confirm-long-help = { "OBLIGATORIO para que se ejecute la purga. Sin esta opción, la CLI termina con un error — purgar es destructivo e irreversible.\u000A\u000AAntes de dar el error, la CLI le pide al servidor una vista previa (limitada a unos pocos segundos, incluida la renovación de la autenticación): los conteos informados (observaciones, traspasos, páginas, ejecuciones de automejora, más cualquier fila colateral que una purga de esta sesión borraría o dejaría huérfana en *otro* proyecto) salen de las mismas consultas que usa una purga confirmada para decidir qué borrar. La vista previa es de mejor esfuerzo y nunca cambia el resultado, solo lo que se imprime antes: un 404/403 (o cualquier otra cosa inesperada) imprime primero el error del propio servidor; un tiempo de espera agotado, un servidor inaccesible o un servidor más viejo que no tiene esta vista previa simplemente muestra el rechazo común, igual que antes de que existiera." }
 cli-help-root-purge-session-compact-help = { "Recuperar también los bytes liberados: reconstruir los índices FTS afectados y ejecutar VACUUM sobre la base de datos después de que se confirme el borrado" }
 cli-help-root-purge-session-compact-long-help = { "Recuperar también los bytes liberados: reconstruir los índices FTS afectados y ejecutar VACUUM sobre la base de datos después de que se confirme el borrado.\u000A\u000ASin esta opción, la purga es un borrado lógico — la sesión desaparece de la API y de la búsqueda, pero sus bytes quedan en páginas libres del archivo de la base de datos hasta la próxima vez que se reescriba, como con cualquier borrado de SQLite.\u000A\u000AEsto reescribe TODA la base de datos y necesita espacio libre en disco de aproximadamente su tamaño, así que tarda minutos en un almacén grande. Tampoco hace que el contenido sea forensemente irrecuperable: el historial git de la wiki y cualquier copia de seguridad hecha antes de la purga lo siguen teniendo." }
+cli-help-root-consolidate-backfill-about = { "Previsualizar resúmenes heurísticos o poner en cola las sesiones elegidas para consolidación con LLM" }
+cli-help-root-consolidate-backfill-workspace-help = { "Nombre del espacio de trabajo" }
+cli-help-root-consolidate-backfill-project-help = { "Nombre del proyecto" }
+cli-help-root-consolidate-backfill-min-observations-help = { "Cantidad mínima de observaciones conservadas" }
+cli-help-root-consolidate-backfill-limit-help = { "Cantidad máxima de sesiones de este lote" }
+cli-help-root-consolidate-backfill-confirm-help = { "Poner en cola este UUID de sesión. Repetí la opción para agregar más sesiones. Omitila para ver una vista previa" }
 cli-help-root-backfill-session-summaries-about = { "Previsualizar o completar páginas de resumen deterministas para sesiones finalizadas" }
 cli-help-root-backfill-session-summaries-ended-before-days-help = { "Seleccionar sesiones finalizadas hace estrictamente más de esta cantidad de días" }
 cli-help-root-backfill-session-summaries-limit-help = { "Cantidad máxima de sesiones seleccionadas en una solicitud" }
