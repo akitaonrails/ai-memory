@@ -2137,7 +2137,7 @@ pub struct BootstrapArgs {
     pub project: Option<String>,
     /// Maximum total tokens of source text sent to the LLM in one
     /// run. When the collected sources exceed this, lower-priority
-    /// inputs (older git commits, then code module headers, then
+    /// inputs (code module headers, then older git commits, then
     /// docs) are dropped first. Default is 150K, so the model sees as
     /// much of your project as possible; with chunking on (the
     /// default), each call carries at most `--chunk-input-tokens` of

@@ -1484,6 +1484,20 @@ pub fn prune_sources_to_budget(
     sources.sort_by_key(|s| std::cmp::Reverse(s.kind.drop_priority()));
     let total_count = sources.len();
     let mut total: usize = sources.iter().map(BootstrapSource::estimated_tokens).sum();
+    if total <= usable {
+        return (sources, 0, total);
+    }
+
+    // Both Git collectors list recent commits first. Reverse just that
+    // group for pruning, then put the survivors back in collection order
+    // so the server sees the same order when it checks the budget again.
+    let reverse_commits = |sorted: &mut [BootstrapSource]| {
+        let priority = SourceKind::GitCommit.drop_priority();
+        let start = sorted.partition_point(|s| s.kind.drop_priority() > priority);
+        let end = sorted.partition_point(|s| s.kind.drop_priority() >= priority);
+        sorted[start..end].reverse();
+    };
+    reverse_commits(&mut sources);
 
     // We iterate sources in drop order, then drain once. Repeated
     // `remove(0)` shifts the whole vector each time on large repos.
@@ -1495,6 +1509,7 @@ pub fn prune_sources_to_budget(
         drop_count += 1;
     }
     sources.drain(0..drop_count);
+    reverse_commits(&mut sources);
     let kept = sources;
     let dropped = total_count - kept.len();
     (kept, dropped, total)
@@ -2444,6 +2459,44 @@ mod tests {
         assert_eq!(dropped, 1);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].kind, SourceKind::Readme);
+    }
+
+    #[test]
+    fn pruning_drops_the_oldest_commits_and_preserves_the_kept_order() {
+        let source = |kind, name: &str, size| BootstrapSource {
+            kind,
+            label: name.into(),
+            text: "x".repeat(size),
+        };
+        // Both Git collectors return the newest commits first. With 200
+        // tokens available, keeping the oldest instead would fit just one.
+        let sources = vec![
+            source(SourceKind::Readme, "readme", 100),
+            source(SourceKind::GitCommit, "newest", 200),
+            source(SourceKind::GitCommit, "middle", 200),
+            source(SourceKind::GitCommit, "oldest", 600),
+            source(SourceKind::ModuleHeader, "header", 100),
+        ];
+        let labels =
+            |items: &[BootstrapSource]| items.iter().map(|s| s.label.clone()).collect::<Vec<_>>();
+        let (kept, dropped, tokens) = prune_sources_to_budget(sources.clone(), 1_500);
+        assert_eq!(labels(&kept), ["newest", "middle", "readme"]);
+        assert_eq!(dropped, 2);
+        assert_eq!(
+            tokens,
+            kept.iter()
+                .map(BootstrapSource::estimated_tokens)
+                .sum::<usize>()
+        );
+        // The server applies the same budget to the CLI's pruned bundle.
+        let (again, dropped, _) = prune_sources_to_budget(kept.clone(), 1_500);
+        assert_eq!(labels(&again), labels(&kept));
+        assert_eq!(dropped, 0);
+        let (all, _, _) = prune_sources_to_budget(sources, 10_000);
+        assert_eq!(
+            labels(&all),
+            ["header", "newest", "middle", "oldest", "readme"]
+        );
     }
 
     #[test]
