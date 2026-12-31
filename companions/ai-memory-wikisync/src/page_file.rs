@@ -132,7 +132,18 @@ pub fn parse(bytes: &[u8]) -> Result<(PageMeta, String)> {
         }
         match key {
             "title" => meta.title = Some(scalar(key, value)?),
-            "tier" => meta.tier = Some(scalar(key, value)?).filter(|tier| tier != DEFAULT_TIER),
+            "tier" => {
+                // Match ai_memory_core::Tier before a later invalid page can
+                // interrupt a batch of MCP writes.
+                let tier = scalar(key, value)?;
+                meta.tier = match tier.as_str() {
+                    DEFAULT_TIER => None,
+                    "working" | "episodic" | "procedural" => Some(tier),
+                    _ => bail!(
+                        "unknown tier {tier:?}. Use working, episodic, semantic, or procedural"
+                    ),
+                };
+            }
             "pinned" => {
                 meta.pinned = match value {
                     "true" => true,
@@ -283,6 +294,7 @@ mod tests {
             ("---\ntitle: \"\\n\"\n---\n", "non-empty"),
             ("---\ntitle: a\rb\n---\n", "one line"),
             ("---\ntier: \"a\\nb\"\n---\n", "one line"),
+            ("---\ntier: \"Working\"\n---\n", "unknown tier"),
         ] {
             let err = parse(file.as_bytes()).unwrap_err().to_string();
             assert!(err.contains(needle), "{file:?}: {err}");
