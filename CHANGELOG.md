@@ -37,6 +37,13 @@ version in [`docs/changelog/`](docs/changelog/):
   data directory or the bundled binary changed, now wait for launchd to drop
   the old agent before they load the new one. (#3442)
 
+### Security
+
+- `ai-memory restore` no longer brings back a file named `HEAD` outside the
+  wiki's own `.git`, so no restored wiki folder can act as a git repository
+  with its own configuration. The left-out files are listed with the other
+  git files a restore skips. (GHSA-9657-r2vm-25gv)
+
 ## [3.8.5] - 2026-12-27
 
 ### Fixed

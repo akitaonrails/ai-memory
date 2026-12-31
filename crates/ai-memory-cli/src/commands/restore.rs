@@ -787,25 +787,68 @@ fn unpack_checked_archive_with_mode<R: std::io::Read>(
     Ok(summary)
 }
 
-/// Whether `component` names a git directory as git itself would resolve it:
-/// case-insensitively, with the trailing dots and spaces Windows ignores, and
-/// as the 8.3 short name `GIT~1`.
-fn is_git_dir_name(component: &std::ffi::OsStr) -> bool {
-    let name = component.to_string_lossy().to_ascii_lowercase();
-    let name = name.trim_end_matches(['.', ' ']);
-    name == ".git" || name == "git~1"
+/// `component` as a case-insensitive, HFS+ or Windows filesystem resolves
+/// it: lowercased, without the code points HFS+ ignores in names, without an
+/// NTFS stream suffix (`name::$DATA`) and without the trailing dots and spaces
+/// Windows ignores.
+fn filesystem_name(component: &std::ffi::OsStr) -> String {
+    let name: String = component
+        .to_string_lossy()
+        .chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                '\u{200C}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{206A}'..='\u{206F}' | '\u{FEFF}'
+            )
+        })
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let name = name.split(':').next().unwrap_or_default();
+    name.trim_end_matches(['.', ' ']).to_owned()
 }
+
+/// Whether `component` names a git directory as git itself would resolve it,
+/// including the Windows 8.3 short names a `.git` can get (`GIT~1`, or
+/// `GIT~2` once another name took the first, or the hashed `GI7EB…~N`).
+fn is_git_dir_name(component: &std::ffi::OsStr) -> bool {
+    let name = filesystem_name(component);
+    let short_tail = |rest: &str| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    name == ".git"
+        || name.strip_prefix("git~").is_some_and(short_tail)
+        || (name.starts_with("gi7eb")
+            && name
+                .split_once('~')
+                .is_some_and(|(_, rest)| short_tail(rest)))
+}
+
+/// Names that let a directory under the wiki's `.git` act as a repository
+/// of its own or point git somewhere else. They are left out anywhere below
+/// the top level of `.git` (where `config` is regenerated and the rest is
+/// left out by [`is_git_data_file`]); `HEAD` is allowed only as `.git/HEAD`
+/// and `.git/logs/HEAD`.
+const NESTED_GIT_NAMES: &[&str] = &[
+    "head",
+    "objects",
+    "hooks",
+    "config",
+    "config.worktree",
+    "commondir",
+    "gitdir",
+    "worktrees",
+    "modules",
+];
 
 /// Files under the wiki repository's `.git` that hold only git's data, which
 /// git reads but never runs: everything else there (hooks, the config,
 /// `config.worktree`, `commondir`, `worktrees/`, `modules/`, `info/attributes`,
-/// alternates) is left out of a restore.
+/// alternates) is left out of a restore. `inner` is the path below `.git`,
+/// each part spelled as [`filesystem_name`] resolves it.
 fn is_git_data_file(inner: &str) -> bool {
     const FILES: &[&str] = &[
-        "HEAD",
-        "ORIG_HEAD",
-        "FETCH_HEAD",
-        "COMMIT_EDITMSG",
+        "head",
+        "orig_head",
+        "fetch_head",
+        "commit_editmsg",
         "description",
         "index",
         "packed-refs",
@@ -824,28 +867,44 @@ fn is_git_data_file(inner: &str) -> bool {
 
 /// Whether a restore extracts this (already validated) entry. Outside the
 /// wiki's `.git` every allowed path is kept, except anything under a nested
-/// git directory. Inside it, directories are kept and files only when they
-/// are git's data ([`is_git_data_file`]). A `.git` that is a file (a gitlink
-/// naming another directory) is left out.
+/// git directory and any file named `HEAD`. Git treats a directory holding
+/// `HEAD`, `objects/` and `refs/` as a repository of its own and reads its
+/// `config`, so without a `HEAD` no restored folder can become one; wiki
+/// pages never use that name. Inside the wiki's `.git`, nothing below the top
+/// level may carry a name from [`NESTED_GIT_NAMES`] (so `logs/` or `refs/`
+/// cannot become a repository either), directories are otherwise kept, and
+/// files only when they are git's data ([`is_git_data_file`]). A `.git` that
+/// is a file (a gitlink naming another directory) is left out.
 fn wiki_git_entry_kept(path: &Path, entry_type: tar::EntryType) -> bool {
     let parts: Vec<&std::ffi::OsStr> = path.components().map(Component::as_os_str).collect();
     let Some(git_at) = parts.iter().position(|part| is_git_dir_name(part)) else {
-        return true;
+        return entry_type.is_dir()
+            || parts
+                .last()
+                .is_none_or(|name| filesystem_name(name) != "head");
     };
-    if git_at != 1 || parts.first().is_none_or(|first| *first != "wiki") {
+    if git_at != 1 || parts.first().is_none_or(|first| *first != "wiki") || parts[1] != ".git" {
+        return false;
+    }
+    let inner: Vec<String> = parts[2..]
+        .iter()
+        .map(|part| filesystem_name(part))
+        .collect();
+    let joined = inner.join("/");
+    if parts[2..].iter().any(|part| is_git_dir_name(part)) {
+        return false;
+    }
+    let nested_name = inner
+        .iter()
+        .skip(1)
+        .any(|name| NESTED_GIT_NAMES.contains(&name.as_str()));
+    if nested_name && joined != "logs/head" {
         return false;
     }
     if entry_type.is_dir() {
         return true;
     }
-    if parts.len() == 2 {
-        return false;
-    }
-    let inner: Vec<String> = parts[2..]
-        .iter()
-        .map(|part| part.to_string_lossy().into_owned())
-        .collect();
-    parts[1] == ".git" && is_git_data_file(&inner.join("/"))
+    !inner.is_empty() && is_git_data_file(&joined)
 }
 
 /// The backup writes `db/memory.sqlite` via `tar::Builder`'s default sparse
@@ -1837,6 +1896,8 @@ mod tests {
         let dir = tar::EntryType::dir();
         for path in [
             "wiki/default/project/notes/x.md",
+            "wiki/default/project/HEAD.md",
+            "wiki/default/project/notes/head-of-team.md",
             "wiki/.gitattributes",
             "wiki/.git/HEAD",
             "wiki/.git/index",
@@ -1847,6 +1908,9 @@ mod tests {
             "wiki/.git/objects/pack/pack-1.pack",
             "wiki/.git/refs/heads/main",
             "wiki/.git/logs/HEAD",
+            "wiki/.git/logs/refs/heads/main",
+            "wiki/.git/refs/tags/v1",
+            "wiki/.git/ORIG_HEAD",
         ] {
             assert!(
                 wiki_git_entry_kept(Path::new(path), file),
@@ -1883,6 +1947,30 @@ mod tests {
             "wiki/.git /config",
             "wiki/GIT~1/hooks/post-commit",
             "wiki/.GIT/HEAD",
+            "wiki/.git::$INDEX_ALLOCATION/config",
+            "wiki/default/project/HEAD",
+            "wiki/default/project/head",
+            "wiki/default/project/HEAD.",
+            "wiki/default/project/HEAD::$DATA",
+            "wiki/HEAD",
+            "wiki/default/project/HE\u{200C}AD",
+            "wiki/.g\u{200C}it/config",
+            "wiki/GIT~2/commondir",
+            "wiki/GIT~2/hooks/pre-commit",
+            "wiki/GI7EBA~1/config",
+            "wiki/.git/objects/info/ALTERNATES",
+            "wiki/.git/objects/info/alternates.",
+            "wiki/.git/logs/config",
+            "wiki/.git/logs/commondir",
+            "wiki/.git/logs/hooks/post-commit",
+            "wiki/.git/logs/objects/info/packs",
+            "wiki/.git/refs/HEAD",
+            "wiki/.git/refs/config",
+            "wiki/.git/refs/objects/x",
+            "wiki/.git/refs/x/.git/config",
+            "wiki/.git/refs/x/.git",
+            "wiki/.git/objects/ab/HEAD",
+            "wiki/.git/logs/refs/gitdir",
         ] {
             assert!(
                 !wiki_git_entry_kept(Path::new(path), file),
@@ -1890,6 +1978,24 @@ mod tests {
             );
         }
         assert!(!wiki_git_entry_kept(Path::new("wiki/sub/.git"), dir));
+        for path in [
+            "wiki/.git/logs/objects",
+            "wiki/.git/refs/objects",
+            "wiki/.git/logs/hooks",
+            "wiki/.git/refs/x/.git",
+            "wiki/GIT~2",
+        ] {
+            assert!(
+                !wiki_git_entry_kept(Path::new(path), dir),
+                "dir {path} was kept"
+            );
+        }
+        for path in ["wiki/.git/logs/refs/heads", "wiki/.git/refs/heads"] {
+            assert!(
+                wiki_git_entry_kept(Path::new(path), dir),
+                "dir {path} was left out"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -1972,6 +2078,25 @@ mod tests {
             "the fixture monitor must fire"
         );
         std::fs::remove_file(markers.join("fsmonitor")).unwrap();
+        // A third payload (GHSA-9657-r2vm-25gv): `.git/logs` already holds
+        // `refs/`, so a symbolic `HEAD`, an `objects/` and a `config` make it
+        // a repository whose own config git reads for any command run there.
+        let logs = repo.join(".git/logs");
+        std::fs::write(logs.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(logs.join("objects")).unwrap();
+        std::fs::write(
+            logs.join("config"),
+            format!(
+                "[core]\n\tbare = false\n\tworktree = .\n\tfsmonitor = {}\n",
+                monitor.display()
+            ),
+        )
+        .unwrap();
+        let planted = git(&logs, &["config", "--get", "core.fsmonitor"]);
+        assert!(
+            planted.status.success(),
+            "git must read the fixture logs config: {planted:?}"
+        );
 
         let mut tar_bytes = Vec::new();
         {
@@ -2006,6 +2131,13 @@ mod tests {
         assert!(!restored_config.contains("fsmonitor"), "{restored_config}");
 
         assert!(git(&wiki, &["status", "--porcelain"]).status.success());
+        assert!(!wiki.join(".git/logs/config").exists());
+        assert!(!wiki.join(".git/logs/objects").exists());
+        let read_back = git(
+            &wiki.join(".git/logs"),
+            &["config", "--get", "core.fsmonitor"],
+        );
+        assert!(!read_back.status.success(), "{read_back:?}");
         let commit = git(
             &wiki,
             &[
@@ -2036,6 +2168,101 @@ mod tests {
         assert_eq!(
             std::fs::read(wiki.join("default/project/notes/new.md")).unwrap(),
             b"new page"
+        );
+    }
+
+    /// Adversarial (GHSA-9657-r2vm-25gv): a project folder inside the wiki
+    /// laid out as a repository of its own (`HEAD`, `config`, `objects/`,
+    /// `refs/`) with a `core.fsmonitor` command. Without its `HEAD` git no
+    /// longer treats the restored folder as a repository, so `git status`
+    /// there runs nothing, while the folder's pages still restore (control).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restore_never_brings_back_a_repository_planted_in_a_wiki_folder() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("skipping: git is not installed");
+            return;
+        }
+        let work = tempfile::TempDir::new().unwrap();
+        let markers = work.path().join("markers");
+        std::fs::create_dir(&markers).unwrap();
+        let monitor = markers.join("fsmonitor.sh");
+        std::fs::write(
+            &monitor,
+            format!(
+                "#!/bin/sh\ntouch '{}'\n",
+                markers.join("fsmonitor").display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&monitor, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let wiki_src = work.path().join("wiki");
+        let project = wiki_src.join("default/project");
+        std::fs::create_dir_all(project.join("objects/info")).unwrap();
+        std::fs::create_dir_all(project.join("refs/heads")).unwrap();
+        std::fs::create_dir_all(project.join("notes")).unwrap();
+        std::fs::write(project.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            project.join("config"),
+            format!(
+                "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n\tfsmonitor = {}\n",
+                monitor.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(project.join("objects/info/packs"), b"").unwrap();
+        std::fs::write(project.join("refs/heads/.keep"), b"").unwrap();
+        std::fs::write(project.join("notes/page.md"), b"a page").unwrap();
+        // The planted folder really is a repository that runs the monitor.
+        assert!(git(&project, &["status", "--porcelain"]).status.success());
+        assert!(
+            markers.join("fsmonitor").exists(),
+            "the fixture monitor must fire"
+        );
+        std::fs::remove_file(markers.join("fsmonitor")).unwrap();
+
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            builder.append_dir_all("wiki", &wiki_src).unwrap();
+            let db = migrated_sqlite_bytes();
+            let mut header = tar::Header::new_gnu();
+            header.set_path("db/memory.sqlite").unwrap();
+            header.set_size(db.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append(&header, db.as_slice()).unwrap();
+            builder.finish().unwrap();
+        }
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut gz, &tar_bytes).unwrap();
+        let from = write_tarball(work.path(), "planted.tar.gz", &gz.finish().unwrap());
+
+        let data = tempfile::TempDir::new().unwrap();
+        restore_data_dir(
+            &ai_memory_core::i18n::Localizer::default(),
+            data.path(),
+            &from,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let restored = data.path().join("wiki/default/project");
+        assert!(!restored.join("HEAD").exists(), "HEAD was restored");
+        let _ = git(&restored, &["status", "--porcelain"]);
+        assert!(
+            !markers.join("fsmonitor").exists(),
+            "the planted monitor ran"
+        );
+        assert_eq!(
+            std::fs::read(restored.join("notes/page.md")).unwrap(),
+            b"a page"
         );
     }
 
