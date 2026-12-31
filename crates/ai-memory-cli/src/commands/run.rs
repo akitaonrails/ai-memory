@@ -3301,7 +3301,18 @@ fn jail_decision(
 fn yolo_decision(confirmed_line: &str) -> bool {
     !matches!(
         confirmed_line.trim().to_lowercase().as_str(),
-        "n" | "no" | "não" | "nao" | "否" | "不" | "不是" | "不要" | "取消"
+        "n" | "no"
+            | "não"
+            | "nao"
+            | "否"
+            | "不"
+            | "不是"
+            | "不要"
+            | "取消"
+            | "h"
+            | "hayır"
+            | "hayir"
+            | "iptal"
     )
 }
 
@@ -8771,7 +8782,9 @@ mod tests {
         assert!(!yolo_decision("não"));
         assert!(!yolo_decision("NÃO\n"));
         assert!(!yolo_decision("nao"));
-        for refusal in ["否", "不\n", "不是", "不要", "取消"] {
+        for refusal in [
+            "否", "不\n", "不是", "不要", "取消", "h", "H", "hayır", "HAYIR\n", "hayir", "iptal",
+        ] {
             assert!(!yolo_decision(refusal), "{refusal:?}");
         }
         assert!(yolo_decision("是"));
@@ -12273,6 +12286,7 @@ mod tests {
                     Language::PortugueseBrazil => "Outro serviço pode estar usando",
                     Language::SpanishArgentina => "Puede que otro servicio esté usando",
                     Language::ChineseSimplified => "可能有其他服务正在使用",
+                    Language::Turkish => "Bu adresi başka bir servis kullanıyor olabilir",
                     Language::English => unreachable!("English is checked above"),
                 };
                 assert!(report.contains(localized), "{report}");

@@ -698,7 +698,7 @@ Search modes, entities, feedback, briefings, and the web API are covered in [`do
 ### Interface language
 
 Use `ai-memory --language pt-BR status` or set `AI_MEMORY_LANGUAGE=pt-BR`
-for Brazilian Portuguese, `es-AR` for Argentine Spanish, and `zh-CN` for Simplified Chinese. The web interface follows the browser's language
+for Brazilian Portuguese, `es-AR` for Argentine Spanish, `zh-CN` for Simplified Chinese, and `tr` for Turkish. The web interface follows the browser's language
 and offers an independent language selector. See [interface languages](docs/localization.md)
 for configuration, translation boundaries and contributor instructions.
 
