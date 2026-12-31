@@ -472,13 +472,15 @@ fn session_end_drains_in_process(agent: AgentKind, event: &str) -> bool {
 async fn drain_session_end_in_process(
     spool: &Path,
     data_dir: &Path,
+    live_token: Option<&str>,
     max_attempts: hook_spool::MaxAttempts,
 ) {
-    let drain = hook_spool::drain_exclusive_within_budget(
+    let drain = hook_spool::drain_exclusive_within_budget_with_live_token(
         spool,
         data_dir,
         IN_PROCESS_SESSION_END_DRAIN_BUDGET,
         drain_event_timeout().min(IN_PROCESS_SESSION_END_DRAIN_BUDGET),
+        live_token,
         max_attempts,
     );
     // The budget stops new requests; this also stops one already in flight
@@ -1208,6 +1210,7 @@ pub async fn run_drain(data_dir: Option<PathBuf>) -> anyhow::Result<()> {
         // nowhere useful to go since `hook-drain.log` lived in that dir.
         return Ok(());
     }
+    let live_token = runtime_env.auth_token().map(str::to_owned);
     // The hook path never runs a full `Config::load` (see the fast-path
     // contract in `lib.rs`): an invalid config section elsewhere must not
     // fail the drainer. Only the spool retry policy is needed, loaded
@@ -1217,12 +1220,13 @@ pub async fn run_drain(data_dir: Option<PathBuf>) -> anyhow::Result<()> {
             .unwrap_or_default();
     let max_attempts = hook_spool::MaxAttempts::new(config.hook_spool.max_attempts);
     let spool = hook_spool::spool_dir(&dd);
-    match hook_spool::drain_until_quiescent(
+    match hook_spool::drain_until_quiescent_with_live_token(
         &spool,
         &dd,
         background_drain_budget(),
         drain_event_timeout(),
         hook_spool::DrainLockWait::Bounded(Duration::from_secs(30)),
+        live_token.as_deref(),
         max_attempts,
     )
     .await
@@ -3070,15 +3074,23 @@ where
     let hook_qs = format!("{qs}{session_qs}{managed_qs}{session_origin_qs}{auto_handoff_qs}");
 
     // Spool THIS event — an instant local write, never the network. The auth
-    // mode is decided without a round-trip: an explicit `--auth-token` is
-    // stored inline; otherwise a present OIDC token marks the event `oidc`
-    // (resolved + refreshed at drain time); otherwise anonymous.
-    // #552: the bearer is no longer rendered onto the hook's command line, so
-    // fall back to the copy `install-hooks --apply` persisted under the data
-    // dir. An explicit `--auth-token` still wins, which keeps every config
-    // written before this change working exactly as it did.
+    // mode is decided without a round-trip: a static bearer is stored inline;
+    // otherwise a present OIDC token marks the event `oidc` (resolved +
+    // refreshed at drain time); otherwise anonymous.
+    // #552 / #3521: the bearer is no longer rendered onto the hook's command
+    // line, so fall back to `AI_MEMORY_AUTH_TOKEN` from the captured
+    // environment (for example when a sandbox hides the host data dir, or a
+    // plugin passes it explicitly) and then to `<data_dir>/auth-token` written
+    // by `install-hooks --apply`. An explicit `--auth-token` still wins over
+    // both, matching the documented hook precedence.
+    let flag_token = args
+        .auth_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty());
+    let env_token = runtime_env.auth_token();
     let persisted_token = crate::config::read_hook_auth_token(&dd);
-    let install_token = args.auth_token.as_deref().or(persisted_token.as_deref());
+    let install_token = flag_token.or(env_token).or(persisted_token.as_deref());
     // A profile carries its own URL and token and never falls back to the
     // install's credentials or to OIDC: `auth.json` belongs to the install
     // default, and presenting it to a profile's server would leak it across
@@ -3330,12 +3342,13 @@ where
         ) {
             if agent_kind == AgentKind::Zero {
                 let budget = Duration::from_millis(250);
-                let _ = hook_spool::drain_exclusive(
+                let _ = hook_spool::drain_exclusive_with_live_token(
                     &spool,
                     &dd,
                     budget,
                     budget,
                     hook_spool::DrainLockWait::NoWait,
+                    install_token,
                     max_attempts,
                 )
                 .await;
@@ -3369,11 +3382,12 @@ where
     // abruptly), then fetch + inject the pending handoff for the resuming agent.
     if args.event == "session-start" {
         if !external_capture {
-            let _ = hook_spool::drain_exclusive_within_budget(
+            let _ = hook_spool::drain_exclusive_within_budget_with_live_token(
                 &spool,
                 &dd,
                 start_drain_budget(),
                 drain_event_timeout(),
+                install_token,
                 max_attempts,
             )
             .await;
@@ -3536,11 +3550,12 @@ where
         && let Some(session_id) = canonical_session_id.as_deref()
     {
         if !external_capture {
-            let _ = hook_spool::drain_exclusive_within_budget(
+            let _ = hook_spool::drain_exclusive_within_budget_with_live_token(
                 &spool,
                 &dd,
                 start_drain_budget(),
                 drain_event_timeout(),
+                install_token,
                 max_attempts,
             )
             .await;
@@ -3972,7 +3987,7 @@ where
     // but `stop` and `pre-compact` also trigger the helper so delivery does not
     // rely on the single hook most likely to be cancelled during agent shutdown.
     if !external_capture && session_end_drains_in_process(agent_kind, &args.event) {
-        drain_session_end_in_process(&spool, &dd, max_attempts).await;
+        drain_session_end_in_process(&spool, &dd, install_token, max_attempts).await;
     } else if !external_capture
         && (incremental_background_drain
             || should_spawn_background_drainer(&args.event)
@@ -3980,12 +3995,13 @@ where
         && let Err(err) = after_background_drain_event_enqueue(
             &dd,
             // The install's own token, resolved the same way an install-default
-            // event authenticates: `--auth-token`, else the copy
-            // `install-hooks --apply` persisted under the data dir (#552).
-            // Current by construction either way. The drain uses it only to
-            // retry an install-default entry the server has already rejected
-            // with 401 (#542); a profile entry retries with its own profile's
-            // token, so a profile's token is never handed over here.
+            // event authenticates: `--auth-token`, else `AI_MEMORY_AUTH_TOKEN`,
+            // else the copy `install-hooks --apply` persisted under the data
+            // dir (#552, #3521). Current by construction either way. The drain
+            // uses it only to retry an install-default entry the server has
+            // already rejected with 401 (#542); a profile entry retries with
+            // its own profile's token, so a profile's token is never handed
+            // over here.
             install_token,
             spawn_background_drainer,
         )
@@ -17557,6 +17573,371 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "the excluded ToolResult stays dropped"
+        );
+    }
+
+    // ── #3521: AI_MEMORY_AUTH_TOKEN in native hook ───────────────────────
+
+    /// Without `<data_dir>/auth-token` (for example inside `ai-jail`'s
+    /// ephemeral private home), `AI_MEMORY_AUTH_TOKEN` in the captured
+    /// environment authenticates spooled events, `GET /handoff`, background
+    /// drainer handoff, and direct unspooled fallback delivery.
+    #[tokio::test]
+    async fn env_auth_token_authenticates_spool_handoff_and_drainer_without_token_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+
+        let (batch_base, mut batch_requests) = serve_token_gated("env-jail-token").await;
+        let env = RuntimeEnv::with_process_env_for_tests(&[(
+            "AI_MEMORY_AUTH_TOKEN",
+            "  env-jail-token \n",
+        )]);
+
+        // 1. Prompt spools as Static with the trimmed env token (no auth-token file).
+        let mut stdout = Vec::new();
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            claude_args("user-prompt-submit", &batch_base),
+            serde_json::json!({"session_id": "s-jail", "cwd": work, "prompt": "hi"}).to_string(),
+            &mut stdout,
+            |_, _| panic!("a prompt must only spool"),
+            Some(tmp.path().to_path_buf()),
+            env.clone(),
+        )
+        .await
+        .unwrap();
+        let entries = read_spooled_entries(&hook_spool::spool_dir(&data_dir));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].auth_mode, hook_spool::AuthMode::Static);
+        assert_eq!(entries[0].token.as_deref(), Some("env-jail-token"));
+
+        // 2. Stop passes the env token to the detached background drainer.
+        let mut drained_token: Option<Option<String>> = None;
+        let mut stdout = Vec::new();
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            claude_args("stop", &batch_base),
+            serde_json::json!({"session_id": "s-jail", "cwd": work}).to_string(),
+            &mut stdout,
+            |_, live_token| {
+                drained_token = Some(live_token.map(str::to_owned));
+                Ok(())
+            },
+            Some(tmp.path().to_path_buf()),
+            env.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            drained_token,
+            Some(Some("env-jail-token".to_owned())),
+            "background drainer must receive the env token when no flag is set"
+        );
+
+        // 3. SessionStart drains spooled events with the env bearer and sends
+        //    the same bearer on GET /handoff.
+        let (handoff_base, mut handoff_requests) = serve_requests("200 OK", "JAIL-HANDOFF").await;
+        let mut stdout = Vec::new();
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            kiro_hook_args("session-start", &handoff_base),
+            serde_json::json!({"session_id": "s-jail", "cwd": work}).to_string(),
+            &mut stdout,
+            |_, _| Ok(()),
+            Some(tmp.path().to_path_buf()),
+            env.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stdout, b"JAIL-HANDOFF\n");
+
+        let batch_seen = recorded(&mut batch_requests).await;
+        assert!(
+            batch_seen.iter().any(|r| r.contains("/hook/batch")
+                && r.lines()
+                    .any(|l| l.eq_ignore_ascii_case("authorization: Bearer env-jail-token"))),
+            "token-gated server must accept spooled events with env bearer: {batch_seen:?}"
+        );
+        let handoff_seen = recorded(&mut handoff_requests).await;
+        assert!(
+            handoff_seen.iter().any(|r| r.starts_with("GET /handoff?")
+                && r.lines()
+                    .any(|l| l.eq_ignore_ascii_case("authorization: Bearer env-jail-token"))),
+            "GET /handoff must carry env bearer: {handoff_seen:?}"
+        );
+
+        // 4. Unwritable data dir (spool fails) falls back to direct delivery
+        //    still carrying the env bearer.
+        let unwritable_dd = tmp.path().join("not-a-dir");
+        std::fs::write(&unwritable_dd, b"block").unwrap();
+        let (direct_base, mut direct_requests) = serve_token_gated("env-jail-token").await;
+        let mut stdout = Vec::new();
+        run_with_payload_in_home(
+            Some(unwritable_dd),
+            claude_args("user-prompt-submit", &direct_base),
+            serde_json::json!({"session_id": "s-direct", "cwd": work, "prompt": "hi"}).to_string(),
+            &mut stdout,
+            |_, _| Ok(()),
+            Some(tmp.path().to_path_buf()),
+            env,
+        )
+        .await
+        .unwrap();
+        let direct_seen = recorded(&mut direct_requests).await;
+        assert!(
+            direct_seen.iter().any(|r| r.starts_with("POST /hook?")
+                && r.lines()
+                    .any(|l| l.eq_ignore_ascii_case("authorization: Bearer env-jail-token"))),
+            "direct unspooled fallback must carry env bearer: {direct_seen:?}"
+        );
+    }
+
+    /// Documented hook bearer precedence (`docs/users.md`): explicit
+    /// `--auth-token` beats `AI_MEMORY_AUTH_TOKEN`, which beats
+    /// `<data_dir>/auth-token`; blank values fall through instead of sending
+    /// an empty bearer.
+    #[tokio::test]
+    async fn hook_auth_token_precedence_prefers_flag_then_env_then_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let payload =
+            serde_json::json!({"session_id": "s-prec", "cwd": work, "prompt": "hi"}).to_string();
+
+        let run_case =
+            |case: &str, flag: Option<&str>, env_tok: Option<&str>, file_tok: Option<&str>| {
+                let data_dir = tmp.path().join(case);
+                let home = tmp.path().to_path_buf();
+                let payload = payload.clone();
+                let flag = flag.map(str::to_owned);
+                let env_tok = env_tok.map(str::to_owned);
+                let file_tok = file_tok.map(str::to_owned);
+                async move {
+                    if let Some(tok) = file_tok {
+                        crate::config::store_hook_auth_token(&data_dir, &tok).unwrap();
+                    }
+                    let env = match env_tok {
+                        Some(tok) => RuntimeEnv::default().with_auth_token_for_tests(tok),
+                        None => RuntimeEnv::default(),
+                    };
+                    let mut args = claude_args("stop", "https://default.example");
+                    args.auth_token = flag;
+                    let mut drainer_token = None;
+                    let mut stdout = Vec::new();
+                    run_with_payload_in_home(
+                        Some(data_dir.clone()),
+                        args,
+                        payload,
+                        &mut stdout,
+                        |_, live_token| {
+                            drainer_token = Some(live_token.map(str::to_owned));
+                            Ok(())
+                        },
+                        Some(home),
+                        env,
+                    )
+                    .await
+                    .unwrap();
+                    let entries = read_spooled_entries(&hook_spool::spool_dir(&data_dir));
+                    assert_eq!(entries.len(), 1);
+                    (
+                        entries[0].auth_mode,
+                        entries[0].token.clone(),
+                        drainer_token.flatten(),
+                    )
+                }
+            };
+
+        // Flag > env > file
+        assert_eq!(
+            run_case(
+                "flag-wins",
+                Some("  flag-tok "),
+                Some("env-tok"),
+                Some("file-tok")
+            )
+            .await,
+            (
+                hook_spool::AuthMode::Static,
+                Some("flag-tok".into()),
+                Some("flag-tok".into()),
+            )
+        );
+        // Env > file (including when flag is blank whitespace)
+        assert_eq!(
+            run_case("env-wins", Some("   "), Some("env-tok"), Some("file-tok")).await,
+            (
+                hook_spool::AuthMode::Static,
+                Some("env-tok".into()),
+                Some("env-tok".into()),
+            )
+        );
+        // Blank env falls through to file
+        assert_eq!(
+            run_case(
+                "blank-env-uses-file",
+                None,
+                Some(" \t\n "),
+                Some("file-tok")
+            )
+            .await,
+            (
+                hook_spool::AuthMode::Static,
+                Some("file-tok".into()),
+                Some("file-tok".into()),
+            )
+        );
+        // Blank env with no file stays Anonymous (never an empty Static bearer)
+        assert_eq!(
+            run_case("blank-env-no-file", None, Some("   "), None).await,
+            (hook_spool::AuthMode::Anonymous, None, None)
+        );
+    }
+
+    /// An in-process `session-start` drain retries a 401-rejected static spool
+    /// entry using the current `AI_MEMORY_AUTH_TOKEN` from `RuntimeEnv`
+    /// without re-reading ambient process env.
+    #[tokio::test]
+    async fn session_start_in_process_drain_retries_401_with_env_auth_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let (base, mut requests) = serve_token_gated("rotated-env-token").await;
+
+        let spool = hook_spool::spool_dir(&data_dir);
+        let stale = hook_spool::entry_for(
+            format!("{base}/hook?event=user-prompt-submit&agent=claude-code"),
+            serde_json::json!({"session_id": "s-rot", "cwd": work, "prompt": "hi"}).to_string(),
+            Some("stale-token"),
+            false,
+        );
+        hook_spool::enqueue(&spool, &stale).unwrap();
+
+        let mut stdout = Vec::new();
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            claude_args("session-start", &base),
+            serde_json::json!({"session_id": "s-rot", "cwd": work}).to_string(),
+            &mut stdout,
+            |_, _| Ok(()),
+            Some(tmp.path().to_path_buf()),
+            RuntimeEnv::default().with_auth_token_for_tests("rotated-env-token"),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            hook_spool::spool_len(&spool),
+            0,
+            "stranded entry must be recovered by session-start drain using env token"
+        );
+        let seen = recorded(&mut requests).await;
+        assert!(
+            seen.iter().any(|r| r.contains("/hook/batch")
+                && r.lines()
+                    .any(|l| l.eq_ignore_ascii_case("authorization: Bearer rotated-env-token"))),
+            "retry request must present the rotated env bearer: {seen:?}"
+        );
+    }
+
+    /// Adversarial (Row 11d, #992 / #3521): an ambient `AI_MEMORY_AUTH_TOKEN`
+    /// belongs to the install default and must never be sent to a
+    /// marker-selected server profile (neither in spooled events nor on
+    /// `GET /handoff`). The unmarked repository in the same data dir proves
+    /// the env token is active for the install default (legitimate control).
+    #[tokio::test]
+    async fn server_profile_route_never_leaks_env_auth_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let work = tmp.path().join("work");
+        let (profile_base, mut profile_requests) = serve_requests("200 OK", "B-HANDOFF").await;
+        let (default_base, mut default_requests) = serve_requests("200 OK", "A-HANDOFF").await;
+
+        let profiled = repo_with_marker(&work, "profiled", "server = \"team-b\"\n");
+        let plain = repo_with_marker(&work, "plain", "workspace = \"w\"\n");
+        register_profile(
+            &data_dir,
+            "team-b",
+            &profile_base,
+            &[&profiled],
+            Some("tok-b"),
+        );
+        crate::config::store_hook_auth_token(&data_dir, "INSTALL-TOKEN").unwrap();
+        let env = RuntimeEnv::default().with_auth_token_for_tests("AMBIENT-ENV-SECRET");
+
+        // Attack: marker selects team-b while AI_MEMORY_AUTH_TOKEN is set.
+        let mut stdout = Vec::new();
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            kiro_hook_args("session-start", &default_base),
+            serde_json::json!({"session_id": "s-prof", "cwd": profiled}).to_string(),
+            &mut stdout,
+            |_, _| Ok(()),
+            Some(tmp.path().to_path_buf()),
+            env.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stdout, b"B-HANDOFF\n");
+
+        let profile_seen = recorded(&mut profile_requests).await;
+        assert!(
+            profile_seen.iter().any(|r| r.starts_with("GET /handoff?")
+                && r.lines()
+                    .any(|l| l.eq_ignore_ascii_case("authorization: Bearer tok-b"))),
+            "{profile_seen:?}"
+        );
+        assert!(
+            profile_seen
+                .iter()
+                .all(|r| !r.contains("AMBIENT-ENV-SECRET") && !r.contains("INSTALL-TOKEN")),
+            "profile server must never receive ambient env or install tokens: {profile_seen:?}"
+        );
+        assert_eq!(first_request(&mut default_requests).await, None);
+
+        // Also check spooled prompt isolation vs. install-default control.
+        let mut stdout = Vec::new();
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            claude_args("user-prompt-submit", &default_base),
+            serde_json::json!({"session_id": "s-prof", "cwd": profiled, "prompt": "p"}).to_string(),
+            &mut stdout,
+            |_, _| panic!("a prompt must only spool"),
+            Some(tmp.path().to_path_buf()),
+            env.clone(),
+        )
+        .await
+        .unwrap();
+        let mut stdout = Vec::new();
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            claude_args("user-prompt-submit", &default_base),
+            serde_json::json!({"session_id": "s-plain", "cwd": plain, "prompt": "p"}).to_string(),
+            &mut stdout,
+            |_, _| panic!("a prompt must only spool"),
+            Some(tmp.path().to_path_buf()),
+            env,
+        )
+        .await
+        .unwrap();
+
+        let entries = read_spooled_entries(&hook_spool::spool_dir(&data_dir));
+        let profiled_entry = entries
+            .iter()
+            .find(|e| e.profile.as_deref() == Some("team-b"))
+            .expect("profiled prompt spooled");
+        assert_eq!(profiled_entry.token.as_deref(), Some("tok-b"));
+        let default_entry = entries
+            .iter()
+            .find(|e| e.profile.is_none())
+            .expect("unrouted control prompt spooled");
+        assert_eq!(
+            default_entry.token.as_deref(),
+            Some("AMBIENT-ENV-SECRET"),
+            "control: install-default checkout still uses AI_MEMORY_AUTH_TOKEN"
         );
     }
 }

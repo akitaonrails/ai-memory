@@ -33,6 +33,14 @@ version in [`docs/changelog/`](docs/changelog/):
   origin. `ai-memory upgrade` regenerates the extension; sessions stored before
   that stay in the harvest. (#3482)
 
+- Fixed `ai-memory hook` (and the SessionStart-spawned `backfill --server-url`
+  worker) ignoring `AI_MEMORY_AUTH_TOKEN` from the process environment. Native
+  hooks now resolve credentials in the documented order (`--auth-token`, then
+  `AI_MEMORY_AUTH_TOKEN`, then `<data_dir>/auth-token`, then OIDC) instead of
+  failing with `401` when `<data_dir>/auth-token` is unavailable (such as
+  inside `ai-memory run --jail`). Marker-selected server profiles keep using
+  only their own stored token. (#3521)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
