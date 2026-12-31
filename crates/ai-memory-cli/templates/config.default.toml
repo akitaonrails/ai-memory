@@ -1149,7 +1149,8 @@ brief_on_project_change = false
 #
 # harvest_prompts is "all" (the default) or "interactive". "interactive" skips
 # prompts from sessions a launcher stamped as automation (an orchestrator sets
-# `AI_MEMORY_SESSION_ORIGIN=automation` in the harness environment), so a
+# `AI_MEMORY_SESSION_ORIGIN=automation` in the harness environment; the
+# OpenCode plugins mark a subagent's child session themselves), so a
 # generated brief is not harvested as your own preference. Those sessions are
 # still captured, and their curated pages and stack signals still contribute.
 # [profile]
