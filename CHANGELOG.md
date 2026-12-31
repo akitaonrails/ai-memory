@@ -55,6 +55,10 @@ version in [`docs/changelog/`](docs/changelog/):
   could also hide the actual heading that followed it. The importer's
   `omc-wiki` and `agentmemory-vault` sources pick titles the same way.
   (#3471)
+
+- Fixed `export-okf` failing for a whole project when a page deadline used
+  an offset such as `-0300` or omitted the seconds. New writes and startup
+  repair now preserve the deadline in an OKF timestamp. (#3499)
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.

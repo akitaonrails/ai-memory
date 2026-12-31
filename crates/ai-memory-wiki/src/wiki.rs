@@ -3942,10 +3942,10 @@ impl Wiki {
     }
 
     /// Repair the OKF `stale_after` that builds before this one copied
-    /// verbatim from a date-only `expires_at` (docs/okf.md): the index rows
+    /// verbatim from `expires_at` (docs/okf.md): the index rows
     /// in place through the writer, then each page's file, body and
     /// `generated.at` untouched, in one git commit. Idempotent and cheap on
-    /// a repaired store (only pages with a date-only TTL are read); safe to
+    /// a repaired store (only TTLs that need normalization are checked). Safe to
     /// run on every startup. Returns `(rows, files)` repaired.
     ///
     /// # Errors
@@ -3978,7 +3978,7 @@ impl Wiki {
             }
         }
         if files > 0 {
-            self.commit_all_async("okf: repair date-only stale_after on existing pages")
+            self.commit_all_async("okf: repair copied stale_after on existing pages")
                 .await?;
         }
         Ok((repair.rows_repaired, files))
@@ -6378,7 +6378,7 @@ mod tests {
     }
 
     /// Put `notes/<name>.md` back in the state a pre-fix build left it:
-    /// `stale_after` copied verbatim from the date-only `expires_at`, in both
+    /// `stale_after` copied verbatim from `expires_at`, in both
     /// the index row and the file. Returns the row's `(id, updated_at)`.
     fn regress_to_date_only_stale_after(
         tmp: &TempDir,
@@ -6459,6 +6459,10 @@ mod tests {
                 serde_json::json!({"title": "Interrupted", "expires_at": "2099-09-01"}),
             ),
             (
+                "notes/offset.md",
+                serde_json::json!({"title": "Offset", "expires_at": "2099-10-01T12:30:00-0300"}),
+            ),
+            (
                 "notes/authored.md",
                 serde_json::json!({
                     "title": "Authored",
@@ -6482,13 +6486,14 @@ mod tests {
             false,
             true,
         );
+        regress_to_date_only_stale_after(&tmp, &wiki, ws, proj, "notes/offset.md", true, true);
         let freeze_path = wiki.project_root(ws, proj).join("notes/freeze.md");
         let before =
             crate::markdown::parse(&std::fs::read_to_string(&freeze_path).unwrap()).unwrap();
         assert_eq!(before.frontmatter["stale_after"], "2099-08-01");
         let commits = wiki.git.commit_count();
 
-        assert_eq!(wiki.repair_date_only_stale_after().await.unwrap(), (1, 2));
+        assert_eq!(wiki.repair_date_only_stale_after().await.unwrap(), (2, 3));
 
         let after =
             crate::markdown::parse(&std::fs::read_to_string(&freeze_path).unwrap()).unwrap();
@@ -6515,6 +6520,13 @@ mod tests {
             interrupted.frontmatter["stale_after"],
             "2099-09-01T23:59:59.999999Z"
         );
+        let offset = crate::markdown::parse(
+            &std::fs::read_to_string(wiki.project_root(ws, proj).join("notes/offset.md")).unwrap(),
+        )
+        .unwrap();
+        let (_, _, row) = latest_row(&tmp, "notes/offset.md");
+        assert_eq!(row["stale_after"], "2099-10-01T15:30:00Z");
+        assert_eq!(offset.frontmatter["stale_after"], row["stale_after"]);
         let (_, _, authored) = latest_row(&tmp, "notes/authored.md");
         assert_eq!(authored["stale_after"], "2099-07-01");
         assert_eq!(wiki.git.commit_count(), commits + 1);
