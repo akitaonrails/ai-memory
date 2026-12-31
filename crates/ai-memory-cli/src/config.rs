@@ -1683,15 +1683,22 @@ fn configured_bearer_token_file(auth: &AuthSettings) -> Option<&Path> {
         .filter(|path| !path.as_os_str().is_empty())
 }
 
-/// Resolve a `[auth].bearer_token_file` path against the data dir and make
-/// the token it holds the bearer, as a file-sourced token.
-fn load_bearer_token_file(auth: &mut AuthSettings, raw: &Path, data_dir: &Path) {
+/// Resolve a configured token-file path against `data_dir` and read its
+/// trimmed, BOM-stripped secret if present and non-blank.
+pub(crate) fn read_token_file(raw: &Path, data_dir: &Path) -> (PathBuf, Option<String>) {
     let path = if raw.is_absolute() {
         raw.to_path_buf()
     } else {
         data_dir.join(raw)
     };
     let token = read_trimmed_secret(&path);
+    (path, token)
+}
+
+/// Resolve a `[auth].bearer_token_file` path against the data dir and make
+/// the token it holds the bearer, as a file-sourced token.
+fn load_bearer_token_file(auth: &mut AuthSettings, raw: &Path, data_dir: &Path) {
+    let (path, token) = read_token_file(raw, data_dir);
     auth.token_file = Some(ResolvedTokenFile {
         path,
         loaded: token.is_some(),
@@ -2064,6 +2071,17 @@ pub struct RunSettings {
     /// 200 ms (#3347). `AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES` overrides it.
     /// At most [`MAX_LAUNCH_PROBE_RETRIES`].
     pub launch_probe_retries: u32,
+    /// File holding a least-privilege bearer token (such as an `aim_` API key)
+    /// to pass as `AI_MEMORY_AUTH_TOKEN` when `ai-memory run` re-execs inside
+    /// `ai-jail`. A relative path resolves against the data dir, matching
+    /// `[auth].bearer_token_file`.
+    ///
+    /// Read only on the jailed re-exec path (never by `serve` or persistent
+    /// wiring). `AI_MEMORY_AUTH_TOKEN` in the environment always wins, and
+    /// `AI_MEMORY_SERVER_URL` from the environment disables it because the
+    /// file's token was not issued for that server. Refused if it points to
+    /// `[auth].bearer_token_file` or holds the same secret as `[auth]`.
+    pub jail_bearer_token_file: Option<PathBuf>,
 }
 
 /// The default launch probe deadline: short, so a launch whose server is down
@@ -2085,6 +2103,14 @@ impl RunSettings {
     pub fn launch_probe_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_millis(self.launch_probe_timeout_ms)
     }
+
+    /// `[run].jail_bearer_token_file`, unless unset or empty.
+    #[must_use]
+    pub(crate) fn configured_jail_bearer_token_file(&self) -> Option<&Path> {
+        self.jail_bearer_token_file
+            .as_deref()
+            .filter(|path| !path.as_os_str().is_empty())
+    }
 }
 
 impl Default for RunSettings {
@@ -2095,6 +2121,7 @@ impl Default for RunSettings {
             require_server: false,
             launch_probe_timeout_ms: DEFAULT_LAUNCH_PROBE_TIMEOUT_MS,
             launch_probe_retries: 0,
+            jail_bearer_token_file: None,
         }
     }
 }
@@ -7367,6 +7394,71 @@ mod tests {
             );
             assert!(error.contains(name), "{name}={value:?}: {error}");
         }
+    }
+
+    #[test]
+    fn run_jail_bearer_token_file_loads_without_affecting_auth_or_persistent_wiring() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("root.token"), "root-secret\n").unwrap();
+        std::fs::write(tmp.path().join("jail.token"), "\u{feff}aim_jail_secret\r\n").unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[auth]\nbearer_token_file = \"root.token\"\n\n[run]\njail_bearer_token_file = \"jail.token\"\n",
+        )
+        .unwrap();
+        let config = Config::load_with_runtime_env(
+            Some(&config_path),
+            Some(tmp.path().to_path_buf()),
+            RuntimeEnv::default(),
+        )
+        .expect("[run].jail_bearer_token_file must be accepted by Config::load");
+        // `[auth]` and `for_persistent_wiring()` keep the `[auth]` bearer untouched.
+        assert_eq!(config.auth.bearer_token.as_deref(), Some("root-secret"));
+        assert_eq!(
+            config.run.configured_jail_bearer_token_file(),
+            Some(Path::new("jail.token"))
+        );
+        let (resolved_path, token) = read_token_file(
+            config.run.configured_jail_bearer_token_file().unwrap(),
+            &config.data_dir,
+        );
+        assert_eq!(resolved_path, config.data_dir.join("jail.token"));
+        assert_eq!(token.as_deref(), Some("aim_jail_secret"));
+        let wiring = config.for_persistent_wiring();
+        assert_eq!(wiring.auth.bearer_token.as_deref(), Some("root-secret"));
+
+        // Absolute path works as-is and empty string counts as unset.
+        let abs = tmp.path().join("jail.token");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[run]\njail_bearer_token_file = {}\n",
+                toml_edit::Value::from(abs.to_string_lossy().as_ref())
+            ),
+        )
+        .unwrap();
+        let abs_cfg = Config::load_with_runtime_env(
+            Some(&config_path),
+            Some(tmp.path().to_path_buf()),
+            RuntimeEnv::default(),
+        )
+        .unwrap();
+        let (abs_resolved, abs_tok) = read_token_file(
+            abs_cfg.run.configured_jail_bearer_token_file().unwrap(),
+            &abs_cfg.data_dir,
+        );
+        assert_eq!(abs_resolved, abs);
+        assert_eq!(abs_tok.as_deref(), Some("aim_jail_secret"));
+
+        std::fs::write(&config_path, "[run]\njail_bearer_token_file = \"\"\n").unwrap();
+        let blank_cfg = Config::load_with_runtime_env(
+            Some(&config_path),
+            Some(tmp.path().to_path_buf()),
+            RuntimeEnv::default(),
+        )
+        .unwrap();
+        assert_eq!(blank_cfg.run.configured_jail_bearer_token_file(), None);
     }
 
     #[test]

@@ -898,11 +898,19 @@ brief_on_project_change = false
 # launch_probe_retries sends up to 2 more probes after one gets no answer,
 # 100 ms then 200 ms apart (env `AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES`). The
 # request that opens the workstream is never retried.
+#
+# jail_bearer_token_file names a file holding a least-privilege bearer (an
+# `aim_` API key) that `run --jail` passes into ai-jail as
+# AI_MEMORY_AUTH_TOKEN. A relative path resolves against the data dir. Unset
+# by default; the launch refuses a file that is missing, blank, or holds the
+# [auth] bearer. An AI_MEMORY_AUTH_TOKEN in the environment wins, and an
+# AI_MEMORY_SERVER_URL in the environment disables it.
 # [run]
 # require_server = false
 # exit_prompt = true
 # launch_probe_timeout_ms = 2000
 # launch_probe_retries = 0
+#   jail_bearer_token_file = "jail-token"
 
 # Client-side hook spool retry policy. max_attempts is the number of failed
 # drain passes before a spooled hook event is dropped. 0 disables the limit.

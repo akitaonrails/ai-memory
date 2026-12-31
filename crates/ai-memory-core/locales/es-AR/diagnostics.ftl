@@ -551,7 +551,10 @@ diag-enable-in-the-jail-enter-as-marked = Activar en el jail (Enter = como está
 diag-waiting-for-the-ai-jail-checklist = esperando la lista de opciones de ai-jail
 diag-reading-the-ai-jail-checklist-from-stdin = leyendo la lista de opciones de ai-jail desde stdin
 diag-resolving-the-current-executable-for-the-ai = resolviendo el ejecutable actual para volver a ejecutarlo con ai-jail
-diag-jail-cannot-forward-the-server-bearer-loaded = --jail no puede pasarle al cliente de agente gestionado el token bearer del servidor cargado desde la configuración; usá un AI_MEMORY_AUTH_TOKEN con permisos mínimos para este lanzamiento, o ejecutá sin --jail
+diag-jail-cannot-forward-the-server-bearer-loaded = --jail no puede pasarle al cliente de agente gestionado el token bearer del servidor cargado desde la configuración; configurá [run].jail_bearer_token_file, pasá un AI_MEMORY_AUTH_TOKEN con permisos mínimos para este lanzamiento o ejecutá sin --jail
+diag-jail-bearer-token-file-same-file = [run].jail_bearer_token_file ({ $path }) no puede apuntar al mismo archivo que [auth].bearer_token_file; usá un token separado con permisos mínimos (como una clave de API aim_) para --jail
+diag-jail-bearer-token-file-missing = [run].jail_bearer_token_file ({ $path }) falta, no se puede leer o está vacío; corregí el archivo, definí AI_MEMORY_AUTH_TOKEN o ejecutá sin --jail
+diag-jail-bearer-token-file-same-bearer = [run].jail_bearer_token_file ({ $path }) contiene el mismo bearer que [auth]; usá un token separado con permisos mínimos (como una clave de API aim_) para --jail
 diag-re-executing-under = volviendo a ejecutar con { $value0 }
 diag-spawning = lanzando { $value0 }
 diag-reading-native-session = leyendo la sesión nativa { $linked }
