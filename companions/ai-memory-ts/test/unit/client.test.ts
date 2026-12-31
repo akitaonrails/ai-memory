@@ -594,6 +594,55 @@ describe("pages", () => {
     });
   }
 
+  it("update refuses an agent-curated session summary before calling change", async () => {
+    const { server, memory } = setup();
+    const sessionPath = "sessions/00000000-0000-4000-8000-000000000001.md";
+    server.tools.set("memory_read_page", () => ({
+      ...payloads.read,
+      path: sessionPath,
+      frontmatter: {
+        consolidated: true,
+        consolidated_by: "agent",
+        session_id: "00000000-0000-4000-8000-000000000001",
+        agent: "claude-code",
+      },
+    }));
+    server.tools.set("memory_write_page", () => payloads.write);
+    let callbacks = 0;
+    await assert.rejects(
+      memory.pages.update(sessionPath, (page) => {
+        callbacks += 1;
+        return { body: `${page.body}\nAll tests passed!` };
+      }),
+      (error: unknown) =>
+        error instanceof ProtocolError &&
+        error.message.includes("consolidated_by: agent") &&
+        error.message.includes("pages.patch"),
+    );
+    assert.equal(callbacks, 0);
+    assert.deepEqual(
+      server.toolCalls().map((call) => call.name),
+      ["memory_read_page"],
+    );
+  });
+
+  it("update still allows non-agent consolidated pages and ordinary notes", async () => {
+    for (const frontmatter of [
+      { consolidated: true },
+      { consolidated: true, consolidated_by: "llm" },
+      { tags: ["release"] },
+    ]) {
+      const { server, memory } = setup();
+      server.tools.set("memory_read_page", () => ({ ...payloads.read, frontmatter }));
+      server.tools.set("memory_write_page", () => payloads.write);
+      await memory.pages.update("notes/retries.md", () => ({ body: "updated body" }));
+      assert.deepEqual(
+        server.toolCalls().map((call) => call.name),
+        ["memory_read_page", "memory_write_page"],
+      );
+    }
+  });
+
   it("update writes nothing when the change function throws", async () => {
     const { server, memory } = setup();
     server.tools.set("memory_read_page", () => payloads.read);

@@ -83,6 +83,13 @@ If the whole frontmatter block is a scalar or a list, `update` raises
 `page.raw.frontmatter` with `pages.read` and convert the block to a YAML
 mapping before updating. Pages without frontmatter still accept updates.
 
+If the page carries `consolidated_by: "agent"` (an agent-curated session
+summary), `update` also raises `ProtocolError` before calling your change
+function. Because `pages.write` cannot carry that marker, rewriting the page
+through `update` would drop it and let automatic `SessionEnd` consolidation
+overwrite the edit. Use `pages.patch` to edit the body while keeping the
+existing frontmatter intact.
+
 If the first read is truncated and the reported size is at most 64,000
 characters, `update` reads the page once more with that cap and uses the
 version from the second read. If the body cannot be read in full, `update`

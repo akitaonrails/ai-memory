@@ -64,6 +64,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   null filters and paging options from JSON. These could hide all matches,
   trigger an HTTP 400 response, or throw a `TypeError` for `kinds`. (#3357)
 
+- `pages.update` now refuses pages carrying `consolidated_by: "agent"` (an
+  agent-curated session summary) with `ProtocolError` before calling the
+  change function, pointing callers to `pages.patch`. Rewriting such a page
+  through `pages.write` dropped the marker and let automatic `SessionEnd`
+  consolidation overwrite the edit. (#3369)
 - `pages.update` now refuses to drop a relation name or a source-file key
   that a write cannot carry, such as `depends_on` or a `lines` range. It
   raises `ProtocolError` unless the change replaces or clears the field. (#3328)
