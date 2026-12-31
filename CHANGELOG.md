@@ -66,6 +66,10 @@ version in [`docs/changelog/`](docs/changelog/):
   `migrate-rollouts` and `migrate-nfs-db` utilities. Forks keep the chosen
   parent and now reject `--fresh`. Utilities run outside the linked session. (#3480)
 
+- Fixed `backfill --force --session` failing to close a session after a
+  new prompt was appended. Repeating the same import still adds no
+  observations, even when two prompts share a timestamp. (#3494)
+
 ## [3.8.5] - 2026-12-27
 
 ### Fixed

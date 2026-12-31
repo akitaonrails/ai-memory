@@ -1176,6 +1176,7 @@ where
     )?;
     let mut buffered_bytes = serde_json::to_vec(&start_item)?.len();
     let mut items = vec![start_item];
+    let mut last_prompt_key = None;
     let mut leading_items: Vec<(usize, LeadingTimestampSource)> = Vec::new();
     let mut content = 0usize;
     let mut total_events = 0usize;
@@ -1239,6 +1240,11 @@ where
                 buffered_bytes += item_bytes;
                 let idx = items.len();
                 items.push(item);
+                // Only prompts count as new work among backfill events.
+                // Recovery journals already identify each interval.
+                if recovery_interval_id.is_none() && mapped.event == "user-prompt" {
+                    last_prompt_key = Some(mapped.ingest_key);
+                }
                 if let Err(source) = occurred_at {
                     leading_items.push((idx, source));
                 }
@@ -1277,7 +1283,12 @@ where
         agent,
         "session-end",
         sid,
-        &replay_ingest_key(recovery_interval_id, sid, "session-end", "boundary"),
+        &replay_ingest_key(
+            recovery_interval_id,
+            sid,
+            "session-end",
+            last_prompt_key.as_deref().unwrap_or("boundary"),
+        ),
         None,
         serde_json::json!({ "session_id": sid, "occurred_at": latest }),
     )?);
@@ -4208,6 +4219,62 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (format!("http://{address}"), posted, server)
+    }
+
+    #[tokio::test]
+    async fn appended_prompts_refresh_only_the_backfill_session_end_key() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let capture = TranscriptCapture::for_checkout(home.path(), repo.path());
+        let (base_url, posted, server) = mock_hook_batch_server().await;
+        let endpoint = ServerEndpoint::for_hook_target(base_url, None);
+        let keys = async |events, interval| {
+            let transcript = ai_memory_workstream::ExportedTranscript {
+                native_session_id: "sid".into(),
+                events,
+                ..Default::default()
+            };
+            import_exported_transcript(
+                &endpoint,
+                "ws",
+                "proj",
+                ManagedHarness::Claude,
+                "sid",
+                interval,
+                transcript,
+                &capture,
+            )
+            .await
+            .unwrap();
+            std::mem::take(&mut *posted.lock().unwrap())
+                .iter()
+                .map(|item| hook_query_pair(item, "ingest_key").unwrap())
+                .collect::<Vec<_>>()
+        };
+
+        let mut first = event(WorkstreamEventKind::Message, Some("user"), "first");
+        first.occurred_at = Some("2026-04-22T05:00:01Z".into());
+        let original = keys(vec![first.clone()], None).await;
+        let mut reply = event(WorkstreamEventKind::Message, Some("assistant"), "reply");
+        reply.event_id = "reply-1".into();
+        let with_reply = keys(vec![first.clone(), reply], None).await;
+        assert_eq!(original[2], with_reply[3], "same prompt generation");
+        for time in ["2026-04-22T05:00:02Z", "2026-04-22T05:00:01Z"] {
+            let mut next = event(WorkstreamEventKind::Message, Some("user"), "next");
+            next.event_id = "evt-2".into();
+            next.occurred_at = Some(time.into());
+            let extended = vec![first.clone(), next];
+            let updated = keys(extended.clone(), None).await;
+            assert_eq!(&original[..2], &updated[..2], "start and first prompt");
+            assert_ne!(original[2], updated[3], "the new turn needs its own end");
+            assert_eq!(keys(extended, None).await, updated, "unchanged retry");
+        }
+        let journal = keys(vec![first], Some("journal")).await;
+        assert_eq!(
+            journal[2],
+            replay_ingest_key(Some("journal"), "sid", "session-end", "boundary")
+        );
+        server.abort();
     }
 
     /// The bootstrap hands each session what remains of its event total; a
