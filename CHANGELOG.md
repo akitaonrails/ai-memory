@@ -161,6 +161,10 @@ version in [`docs/changelog/`](docs/changelog/):
   An edited or line-numbered `.netrc` entry and `npm config set _auth VALUE`
   are covered too. `"auth": true`, `"auth": "userOnly"` and `_auth=${NPM_AUTH}`
   stay as written. (#3279, #3351)
+- Fixed `ai-memory redact --rescrub` staging a rewritten hook ledger under a
+  name that checkpoints did not skip. A server killed during the rewrite left
+  that copy behind, and the next full checkpoint committed raw ledger text to
+  the wiki's git history. (#3527)
 - Refused Vertex AI credentials files whose `token_uri` points at a plain
   `http` host off loopback. The token exchange used to POST the refresh
   token, client secret or signed assertion to whatever endpoint the file named,
