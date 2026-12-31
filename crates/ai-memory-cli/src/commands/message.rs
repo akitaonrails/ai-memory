@@ -551,12 +551,14 @@ async fn pop(config: &Config, args: MessagePopArgs) -> Result<()> {
                 .unwrap_or(ai_memory_core::UNTRUSTED_MESSAGE_NOTICE),
         )
     };
-    if crate::terminal::deliver_stdout(&output)? {
-        return Ok(());
-    }
+    let stdout_error = match crate::terminal::deliver_stdout(&output) {
+        Ok(true) => return Ok(()),
+        Ok(false) => None,
+        Err(error) => Some(error),
+    };
     // The server has already claimed the message and there is no unclaim, so
-    // this output is the only copy (#3292). Keep it on stderr and fail, so a
-    // reader that closed stdout learns the claim happened.
+    // this output is the only copy (#3292, #3476). Keep it on stderr and fail,
+    // so a caller whose stdout closed or failed learns the claim happened.
     let mut stderr = std::io::stderr().lock();
     let copied = stderr
         .write_all(output.as_bytes())
@@ -567,18 +569,28 @@ async fn pop(config: &Config, args: MessagePopArgs) -> Result<()> {
         ("value1", workspace.to_string()),
         ("value2", project.to_string()),
     ];
-    anyhow::bail!(
-        "{}",
-        if copied {
-            crate::localization::format(
-                i18n,
-                "cli-message-pop-stdout-closed-copied-to-stderr",
-                &values,
-            )
-        } else {
-            crate::localization::format(i18n, "cli-message-pop-stdout-closed", &values)
+    match stdout_error {
+        None => anyhow::bail!(
+            "{}",
+            if copied {
+                crate::localization::format(
+                    i18n,
+                    "cli-message-pop-stdout-closed-copied-to-stderr",
+                    &values,
+                )
+            } else {
+                crate::localization::format(i18n, "cli-message-pop-stdout-closed", &values)
+            }
+        ),
+        Some(error) => {
+            let key = if copied {
+                "cli-message-pop-stdout-failed-copied-to-stderr"
+            } else {
+                "cli-message-pop-stdout-failed"
+            };
+            Err(anyhow::Error::new(error).context(crate::localization::format(i18n, key, &values)))
         }
-    )
+    }
 }
 
 /// The environment label a `list --claimable-only` or `pop` declares (#3008):
