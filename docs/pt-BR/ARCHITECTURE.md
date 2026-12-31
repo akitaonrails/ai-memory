@@ -1287,7 +1287,11 @@ que toquem na área relevante.
    cognee #2840.)
 8. **`{provider, model, dim}` desnormalizados ao lado de cada embedding.**
    Avisa e ignora vetores obsoletos em divergências até que o reembedding termine.
-   (agentmemory #469.)
+   (agentmemory #469.) Uma renomeação de modelo que o provedor documenta como
+   mantendo o espaço de embeddings não é divergência: a tabela em
+   `ai-memory-llm::google` (`gemini-embedding-2-preview` -> `gemini-embedding-2`)
+   faz o `serve` regravar o rótulo dessas linhas pelo writer na partida, em vez
+   de reprocessá-las.
 9. **Verificação de processo ativo antes de operações de ciclo de vida direto no disco.** `ai-memory reset`,
    `restore`, `reindex` e `uninstall --purge-data` consultam `sysinfo`; a
    guarda de desinstalação é condicional a `--purge-data`. `backup` é um cliente HTTP leve

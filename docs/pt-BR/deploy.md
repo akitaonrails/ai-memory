@@ -611,7 +611,10 @@ ssh "$SERVER" "tail -100 $DEPLOY_DIR/data/logs/ai-memory.log.$(date +%F)"
   o servidor normalmente, depois execute `ai-memory embed --force` para reconstruir
   todos os projetos no espaço de trabalho, ou adicione `--project <name>` para restringir
   o escopo da reconstrução. O backfill de embeddings agendado também pode preencher linhas
-  ausentes quando ativado.
+  ausentes quando ativado. Passar de `gemini-embedding-2-preview` para
+  `gemini-embedding-2` não é troca de modelo: o Google documenta os dois como o
+  mesmo espaço de embeddings, então a partida regrava o rótulo desses vetores e
+  registra a contagem (veja [`docs/llm-providers.md`](llm-providers.md)).
 - **A captura parece atrasada, ou observações estão faltando**: `ai-memory
   status` relata a integridade do spool de hooks local: quantos eventos estão na fila
   do lado do cliente, a idade do mais antigo e o total de tentativas de entrega

@@ -11,6 +11,7 @@ mod auto_improve_staging;
 mod belief_authority;
 mod cjk_search;
 mod client_activity;
+mod embedding_model_rename;
 mod fts_drift_status;
 mod fts_phrases;
 mod fts_stopwords_config;

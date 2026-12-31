@@ -789,6 +789,19 @@ reserve keys for the same provider: list their environment variable names in
 `{provider, model, dim}` identity, so nothing is re-embedded. See
 [Embedding API key fallback](llm-provider-fallback.md#embedding-api-key-fallback).
 
+Google retired `gemini-embedding-2-preview` on November 6, 2026 and routes its
+requests to `gemini-embedding-2`, which it documents as the same embedding
+space: "no other code changes or vector re-indexing are needed"
+([model page](https://aistudio.google.com/docs/models/gemini-embedding-2-preview)).
+Set `embedding_model = "gemini-embedding-2"`. On the next start the server
+relabels vectors stored under the preview name, with the same provider and
+dimension, to the new name in one transaction and logs how many it moved, so
+nothing is re-embedded. A store that an older release already partly
+re-embedded under the new name converges the same way. While the preview name
+is still configured, startup logs a warning naming its replacement. Relabeling
+only goes from a retired name to the successor Google documents; any other
+model change still needs a re-embed.
+
 Asymmetric embedding models, trained with a different instruction for
 queries than for the text being indexed, need that instruction added to the
 text itself; the OpenAI-compatible `/v1/embeddings` wire format has no field

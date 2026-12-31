@@ -12423,6 +12423,42 @@ pub fn delete_stale_page_embeddings(
     Ok(u64::try_from(removed).unwrap_or(0))
 }
 
+/// Relabel body and abstract vectors stored under any of `from_models` to
+/// `to_model`, for one provider and dimension, in one transaction. Return the
+/// rows relabeled.
+///
+/// Only the `model` label changes, never the vector or its `created_at`: the
+/// caller passes names its provider documents as the same embedding space, so
+/// the stored bytes are already what `to_model` would return. Both tables are
+/// keyed by `page_id`, so a page already re-embedded under `to_model` has no
+/// second row to collide with, and a partly re-embedded store converges.
+///
+/// # Errors
+/// Propagates SQL errors.
+pub fn relabel_embedding_model(
+    conn: &mut Connection,
+    provider: &str,
+    from_models: &[String],
+    to_model: &str,
+    dim: u32,
+) -> StoreResult<u64> {
+    let tx = conn.transaction()?;
+    let mut relabeled = 0usize;
+    for table in ["page_embeddings", "page_abstract_embeddings"] {
+        let sql = format!(
+            "UPDATE {table} SET model = ?1 \
+             WHERE provider = ?2 AND model = ?3 AND dim = CAST(?4 AS INTEGER)"
+        );
+        let mut stmt = tx.prepare(&sql)?;
+        for from_model in from_models {
+            let rows = stmt.execute(params![to_model, provider, from_model, dim])?;
+            relabeled = relabeled.saturating_add(rows);
+        }
+    }
+    tx.commit()?;
+    Ok(u64::try_from(relabeled).unwrap_or(0))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     //! Focused unit tests for the load-bearing mutating SQL paths.

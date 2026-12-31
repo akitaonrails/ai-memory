@@ -149,6 +149,18 @@ version in [`docs/changelog/`](docs/changelog/):
   re-run the wrapper install block in `docs/windows.md` (Scenario B), then
   `ai-memory upgrade` and `ai-memory install-hooks --agent <agent> --apply`.
   (#3124)
+- Changed startup to keep the stored vectors when `embedding_model` moves
+  from `gemini-embedding-2-preview` to `gemini-embedding-2`; they were
+  previously treated as stale and re-embedded. Google retired the preview
+  name on November 6, 2026, routed its requests to `gemini-embedding-2`, and
+  documented the two as the same embedding space
+  ([model page](https://aistudio.google.com/docs/models/gemini-embedding-2-preview)).
+  With the new name configured, the server now relabels vectors stored under
+  the preview name (same provider and dimension) at startup, in one
+  transaction, and logs how many it moved, so nothing is re-embedded. A store
+  that an older release already partly re-embedded under the new name
+  converges the same way. Added a startup warning, while the preview name is
+  still configured, that names its replacement. (#3420)
 
 ### Fixed
 

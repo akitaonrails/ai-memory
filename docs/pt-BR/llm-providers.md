@@ -755,6 +755,19 @@ para chaves reserva do mesmo provedor: liste os nomes das variáveis de ambiente
 `{provider, model, dim}`, então nada é reprocessado. Veja
 [Fallback de chave de API dos embeddings](llm-provider-fallback.md#fallback-de-chave-de-api-dos-embeddings).
 
+O Google descontinuou o `gemini-embedding-2-preview` em 6 de novembro de 2026 e
+encaminha as chamadas dele para o `gemini-embedding-2`, que documenta como o
+mesmo espaço de embeddings: "no other code changes or vector re-indexing are
+needed" ([página do modelo](https://aistudio.google.com/docs/models/gemini-embedding-2-preview)).
+Defina `embedding_model = "gemini-embedding-2"`. Na partida seguinte o servidor
+regrava para o nome novo, numa transação, o rótulo dos vetores gravados sob o
+nome preview com o mesmo provedor e a mesma dimensão, e registra quantos mudou;
+nada é reprocessado. Um armazenamento que uma versão anterior já tinha
+reprocessado em parte sob o nome novo converge do mesmo jeito. Enquanto o nome
+preview continuar configurado, a partida registra um aviso com o nome que o
+substitui. A regravação só vai de um nome descontinuado para o sucessor que o
+Google documenta; qualquer outra troca de modelo continua exigindo reprocessar.
+
 Modelos de embedding assimétricos, treinados com uma instrução diferente para
 consultas e para o texto que está sendo indexado, precisam que essa instrução seja adicionada ao
 próprio texto; o formato de rede de `/v1/embeddings` compatível com a OpenAI não possui campo

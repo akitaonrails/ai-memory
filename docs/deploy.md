@@ -599,7 +599,10 @@ ssh "$SERVER" "tail -100 $DEPLOY_DIR/data/logs/ai-memory.log.$(date +%F)"
   the server normally, then run `ai-memory embed --force` to rebuild
   every project in the workspace, or add `--project <name>` to scope
   the rebuild. Scheduled embedding backfill can also fill missing
-  rows when enabled.
+  rows when enabled. Moving from `gemini-embedding-2-preview` to
+  `gemini-embedding-2` is not a model change: Google documents them as
+  the same embedding space, so startup relabels those vectors and logs
+  the count instead (see [`docs/llm-providers.md`](llm-providers.md)).
 - **Capture looks delayed, or observations are missing**: `ai-memory
   status` reports local hook-spool health: how many events are queued
   client-side, the age of the oldest one, and the total failed-delivery
