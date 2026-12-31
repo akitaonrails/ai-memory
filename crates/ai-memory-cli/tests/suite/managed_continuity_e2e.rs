@@ -55,7 +55,9 @@ fn command(root: &Path) -> Command {
 
 impl Fixture {
     async fn start() -> Self {
-        let guard = tempfile::tempdir().unwrap();
+        // Outside any checkout: an enclosing one would own the fixture's
+        // home and data directories.
+        let guard = ai_memory_test_support::tempdir_outside_any_checkout();
         let root = guard.path().canonicalize().unwrap();
         for dir in ["home", "data", "project", "bin"] {
             fs::create_dir(root.join(dir)).unwrap();
