@@ -24,6 +24,10 @@ version in [`docs/changelog/`](docs/changelog/):
   link with a warning instead of rewriting it. The user-level
   `~/.claude/settings.json` dotfile symlink still works as before. (#3399)
 
+- Fixed `backup` and `export-okf` replacing a usable archive with a gzipped
+  error page or a truncated tar entry. Both commands now check the tar
+  records before replacing the destination. (#3407)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.

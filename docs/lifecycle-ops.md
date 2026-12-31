@@ -1486,9 +1486,10 @@ away (the client is stopped or disconnects), the worker stops at its next
 check, between SQLite copy steps or before it stages the wiki tree, and
 releases the locks. A wiki tree already being staged finishes first.
 
-The CLI replaces `--to` after receiving the full response and checking its gzip
-signature. An interrupted download or a body without that signature keeps the
-previous archive intact. Use `ai-memory backup` before making changes that may
+The CLI replaces `--to` after receiving the full response, reading the tar
+records and verifying the gzip trailer. An interrupted download or a gzipped
+gateway error page leaves the previous archive intact. These checks do not
+verify the database contents. Use `ai-memory backup` before making changes that may
 require restoring the snapshot.
 
 When invoked through the Docker host wrappers (`bin/ai-memory` and
