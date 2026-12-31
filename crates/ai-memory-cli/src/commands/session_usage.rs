@@ -498,6 +498,18 @@ impl ClaudeCodeTotals {
             let Some(usage) = message.get("usage").filter(|value| value.is_object()) else {
                 continue;
             };
+            let counters = [
+                "input_tokens",
+                "output_tokens",
+                "cache_creation_input_tokens",
+                "cache_read_input_tokens",
+            ]
+            .map(|field| u64_field(usage, field));
+            // Claude Code writes its own notices, such as an API error, as
+            // assistant rows with no tokens and the model `<synthetic>`.
+            if counters == [0; 4] {
+                continue;
+            }
             let highest = match self.by_id.entry(id.to_owned()) {
                 Entry::Vacant(entry) => {
                     if let Some(name) = message.get("model").and_then(serde_json::Value::as_str) {
@@ -507,13 +519,8 @@ impl ClaudeCodeTotals {
                 }
                 Entry::Occupied(entry) => entry.into_mut(),
             };
-            for (counter, field) in highest.iter_mut().zip([
-                "input_tokens",
-                "output_tokens",
-                "cache_creation_input_tokens",
-                "cache_read_input_tokens",
-            ]) {
-                *counter = (*counter).max(u64_field(usage, field));
+            for (counter, update) in highest.iter_mut().zip(counters) {
+                *counter = (*counter).max(update);
             }
         }
         model
@@ -1472,6 +1479,54 @@ mod tests {
             usage.input_tokens, 5,
             "isMeta and unparseable lines must be skipped"
         );
+    }
+
+    /// A notice Claude Code writes itself, as it does for an API error.
+    fn claude_notice(msg_id: &str) -> String {
+        serde_json::json!({
+            "type": "assistant",
+            "isApiErrorMessage": true,
+            "message": {
+                "id": msg_id,
+                "model": "<synthetic>",
+                "usage": {
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0
+                }
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn claude_code_notices_do_not_name_the_session_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("session.jsonl");
+        let rows = [claude_line("real", 5, 6, 7, 8), claude_notice("notice")];
+        std::fs::write(&path, rows.join("\n")).unwrap();
+
+        let usage = extract_claude_code_usage(&path).unwrap();
+        assert_eq!(usage.model.as_deref(), Some("claude-sonnet-5"));
+        assert_eq!(
+            [
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cache_write_tokens,
+                usage.cache_read_tokens
+            ],
+            [5, 6, 7, 8]
+        );
+    }
+
+    /// A session whose only answers were notices has no usage to report.
+    #[test]
+    fn claude_code_notices_alone_are_none_not_zero() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("session.jsonl");
+        std::fs::write(&path, claude_notice("notice")).unwrap();
+        assert!(extract_claude_code_usage(&path).is_none());
     }
 
     #[test]

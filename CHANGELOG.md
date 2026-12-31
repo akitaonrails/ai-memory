@@ -75,6 +75,11 @@ version in [`docs/changelog/`](docs/changelog/):
   in a usage record. Even a record with an output count could make the next
   response count earlier input again or hide the last session total. (#3377)
 
+- Fixed Claude Code sessions being recorded with the model `<synthetic>` when
+  the last answer in the transcript was a notice from Claude Code itself, such
+  as an API error. The session now keeps the last model that used tokens.
+  (#3443)
+
 ## [3.8.5] - 2026-12-27
 
 ### Fixed
