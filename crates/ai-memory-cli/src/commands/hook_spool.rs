@@ -6677,24 +6677,28 @@ mod tests {
         let spool = spool_dir(tmp.path());
         // Two events with distinct enqueue times; the second carries two failed
         // attempts. Names embed `created_ms`, so oldest-age comes from the name.
+        // Both ages are measured from one anchor, and the upper bound is the time
+        // the test itself took: a fixed one-second slack failed under a loaded
+        // full-suite run (302719 ms on a 32-thread host).
+        let anchor = now_ms();
         let mut old = entry_for("https://x/hook?event=old".into(), "{}".into(), None, false);
-        old.created_ms = now_ms().saturating_sub(5 * 60 * 1000);
+        old.created_ms = anchor.saturating_sub(5 * 60 * 1000);
         let mut new = entry_for("https://x/hook?event=new".into(), "{}".into(), None, false);
-        new.created_ms = now_ms().saturating_sub(60 * 1000);
+        new.created_ms = anchor.saturating_sub(60 * 1000);
         new.attempts = 2;
         enqueue(&spool, &old).unwrap();
         enqueue(&spool, &new).unwrap();
 
-        let before = now_ms();
         let health = spool_health(&spool);
+        let elapsed = now_ms().saturating_sub(anchor);
         assert_eq!(health.pending, 2);
         assert_eq!(health.retries_total, 2);
         let oldest = health
             .oldest_age_ms
             .expect("non-empty spool reports an age");
         assert!(
-            (5 * 60 * 1000..=5 * 60 * 1000 + 1_000).contains(&oldest),
-            "oldest age ~5m, got {oldest}ms (measured at {before})"
+            (5 * 60 * 1000..=5 * 60 * 1000 + elapsed).contains(&oldest),
+            "oldest age 5m plus at most the {elapsed}ms the test took, got {oldest}ms"
         );
     }
 
