@@ -70,6 +70,9 @@ version in [`docs/changelog/`](docs/changelog/):
   latest page versions in `ai-memory status --json`. The CLI previously
   reported only the vector total across all versions. (#3374)
 
+- Fixed `backfill` panicking when a pipeline stopped reading its report.
+  The exit status now reflects whether all selected sessions were imported. (#3454)
+
 - Clarified failed launch probes for projects selected by ID. The error now
   names the project ID, says whether it came from `--project-id` or the
   checkout's saved binding, and explains why that requires a reachable

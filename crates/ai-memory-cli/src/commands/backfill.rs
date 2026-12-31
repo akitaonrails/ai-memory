@@ -54,6 +54,7 @@ use super::run;
 use super::transcript_capture::{EventCapture, TranscriptCapture};
 use crate::config::Config;
 use crate::http_client::{ServerEndpoint, get_json, http_client, post_json};
+use crate::terminal::outln;
 
 /// Circuit breaker on total imported events across the whole bootstrap. Once
 /// reached, no further sessions are started; the remaining sessions are
@@ -1726,14 +1727,14 @@ fn finish(
     report: &BackfillReport,
 ) -> Result<()> {
     if args.json {
-        println!("{}", serde_json::to_string_pretty(report)?);
+        outln!("{}", serde_json::to_string_pretty(report)?)?;
         return Ok(());
     }
     if args.quiet {
         return Ok(());
     }
     if report.skipped_not_admitted {
-        println!(
+        outln!(
             "{}",
             crate::localization::format(
                 i18n,
@@ -1743,11 +1744,11 @@ fn finish(
                     ("value1", report.project.to_string())
                 ]
             )
-        );
+        )?;
         return Ok(());
     }
     if report.skipped_non_empty {
-        println!(
+        outln!(
             "{}",
             crate::localization::format(
                 i18n,
@@ -1757,11 +1758,11 @@ fn finish(
                     ("value1", report.project.to_string())
                 ]
             )
-        );
+        )?;
         return Ok(());
     }
     if report.dry_run {
-        println!(
+        outln!(
             "{}",
             crate::localization::format(
                 i18n,
@@ -1772,11 +1773,11 @@ fn finish(
                     ("value2", report.project.to_string())
                 ]
             )
-        );
+        )?;
         return Ok(());
     }
     if report.imported_sessions == 0 && report.failed_sessions == 0 {
-        println!(
+        outln!(
             "{}",
             crate::localization::format(
                 i18n,
@@ -1786,7 +1787,7 @@ fn finish(
                     ("value1", report.project.to_string())
                 ]
             )
-        );
+        )?;
         return Ok(());
     }
     let mut line = format!(
@@ -1803,7 +1804,7 @@ fn finish(
         ));
     }
     line.push_str(" Opt out with AI_MEMORY_BACKFILL_ON_START=false.");
-    println!("{line}");
+    outln!("{line}")?;
     Ok(())
 }
 
