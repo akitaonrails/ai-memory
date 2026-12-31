@@ -1711,7 +1711,7 @@ mod tests {
     /// directory that no longer exists.
     #[test]
     fn the_launch_project_resolves_like_the_thin_cli_and_nothing_else() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = ai_memory_test_support::tempdir_outside_any_checkout();
         let home = tmp.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
         let resolve = |dir: &Path| {

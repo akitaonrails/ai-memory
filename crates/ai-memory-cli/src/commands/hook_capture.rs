@@ -3414,7 +3414,7 @@ drop_subagent_captures = "true"
 
     #[test]
     fn marker_query_suffix_repo_root_non_git_keeps_project_implicit() {
-        let tmp = tempfile::TempDir::new().unwrap();
+        let tmp = ai_memory_test_support::tempdir_outside_any_checkout();
         let child = tmp.path().join("plain-dir");
         std::fs::create_dir_all(&child).unwrap();
         std::fs::write(
@@ -3512,7 +3512,7 @@ drop_subagent_captures = "true"
     fn marker_query_suffix_default_repo_root_non_git_keeps_project_implicit() {
         // Baked repo-root default, no marker, not a git tree: the strategy is
         // forwarded but no project is derived (server falls back to basename).
-        let tmp = tempfile::TempDir::new().unwrap();
+        let tmp = ai_memory_test_support::tempdir_outside_any_checkout();
         let child = tmp.path().join("plain-dir");
         std::fs::create_dir_all(&child).unwrap();
         let qs = marker_query_suffix(child.to_str().unwrap(), Some("repo-root"));

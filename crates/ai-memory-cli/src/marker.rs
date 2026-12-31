@@ -1753,7 +1753,7 @@ mod tests {
 
     #[test]
     fn marker_walk_outside_home_checks_only_cwd_without_a_checkout() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = ai_memory_test_support::tempdir_outside_any_checkout();
         let home = tmp.path().join("home");
         let outer = tmp.path().join("outside");
         let cwd = outer.join("plain");

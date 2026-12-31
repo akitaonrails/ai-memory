@@ -11549,7 +11549,12 @@ mod tests {
 
         let mut config = Config::load(None, Some(temp.path().join("data"))).unwrap();
         config.home_dir = Some(home.to_string_lossy().into_owned());
-        let env = EffectiveChildEnv::from_runtime(&config.runtime_env);
+        // Pinned so a contributor's own CLAUDE_CONFIG_DIR cannot leak in.
+        let env =
+            EffectiveChildEnv::from_runtime(&config.runtime_env).with_additional_overrides(&[(
+                "CLAUDE_CONFIG_DIR".to_string(),
+                home.join(".claude").to_string_lossy().into_owned(),
+            )]);
         let endpoint = ServerEndpoint::from_pair(Some("http://memory.example".into()), None);
         let previous = ManagedNativeSessionReference {
             agent: AgentKind::ClaudeCode,
@@ -14133,6 +14138,11 @@ mod tests {
                 vec![
                     ("FAKE_CALLS".into(), calls.display().to_string()),
                     ("FAKE_AGENTS".into(), listing.display().to_string()),
+                    // Pinned so a contributor's own CLAUDE_CONFIG_DIR cannot leak in.
+                    (
+                        "CLAUDE_CONFIG_DIR".into(),
+                        home.path().join(".claude").display().to_string(),
+                    ),
                 ],
                 &["--model", "test-model"],
             );
@@ -16889,11 +16899,18 @@ mod tests {
             std::fs::write(&transcript_path, &raw).unwrap();
 
             let config = launch_config(home.path(), data.path(), address);
+            // Pinned so a contributor's own CLAUDE_CONFIG_DIR cannot leak in.
+            let pinned_claude_env = || {
+                vec![(
+                    "CLAUDE_CONFIG_DIR".to_string(),
+                    home.path().join(".claude").display().to_string(),
+                )]
+            };
             let make_args = |native: &[&str]| {
                 let mut args = run_args(
                     RunHarnessChoice::Claude,
                     fake_claude.clone(),
-                    Vec::new(),
+                    pinned_claude_env(),
                     native,
                 );
                 args.no_jail = true;
@@ -17044,8 +17061,12 @@ mod tests {
             std::fs::set_permissions(&fake_claude_clear, std::fs::Permissions::from_mode(0o755))
                 .unwrap();
 
-            let mut clear_args =
-                run_args(RunHarnessChoice::Claude, fake_claude_clear, Vec::new(), &[]);
+            let mut clear_args = run_args(
+                RunHarnessChoice::Claude,
+                fake_claude_clear,
+                pinned_claude_env(),
+                &[],
+            );
             clear_args.no_jail = true;
             clear_args.no_autowire = true;
             let exit3 =

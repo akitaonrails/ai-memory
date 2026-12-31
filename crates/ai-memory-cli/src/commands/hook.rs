@@ -7177,7 +7177,7 @@ mod tests {
 
     #[test]
     fn file_target_routing_refuses_relative_external_and_mixed_project_paths() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = ai_memory_test_support::tempdir_outside_any_checkout();
         let source = tmp.path().join("source");
         let destination = tmp.path().join("destination");
         std::fs::create_dir_all(&source).unwrap();
@@ -7231,7 +7231,7 @@ mod tests {
     /// by that directory instead of minting a project.
     #[test]
     fn codex_tool_cwd_outside_any_checkout_routes_by_the_session_directory() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = ai_memory_test_support::tempdir_outside_any_checkout();
         let session = tmp.path().join("api");
         git2::Repository::init(&session).unwrap();
         let scratch = tmp.path().join("scratch1");
@@ -7418,7 +7418,7 @@ mod tests {
     /// agent's scratch cwd is left as reported.
     #[tokio::test]
     async fn codex_tool_event_from_a_scratch_workdir_spools_the_session_directory() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = ai_memory_test_support::tempdir_outside_any_checkout();
         let session = tmp.path().join("api");
         git2::Repository::init(&session).unwrap();
         let scratch = tmp.path().join("scratch1");
@@ -7486,7 +7486,7 @@ mod tests {
     /// under its own scope.
     #[tokio::test]
     async fn codex_scratch_workdir_cannot_escape_the_session_checkout_routing() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = ai_memory_test_support::tempdir_outside_any_checkout();
         let scratch = tmp.path().join("scratch1");
         std::fs::create_dir_all(&scratch).unwrap();
         let routed_away = repo_with_marker(tmp.path(), "routed", "server = \"nobody\"\n");
@@ -7967,7 +7967,7 @@ mod tests {
     /// and ordinary globs are still captured whole.
     #[tokio::test]
     async fn globs_searches_and_unreadable_targets_answer_to_another_checkout() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = ai_memory_test_support::tempdir_outside_any_checkout();
         let parent = tmp.path().join("work");
         let a = parent.join("a");
         let b = parent.join("b");
@@ -9511,6 +9511,14 @@ mod tests {
     /// `metadata-only` report means the spooled body is metadata only.
     #[tokio::test]
     async fn check_capture_report_matches_the_native_spool_decision() {
+        // The hook resolves markers against the live home, where a
+        // contributor's own `~/.ai-memory.toml` applies to every cwd.
+        if !ai_memory_test_support::running_with_empty_home() {
+            return ai_memory_test_support::rerun_with_empty_home(concat!(
+                module_path!(),
+                "::check_capture_report_matches_the_native_spool_decision"
+            ));
+        }
         let tmp = tempfile::tempdir().unwrap();
         let allowlist = Some(crate::cli::CaptureModeArg::Allowlist);
         // (name, marker, tool path, admits_capture, policy_admits_capture,
@@ -9736,7 +9744,7 @@ mod tests {
 
     #[tokio::test]
     async fn inactive_appends_only_the_file_field_and_active_keep_adds_protocol() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = ai_memory_test_support::tempdir_outside_any_checkout();
         let inactive_data = tmp.path().join("inactive-data");
         let inactive_payload =
             serde_json::json!({"cwd":tmp.path(),"tool_name":"Edit","tool_input":{"path":"public"}})
@@ -9821,7 +9829,7 @@ mod tests {
     /// metadata-only event carry no field, and an ignored path is not sent.
     #[tokio::test]
     async fn post_tool_use_carries_the_file_field_or_its_skip_reason() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = ai_memory_test_support::tempdir_outside_any_checkout();
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         std::fs::create_dir_all(repo.join("crates")).unwrap();
@@ -12663,6 +12671,14 @@ mod tests {
 
     #[tokio::test]
     async fn claude_user_prompt_does_not_fetch_the_handoff() {
+        // The hook resolves markers against the live home, where a
+        // contributor's own `~/.ai-memory.toml` applies to every cwd.
+        if !ai_memory_test_support::running_with_empty_home() {
+            return ai_memory_test_support::rerun_with_empty_home(concat!(
+                module_path!(),
+                "::claude_user_prompt_does_not_fetch_the_handoff"
+            ));
+        }
         let tmp = tempfile::tempdir().unwrap();
         let (base, mut requests) = serve_requests("200 OK", "AMWS-HANDOFF-DELTA").await;
         let mut args = kimi_hook_args("user-prompt", &base);
@@ -14266,6 +14282,14 @@ mod tests {
 
     #[tokio::test]
     async fn ordinary_prompt_does_not_fetch_a_recap() {
+        // The hook resolves markers against the live home, where a
+        // contributor's own `~/.ai-memory.toml` applies to every cwd.
+        if !ai_memory_test_support::running_with_empty_home() {
+            return ai_memory_test_support::rerun_with_empty_home(concat!(
+                module_path!(),
+                "::ordinary_prompt_does_not_fetch_a_recap"
+            ));
+        }
         let tmp = tempfile::tempdir().unwrap();
         let (base, mut requests) = serve_requests("200 OK", "RECAP-BODY").await;
         let stdout = run_hook(
@@ -16806,7 +16830,7 @@ mod tests {
         const RUN_ID: &str = "0195f4a0-1111-7222-8333-444455556666";
 
         if std::env::var_os(SUBPROCESS_MARKER).is_none() {
-            let child_env_dir = tempfile::TempDir::new().unwrap();
+            let child_env_dir = ai_memory_test_support::tempdir_outside_any_checkout();
             let child_home = child_env_dir.path().join("home");
             let child_claude = child_home.join(".claude");
             fs::create_dir_all(&child_claude).unwrap();
@@ -16887,7 +16911,7 @@ mod tests {
             );
         }
 
-        let tmp = tempfile::TempDir::new().unwrap();
+        let tmp = ai_memory_test_support::tempdir_outside_any_checkout();
         let home = tmp.path().join("home");
         let data_isolated = tmp.path().join("data-isolated");
         let data_proc = tmp.path().join("data-proc");

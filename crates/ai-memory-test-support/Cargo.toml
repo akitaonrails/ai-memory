@@ -18,6 +18,8 @@ doctest = false
 [dependencies]
 # Same version ai-memory-cli uses; only for `refusing_port`.
 socket2 = "0.6.3"
+# Only for `tempdir_outside_any_checkout` and `rerun_with_empty_home`.
+tempfile.workspace = true
 
 [lints]
 workspace = true

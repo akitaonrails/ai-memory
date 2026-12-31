@@ -1248,7 +1248,7 @@ mod tests {
     /// checkout are imported whole.
     #[test]
     fn globs_and_searches_reaching_another_checkout_honor_its_policy() {
-        let parent = tempfile::tempdir().unwrap();
+        let parent = ai_memory_test_support::tempdir_outside_any_checkout();
         let (a, b) = (parent.path().join("a"), parent.path().join("b"));
         for dir in [&a, &b] {
             std::fs::create_dir_all(dir).unwrap();

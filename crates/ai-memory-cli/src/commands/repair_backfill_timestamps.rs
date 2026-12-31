@@ -159,6 +159,22 @@ async fn build_candidates(
     cwd: &Path,
     sessions: &[SessionRef],
 ) -> (Vec<SessionTimesItem>, usize) {
+    build_candidates_with(home, cwd, sessions, |harness| {
+        relocated_session_dir(harness, home, cwd)
+    })
+    .await
+}
+
+/// [`build_candidates`] with the relocation lookup passed in, for the same
+/// reason as `backfill::collect_local_sessions_with`: tests pass `|_| None` so
+/// a developer's `CLAUDE_CONFIG_DIR` cannot hide a fixture planted under a
+/// temporary `$HOME`.
+async fn build_candidates_with(
+    home: &Path,
+    cwd: &Path,
+    sessions: &[SessionRef],
+    session_dir_for: impl Fn(ManagedHarness) -> Option<std::path::PathBuf>,
+) -> (Vec<SessionTimesItem>, usize) {
     // A small, fixed set of harnesses: a linear scan avoids requiring `Hash`
     // on `ManagedHarness` for a handful of entries.
     let mut session_dirs: Vec<(ManagedHarness, Option<std::path::PathBuf>)> = Vec::new();
@@ -168,7 +184,7 @@ async fn build_candidates(
         let session_dir = match session_dirs.iter().find(|(h, _)| *h == session.harness) {
             Some((_, dir)) => dir.clone(),
             None => {
-                let dir = relocated_session_dir(session.harness, home, cwd);
+                let dir = session_dir_for(session.harness);
                 session_dirs.push((session.harness, dir.clone()));
                 dir
             }
@@ -457,7 +473,8 @@ mod tests {
         )
         .await;
         assert!(limit_hit.is_empty(), "{limit_hit:?}");
-        let (items, uncaptured) = build_candidates(home.path(), cwd.path(), &sessions).await;
+        let (items, uncaptured) =
+            build_candidates_with(home.path(), cwd.path(), &sessions, |_| None).await;
         assert_eq!(uncaptured, 0, "{items:?}");
         let claude_item = items
             .iter()

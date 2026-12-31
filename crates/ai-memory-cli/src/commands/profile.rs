@@ -897,7 +897,7 @@ mod tests {
 
     #[test]
     fn the_root_is_the_nearest_checkout() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ai_memory_test_support::tempdir_outside_any_checkout();
         let repo = dir.path().join("repo");
         let nested = repo.join("crates").join("x");
         std::fs::create_dir_all(&nested).unwrap();
