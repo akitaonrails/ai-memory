@@ -1,6 +1,7 @@
 //! `ai-memory backup-agents` — snapshot AI agent configurations,
 //! skills, plugins, and instructions into a portable archive.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -1203,6 +1204,23 @@ pub fn discover_assets(
             ".vscode/mcp.json",
             "project/vscode/mcp.json",
         );
+    }
+
+    if want_global && want_project {
+        // Project assets restore under cwd. A global asset already at that
+        // path would give restore two entries for one destination. Check
+        // after discovery so the global owner wins in either agent order.
+        let shared: HashSet<_> = assets
+            .iter()
+            .filter(|asset| {
+                asset.scope == AgentAssetScope::Global
+                    && asset.source_path == cwd.join(&asset.target_relative)
+            })
+            .map(|asset| asset.target_relative.clone())
+            .collect();
+        assets.retain(|asset| {
+            asset.scope == AgentAssetScope::Global || !shared.contains(&asset.target_relative)
+        });
     }
 
     Ok(assets)

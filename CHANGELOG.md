@@ -45,6 +45,10 @@ version in [`docs/changelog/`](docs/changelog/):
   and passed straight into the child environment. A file that exceeds a
   bound is refused before the harness starts. (#3419)
 
+- Fixed `backup-agents` archiving the same file twice when both scopes
+  found it. Running the backup from the home directory could produce
+  an archive that `restore-agents` refused there. (#3452)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
