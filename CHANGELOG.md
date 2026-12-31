@@ -36,6 +36,9 @@ version in [`docs/changelog/`](docs/changelog/):
   and **Compare selected** now return to the last page of visible versions
   in one step and keep the selected comparison. (#3360)
 
+- Fixed the web search form dropping an explicit result limit when
+  changing filters or requesting a ranking explanation. The link to
+  search all projects also keeps the limit and the explanation setting. (#3372)
 ## [3.8.5] - 2026-12-27
 
 ### Fixed
