@@ -53,6 +53,10 @@ version in [`docs/changelog/`](docs/changelog/):
   The picker now counts session starts and observations when sorting
   projects and showing their age, even before the first wiki page. (#3453)
 
+- Fixed `ai-memory lint` panicking after the server had finished a lint
+  pass when a downstream reader closed the report pipe early. Other
+  output errors now return a regular command failure. (#3490)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
