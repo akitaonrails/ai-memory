@@ -35,6 +35,12 @@ version in [`docs/changelog/`](docs/changelog/):
   holds every page, session and message in the data directory and used to
   take the process umask (`0644` on a default setup), readable by other
   local users. (#3408)
+
+- Gave the auto-improve reviewer the same wikilink guidance as
+  consolidation and bootstrap. Its prompt now asks the model to link a
+  proposed page by path to related pages from the existing-page list in
+  its input, so promoted gotchas, decisions, concepts and rules no longer
+  stand alone in the graph. (#3456)
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.

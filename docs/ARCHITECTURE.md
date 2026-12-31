@@ -159,7 +159,9 @@ from hook paths.
    that summary into a richer durable page or fans out into a
    multi-page batch under `concepts/`, `decisions/`, `gotchas/`. Consolidation
    prompts preserve the source material's dominant natural language and ask
-   the model to connect related pages with path-based wikilinks. The existing
+   the model to connect related pages with path-based wikilinks. The
+   auto-improve reviewer prompt carries the same guidance and names the
+   existing pages its input lists as link targets. The existing
    titles block pairs each title with its project-relative path. A title
    and path that do not fit the block's budget are omitted together.
    When the model still links a page by its title (`[[Rotate service logs]]`),
