@@ -18,6 +18,7 @@
 //! list.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -27,9 +28,9 @@ use ai_memory_core::SessionId;
 use ai_memory_workstream::{ManagedHarness, export_transcript_delta_page, export_transcript_page};
 
 use super::backfill::{
-    MAX_BACKFILL_PAGES_PER_SESSION, SessionRef, collect_local_sessions, next_transcript_cursor,
+    MAX_BACKFILL_PAGES_PER_SESSION, SessionRef, collect_local_sessions, import_session_dir,
+    next_transcript_cursor,
 };
-use super::doctor::relocated_session_dir;
 use super::run;
 use super::show::terminal_text;
 use crate::cli::RepairBackfillTimestampsArgs;
@@ -158,9 +159,10 @@ async fn build_candidates(
     home: &Path,
     cwd: &Path,
     sessions: &[SessionRef],
+    env: &dyn Fn(&str) -> Option<OsString>,
 ) -> (Vec<SessionTimesItem>, usize) {
     build_candidates_with(home, cwd, sessions, |harness| {
-        relocated_session_dir(harness, home, cwd)
+        import_session_dir(home, cwd, harness, env)
     })
     .await
 }
@@ -224,8 +226,9 @@ pub async fn run(config: &Config, args: RepairBackfillTimestampsArgs) -> Result<
     // local native session (across every scanned harness) whose recorded cwd
     // matches this checkout. Sharing it means this command looks at exactly
     // the sessions `backfill` itself would have found.
-    let (sessions, limit_hit) = collect_local_sessions(&home, &cwd, None).await;
-    let (items, uncaptured) = build_candidates(&home, &cwd, &sessions).await;
+    let env = |name: &str| config.runtime_env.var_os(name);
+    let (sessions, limit_hit) = collect_local_sessions(&home, &cwd, None, &env).await;
+    let (items, uncaptured) = build_candidates(&home, &cwd, &sessions, &env).await;
 
     if items.is_empty() {
         if args.json {
@@ -427,6 +430,91 @@ mod tests {
             session_time_span(home.path(), cwd.path(), None, &session).await,
             None
         );
+    }
+
+    /// The repair reads a Qwen Code session from the store `backfill`
+    /// imported it from, wherever the user settings or the captured
+    /// `QWEN_HOME` moved that store. Resolving it without the launch roots
+    /// looked under the default `~/.qwen` and reported the session as never
+    /// captured.
+    #[tokio::test]
+    async fn build_candidates_reads_a_relocated_qwen_store() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let home = root.join("home");
+        let cwd = root.join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let session_id = "129fb520-b2ec-4e15-abf0-5f066da4c94b";
+        let plant = |store: &Path| {
+            let chats = store.join("projects").join("fixture").join("chats");
+            std::fs::create_dir_all(&chats).unwrap();
+            let record = serde_json::json!({
+                "uuid": "u1",
+                "parentUuid": null,
+                "sessionId": session_id,
+                "timestamp": "2026-12-08T00:21:56.803Z",
+                "cwd": cwd,
+                "type": "user",
+                "message": {"role": "user", "parts": [{"text": "hello"}]},
+            });
+            std::fs::write(
+                chats.join(format!("{session_id}.jsonl")),
+                format!("{record}\n"),
+            )
+            .unwrap();
+        };
+        // No machine-wide Qwen settings may leak into the fixture.
+        let missing = root.join("no-system-settings.json").into_os_string();
+        let settings_env = vec![
+            ("QWEN_CODE_SYSTEM_SETTINGS_PATH", missing.clone()),
+            ("QWEN_CODE_SYSTEM_DEFAULTS_PATH", missing),
+        ];
+        let mut qwen_home_env = settings_env.clone();
+        qwen_home_env.push(("QWEN_HOME", "~/relocated-qwen".into()));
+        let settings_store = home.join("qwen-runtime");
+        std::fs::create_dir_all(home.join(".qwen")).unwrap();
+        std::fs::write(
+            home.join(".qwen/settings.json"),
+            "{\"advanced\": {\"runtimeOutputDir\": \"~/qwen-runtime\"}}\n",
+        )
+        .unwrap();
+        let qwen_home_store = home.join("relocated-qwen");
+
+        for (vars, store) in [
+            (&settings_env, &settings_store),
+            (&qwen_home_env, &qwen_home_store),
+        ] {
+            if store == &qwen_home_store {
+                std::fs::remove_dir_all(&settings_store).unwrap();
+            }
+            plant(store);
+            let env = |name: &str| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.clone())
+            };
+            let (sessions, _) = collect_local_sessions(&home, &cwd, None, &env).await;
+            assert!(
+                sessions
+                    .iter()
+                    .any(|session| session.harness == ManagedHarness::Qwen),
+                "backfill must list the session in {}: {sessions:?}",
+                store.display()
+            );
+            let (items, uncaptured) = build_candidates(&home, &cwd, &sessions, &env).await;
+            assert_eq!(uncaptured, 0, "{} was not read: {items:?}", store.display());
+            let item = items
+                .iter()
+                .find(|item| item.session_id == session_id)
+                .unwrap_or_else(|| panic!("no candidate for {session_id} in {items:?}"));
+            assert_eq!(
+                item.started_at_us,
+                "2026-12-08T00:21:56.803Z"
+                    .parse::<jiff::Timestamp>()
+                    .unwrap()
+                    .as_microsecond()
+            );
+        }
     }
 
     /// End-to-end proof that this command's own candidate-building reads a
