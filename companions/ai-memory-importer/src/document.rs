@@ -658,7 +658,12 @@ fn extract_pptx(bytes: &[u8]) -> Result<String> {
             bail!("PPTX slide relationship points to missing entry {name:?}");
         };
         let slide_text = xml_text(&xml)?;
-        has_text |= has_extractable_text(&slide_text);
+        // Keep visible slide numbers in the output, but a scanned deck with
+        // automatic numbering still has no text to import. Only check again
+        // while looking for the first content and a field could be present.
+        if !has_text && has_extractable_text(&slide_text) {
+            has_text = !xml.contains("fld") || has_extractable_text(&xml_text_part(&xml, true)?);
+        }
         push_bounded(&mut output, &format!("## Slide {}\n\n", position + 1))?;
         push_bounded(&mut output, &slide_text)?;
         push_bounded(&mut output, "\n\n")?;
@@ -1609,7 +1614,7 @@ fn xml_text(xml: &str) -> Result<String> {
     xml_text_part(xml, false)
 }
 
-fn xml_text_part(xml: &str, speaker_notes: bool) -> Result<String> {
+fn xml_text_part(xml: &str, skip_slide_numbers: bool) -> Result<String> {
     let mut reader = NsReader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut output = String::new();
@@ -1677,9 +1682,8 @@ fn xml_text_part(xml: &str, speaker_notes: bool) -> Result<String> {
             {
                 skipped_depth = 1;
             }
-            // A generated slide number alone must not make an empty notes part count as text.
             Event::Start(tag)
-                if speaker_notes
+                if skip_slide_numbers
                     && tag.local_name().as_ref() == "fld"
                     && is_slide_number_field(&reader, &tag)? =>
             {
@@ -2688,6 +2692,50 @@ mod tests {
             "{}",
             plan.body
         );
+    }
+
+    #[test]
+    fn pptx_generated_slide_number_alone_is_not_extractable_text() {
+        let temp = TempDir::new().unwrap();
+        let file = temp.path().join("number.pptx");
+        for (field, expected) in [
+            (r#"<d:fld type="slidenum"><d:t>1</d:t></d:fld>"#, None),
+            ("<d:r><d:t>1</d:t></d:r>", Some("1")),
+            (
+                r#"<d:fld type="datetime1"><d:t>2026</d:t></d:fld>"#,
+                Some("2026"),
+            ),
+        ] {
+            let slide = format!(
+                r#"<p:sld xmlns:p="p" xmlns:d="http://purl.oclc.org/ooxml/drawingml/main">
+                    <p:pic/><d:p>{field}</d:p>
+                </p:sld>"#
+            );
+            write_zip(
+                &file,
+                &[
+                    (
+                        "ppt/presentation.xml",
+                        r#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>"#,
+                    ),
+                    (
+                        "ppt/_rels/presentation.xml.rels",
+                        r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>"#,
+                    ),
+                    ("ppt/slides/slide1.xml", &slide),
+                ],
+            );
+            let plan = plan_document(&file, "w", "p", DEFAULT_DEST_PREFIX, None);
+            if let Some(expected) = expected {
+                assert!(plan.unwrap().body.lines().any(|line| line == expected));
+            } else {
+                assert!(
+                    plan.unwrap_err()
+                        .to_string()
+                        .contains("no extractable text")
+                );
+            }
+        }
     }
 
     #[test]

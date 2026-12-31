@@ -312,7 +312,9 @@ Office relationship namespace, including the Transitional and Strict variants.
 PPTX imports follow the presentation's slide order when the deck contains
 PowerPoint sections. They accept the Open XML SDK's unnumbered
 `ppt/slides/slide.xml` and `ppt/notesSlides/notesSlide.xml` alongside numbered
-slide and notes parts.
+slide and notes parts. Visible slide numbers stay in the extracted text.
+A deck whose only text is automatically generated slide numbers still
+needs OCR before import.
 
 VTT/SRT files accept LF, CRLF, or CR line endings and any number of blank lines
 between cues. WebVTT skips comments, styles, and regions. When the next line

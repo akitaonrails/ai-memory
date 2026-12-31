@@ -74,6 +74,10 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed the TypeScript SDK silently dropping `appliesTo` and `enforcedBy`
   when a single-page input was reused in `pages.writeBatch`. The SDK now
   rejects the batch before it can erase profile metadata. (#3394)
+
+- Fixed the document importer accepting a PPTX whose only text was
+  automatically generated slide numbers. Decks with other text still
+  keep visible slide numbers and the original slide order. (#3404)
 ## [3.8.5] - 2026-12-27
 
 ### Fixed
