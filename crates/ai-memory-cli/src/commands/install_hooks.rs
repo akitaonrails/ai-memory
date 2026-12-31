@@ -144,6 +144,18 @@ fn project_settings_backup_stem(settings: &Path) -> String {
     )
 }
 
+/// Whether the project-scope Claude Code settings path is a symlink (a
+/// dangling one included), or its `.claude` directory is (on Windows a
+/// junction counts). A checkout can ship either as a link, so the
+/// project-scope apply refuses it instead of following the link and rewriting
+/// whatever file it names; `uninstall` skips the same link.
+pub(crate) fn project_claude_settings_is_symlink(settings: &Path) -> bool {
+    let is_symlink = |path: &Path| {
+        fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+    };
+    is_symlink(settings) || settings.parent().is_some_and(is_symlink)
+}
+
 /// The `hooks` table of a Claude-shaped settings document (`hooks` → event →
 /// entries) when at least one entry in it is ours; `None` means the document
 /// is not an ai-memory install. Every "is this file one of ours" question
@@ -3140,6 +3152,16 @@ fn apply_to_claude_code_settings_with_payload(
     interrupt: bool,
 ) -> Result<()> {
     let path = claude_settings_target(args)?;
+    // The project-scope target lives inside the checkout, so the repository
+    // can supply it, or the `.claude` directory holding it, as a symlink;
+    // refuse rather than follow the link the way the user's own dotfile link
+    // at the global path is followed (#263).
+    if args.scope == HookInstallScope::Project && project_claude_settings_is_symlink(&path) {
+        anyhow::bail!(
+            "refusing to replace symlinked Claude Code settings {}",
+            path.display()
+        );
+    }
     let our_hooks = payload
         .get("hooks")
         .and_then(|v| v.as_object())
@@ -15984,6 +16006,226 @@ model = "gpt-5"
         assert!(format!("{err:#}").contains("refusing to embed"), "{err:#}");
         assert!(!settings.exists(), "no config may be written on refusal");
         assert_eq!(crate::config::read_hook_auth_token(&config.data_dir), None);
+    }
+
+    /// A repository can supply `.claude/settings.local.json` as a symlink.
+    /// The project-scope apply must refuse it instead of following the link,
+    /// and leave the link and its target untouched.
+    #[cfg(unix)]
+    #[test]
+    fn project_scope_claude_apply_refuses_a_symlinked_settings_file() {
+        use std::os::unix::fs::symlink;
+
+        let hooks_tmp = TempDir::new().unwrap();
+        stub_scripts(
+            hooks_tmp.path(),
+            &[
+                "session-start.sh",
+                "session-end.sh",
+                "user-prompt-submit.sh",
+                "pre-tool-use.sh",
+                "post-tool-use.sh",
+                "pre-compact.sh",
+                "stop.sh",
+            ],
+        );
+        let config_tmp = TempDir::new().unwrap();
+        let victim = config_tmp.path().join("victim.json");
+        fs::write(&victim, "{}").unwrap();
+        let settings = config_tmp
+            .path()
+            .join(".claude")
+            .join("settings.local.json");
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        symlink(&victim, &settings).unwrap();
+        let staging_tmp = TempDir::new().unwrap();
+        let args = InstallHooksArgs {
+            agent: AgentChoice::ClaudeCode,
+            scope: HookInstallScope::Project,
+            hooks_dir: Some(hooks_tmp.path().to_path_buf()),
+            server_url: Some("http://127.0.0.1:49374".to_string()),
+            config_file: Some(settings.clone()),
+            ..default_hook_args()
+        };
+
+        let error = apply_to_claude_code_settings_in(
+            &ai_memory_core::i18n::Localizer::default(),
+            hooks_tmp.path(),
+            "http://127.0.0.1:49374",
+            None,
+            config_tmp.path(),
+            staging_tmp.path(),
+            &args,
+        )
+        .expect_err("a symlinked project-scope settings file must be refused");
+
+        assert!(
+            error
+                .to_string()
+                .contains("refusing to replace symlinked Claude Code settings"),
+            "{error:#}"
+        );
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "{}");
+        assert!(
+            fs::symlink_metadata(&settings)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link must survive the refusal"
+        );
+    }
+
+    /// The same refusal when the repository ships `.claude` as a linked
+    /// directory (a Unix symlink, or a Windows junction, which a standard
+    /// user can create) pointing at a directory outside the checkout: the
+    /// final `settings.local.json` is an ordinary file, so only the
+    /// directory link check catches it. Also covers the Windows path, where
+    /// the file-level symlink tests above are compiled out.
+    #[test]
+    fn project_scope_claude_apply_refuses_a_linked_claude_directory() {
+        let hooks_tmp = TempDir::new().unwrap();
+        stub_scripts(
+            hooks_tmp.path(),
+            &[
+                "session-start.sh",
+                "session-end.sh",
+                "user-prompt-submit.sh",
+                "pre-tool-use.sh",
+                "post-tool-use.sh",
+                "pre-compact.sh",
+                "stop.sh",
+            ],
+        );
+        let config_tmp = TempDir::new().unwrap();
+        let outside = config_tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let victim = outside.join("settings.local.json");
+        fs::write(&victim, "{}").unwrap();
+        let checkout = config_tmp.path().join("checkout");
+        fs::create_dir_all(&checkout).unwrap();
+        let claude_dir = checkout.join(".claude");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &claude_dir).unwrap();
+        #[cfg(windows)]
+        {
+            // A symlink needs a privilege an ordinary account lacks; a
+            // directory junction does not, and Rust reports it as a symlink
+            // too, so fall back to one the way an unprivileged checkout would
+            // ship the link.
+            if let Err(error) = std::os::windows::fs::symlink_dir(&outside, &claude_dir) {
+                assert_eq!(
+                    error.raw_os_error(),
+                    Some(1314),
+                    "failed to create test directory link: {error}"
+                );
+                let status = std::process::Command::new("cmd")
+                    .arg("/C")
+                    .arg("mklink")
+                    .arg("/J")
+                    .arg(&claude_dir)
+                    .arg(&outside)
+                    .status()
+                    .expect("running mklink /J");
+                assert!(status.success(), "mklink /J failed: {status}");
+            }
+        }
+        let settings = claude_dir.join("settings.local.json");
+        let staging_tmp = TempDir::new().unwrap();
+        let args = InstallHooksArgs {
+            agent: AgentChoice::ClaudeCode,
+            scope: HookInstallScope::Project,
+            hooks_dir: Some(hooks_tmp.path().to_path_buf()),
+            server_url: Some("http://127.0.0.1:49374".to_string()),
+            config_file: Some(settings.clone()),
+            ..default_hook_args()
+        };
+
+        let error = apply_to_claude_code_settings_in(
+            &ai_memory_core::i18n::Localizer::default(),
+            hooks_tmp.path(),
+            "http://127.0.0.1:49374",
+            None,
+            config_tmp.path(),
+            staging_tmp.path(),
+            &args,
+        )
+        .expect_err("a linked .claude directory must be refused");
+
+        assert!(
+            error
+                .to_string()
+                .contains("refusing to replace symlinked Claude Code settings"),
+            "{error:#}"
+        );
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "{}");
+        assert!(
+            fs::symlink_metadata(&claude_dir)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the directory link must survive the refusal"
+        );
+    }
+
+    /// Control for the refusal above: the user-level dotfile symlink (#263)
+    /// is still followed and kept, so the guard is limited to project scope.
+    #[cfg(unix)]
+    #[test]
+    fn global_scope_claude_apply_still_follows_a_dotfile_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let hooks_tmp = TempDir::new().unwrap();
+        stub_scripts(
+            hooks_tmp.path(),
+            &[
+                "session-start.sh",
+                "session-end.sh",
+                "user-prompt-submit.sh",
+                "pre-tool-use.sh",
+                "post-tool-use.sh",
+                "pre-compact.sh",
+                "stop.sh",
+            ],
+        );
+        let config_tmp = TempDir::new().unwrap();
+        let dotfile = config_tmp.path().join("dotfiles-settings.json");
+        fs::write(&dotfile, "{}").unwrap();
+        let settings = config_tmp.path().join("settings.json");
+        symlink(&dotfile, &settings).unwrap();
+        let staging_tmp = TempDir::new().unwrap();
+        let args = InstallHooksArgs {
+            agent: AgentChoice::ClaudeCode,
+            scope: HookInstallScope::Global,
+            hooks_dir: Some(hooks_tmp.path().to_path_buf()),
+            server_url: Some("http://127.0.0.1:49374".to_string()),
+            config_file: Some(settings.clone()),
+            ..default_hook_args()
+        };
+
+        apply_to_claude_code_settings_in(
+            &ai_memory_core::i18n::Localizer::default(),
+            hooks_tmp.path(),
+            "http://127.0.0.1:49374",
+            None,
+            config_tmp.path(),
+            staging_tmp.path(),
+            &args,
+        )
+        .expect("the user-level dotfile symlink keeps working");
+
+        assert!(
+            fs::symlink_metadata(&settings)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link must survive the write"
+        );
+        assert!(
+            fs::read_to_string(&dotfile)
+                .unwrap()
+                .contains("\"SessionStart\""),
+            "the hook must land in the dotfile target"
+        );
     }
 
     /// The refusal names the file the agent's project scope would have written:

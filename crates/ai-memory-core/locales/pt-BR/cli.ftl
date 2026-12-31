@@ -678,6 +678,7 @@ cli-status-server-reachable-forbidden = servidor acessível em { $url }, mas o s
 cli-status-server-reachable-error = servidor acessível em { $url }, retornou status { $status }
 cli-status-server-reachable-unprocessed = servidor acessível em { $url }, mas a resposta não pôde ser processada
 cli-uninstall-warning-skipping-the-active-omp-profile-error = aviso: ignorando o perfil OMP ativo: { $value0 }
+cli-uninstall-warning-skipping-symlinked-claude-settings = aviso: ignorando as configurações do Claude Code que são link simbólico: { $value0 }
 cli-uninstall-getting-cwd-for-hook-removal = obtendo CWD para remoção de hooks
 cli-uninstall-getting-cwd-for-instruction-removal = obtendo CWD para remoção de instruções
 cli-uninstall-getting-cwd-for-skill-removal = obtendo CWD para remoção de skills

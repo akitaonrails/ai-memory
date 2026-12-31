@@ -17,6 +17,13 @@ version in [`docs/changelog/`](docs/changelog/):
   the confirmation command. Running it from another checkout on the same
   server could move sessions from the wrong workspace. (#3396)
 
+- Refused `ai-memory install-hooks --agent claude-code --scope project --apply`
+  when the checkout's `.claude/settings.local.json`, or the `.claude` directory
+  holding it, is a symlink (a Windows junction counts). The install used to
+  follow the link and rewrite the file it named. `uninstall` skips the same
+  link with a warning instead of rewriting it. The user-level
+  `~/.claude/settings.json` dotfile symlink still works as before. (#3399)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
