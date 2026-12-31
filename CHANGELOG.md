@@ -146,6 +146,10 @@ version in [`docs/changelog/`](docs/changelog/):
   another project or another operator's run imported them. A purge is refused with `409` while a managed run holds the
   session, and a later sync of a purged session stores nothing. A message that
   another project has not read yet is deleted too. (#3279)
+- Fixed `redact --rescrub` leaving paths out of its git history list when
+  they held the same bytes as a path already listed, such as the old name of a
+  renamed page or a copy in another project. Every path that held a matching
+  version is now listed. (#3525)
 - Fixed the TypeScript SDK's `api.search` and `api.searchExplain` treating
   `null` filters and limits as the string `"null"` on GET requests. JavaScript
   callers can now omit these values with `null` on every search path. (#3278)
