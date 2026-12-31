@@ -31,6 +31,9 @@ version in [`docs/changelog/`](docs/changelog/):
   checkout's saved binding, and explains why that requires a reachable
   server. (#3349)
 
+- Preserved literal template markers in the macOS menu bar LaunchAgent's
+  binary and home paths when rendering its plist.
+
 ### Security
 
 - `ai-memory restore` no longer brings back a file named `HEAD` outside the

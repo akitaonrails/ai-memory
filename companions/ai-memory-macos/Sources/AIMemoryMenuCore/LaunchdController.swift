@@ -33,9 +33,11 @@ public struct LaunchdController: Sendable {
         home: URL,
         dataDir: URL?
     ) -> String {
-        var rendered = template
-            .replacingOccurrences(of: "__AI_MEMORY_BIN__", with: xmlEscape(binary.path))
-            .replacingOccurrences(of: "__HOME__", with: xmlEscape(home.path))
+        // A path can contain the other placeholder. Only expand template text.
+        let escapedHome = xmlEscape(home.path)
+        var rendered = template.components(separatedBy: "__AI_MEMORY_BIN__")
+            .map { $0.replacingOccurrences(of: "__HOME__", with: escapedHome) }
+            .joined(separator: xmlEscape(binary.path))
         if let dataDir {
             let env = """
               <key>EnvironmentVariables</key>

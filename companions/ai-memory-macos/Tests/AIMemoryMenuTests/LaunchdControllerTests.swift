@@ -124,8 +124,8 @@ struct LaunchdControllerTests {
         let root = FileManager.default.temporaryDirectory
             .appending(path: "ai-memory-plist-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
-        let home = root.appending(path: "Ada & Bob <home>")
-        let binary = root.appending(path: "R&D/AI Memory.app/Contents/Resources/runtime/ai-memory")
+        let home = root.appending(path: "Ada & Bob __AI_MEMORY_BIN__ <home>")
+        let binary = root.appending(path: "R&D/__HOME__/AI Memory.app/Contents/Resources/runtime/ai-memory")
         let dataDir = home.appending(path: "Memory & Notes")
         let controller = LaunchdController(home: home)
 
