@@ -87,6 +87,10 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed the document importer accepting a PPTX whose only text was
   automatically generated slide numbers. Decks with other text still
   keep visible slide numbers and the original slide order. (#3404)
+
+- Fixed `ai-memory-wikisync` reporting a conflict on the first edit of an
+  older export when the server page had a null or blank `title`. The title
+  now keeps following the heading after the edit. (#3431)
 ## [3.8.5] - 2026-12-27
 
 ### Fixed

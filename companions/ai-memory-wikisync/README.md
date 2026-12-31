@@ -94,6 +94,7 @@ Only the fields `memory_write_page` accepts and this tool round-trips appear:
 any), `pinned` (when true), and `tier` (when it is not the default
 `semantic`). A title the server derives from the body's first `# ` heading
 or the path is left out, so after an import it still follows the heading.
+This includes pages whose server frontmatter has a null or blank `title`.
 A `title:` line an earlier version exported for such a title is dropped on
 the next import or, in a clone without sync state, rewritten away; one you
 add in Git is sent as the page's title. The values are JSON strings and

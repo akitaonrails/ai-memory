@@ -2953,9 +2953,19 @@ async fn sync_upgrades_a_slice_one_export_without_importing() {
 /// the next sync rewrites the file without the line.
 #[tokio::test]
 async fn an_old_export_of_a_derived_title_does_not_pin_it_on_the_first_edit() {
+    assert_first_edit_keeps_derived_title(json!({})).await;
+}
+
+#[tokio::test]
+async fn an_old_export_with_a_null_or_blank_server_title_keeps_following_the_heading() {
+    assert_first_edit_keeps_derived_title(json!({"title": null})).await;
+    assert_first_edit_keeps_derived_title(json!({"title": "  "})).await;
+}
+
+async fn assert_first_edit_keeps_derived_title(frontmatter: serde_json::Value) {
     let mut page = decision();
     page.explicit_title = false;
-    page.frontmatter = json!({});
+    page.frontmatter = frontmatter;
     page.pinned = false;
     let version = page.id.clone();
     let (addr, fixture) = serve(Fixture::with_pages(vec![page])).await;
