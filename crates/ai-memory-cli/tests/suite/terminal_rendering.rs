@@ -1081,6 +1081,64 @@ async fn one_time_secrets_fail_when_stdout_is_closed(
     assert!(!stderr.contains("panicked"), "{stderr}");
 }
 
+/// A write that fails for another reason than a closed pipe (a full device)
+/// loses the one-time secret too, so the error must still name the remedy and
+/// never move the secret to stderr (#3476).
+#[cfg(target_os = "linux")]
+#[rstest::rstest]
+#[case::api_key_add(
+    &["api-key", "add", "--username", "user", "--label", "label"], "/admin/api-credentials",
+    json!({"credential": {"id": "key-1", "user_id": "user", "label": "label", "created_at": 0},
+        "token": "aim_fixture_secret"}),
+    "aim_fixture_secret", "ai-memory api-key rotate key-1")]
+#[case::user_add(
+    &["user", "add-human", "--username", "user"], "/admin/human-users",
+    json!({"user": {"id": "user", "username": "user", "created_at": 0},
+        "temporary_password": "fixture-temporary-secret"}),
+    "fixture-temporary-secret", "ai-memory user reset-password user")]
+#[tokio::test]
+async fn one_time_secrets_name_the_remedy_when_stdout_is_full(
+    #[case] args: &[&str],
+    #[case] path: &str,
+    #[case] body: Value,
+    #[case] secret: &str,
+    #[case] remedy: &str,
+    #[values(false, true)] json: bool,
+) {
+    let fixture = Fixture::json(path, body).await;
+    let mut args = args.to_vec();
+    if json {
+        args.push("--json");
+    }
+    let root = tempfile::tempdir().unwrap();
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let output = tokio::time::timeout(
+        Duration::from_secs(30),
+        command(root.path(), &fixture.url, &args)
+            .env("RUST_LOG", "off")
+            .stdout(std::process::Stdio::from(full))
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+            .wait_with_output(),
+    )
+    .await
+    .expect("CLI exceeded the fixture deadline")
+    .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(remedy), "{stderr}");
+    assert!(
+        stderr.contains("No space left on device") || stderr.contains("os error 28"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(secret), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}
+
 async fn run_with_closed_stdout(url: &str, args: &[&str]) -> Output {
     let root = tempfile::tempdir().unwrap();
     // Close the reader before spawning the CLI so the first write fails every time.

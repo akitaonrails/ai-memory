@@ -13,6 +13,13 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed `message pop`, `api-key add`/`rotate` and `user add-human`/`reset-password`
+  losing track of what the server already did when writing to stdout failed
+  for a reason other than a closed pipe, such as a full disk. `message pop`
+  now copies the claimed message to stderr and names its ID and inbox; the
+  key and password commands name the command that issues a new secret. The
+  original I/O error is kept. (#3476, #3501)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.

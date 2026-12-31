@@ -212,8 +212,15 @@ fn print_token(
         );
         terminal_text(&resp.token)
     };
-    // The token is shown once; a closed stdout must not pass for success (#3292).
-    if !crate::terminal::deliver_stdout(&format!("{output}\n"))? {
+    // The token is shown once; a closed stdout must not pass for success
+    // (#3292), and a failed write must say the token was issued (#3476).
+    let delivered = crate::terminal::deliver_stdout(&format!("{output}\n")).with_context(|| {
+        i18n.one(
+            "cli-api-key-token-write-failed",
+            terminal_text(&resp.credential.id),
+        )
+    })?;
+    if !delivered {
         bail!(
             "{}",
             i18n.one(
