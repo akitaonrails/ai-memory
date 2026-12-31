@@ -125,7 +125,7 @@ pub fn emit(md: &Markdown) -> WikiResult<String> {
 /// Derive a page title.
 ///
 /// Priority: frontmatter.title (string) → first `# ` heading in body
-/// outside fenced code blocks → path stem with the `.md` suffix stripped.
+/// outside code and HTML blocks → path stem with the `.md` suffix stripped.
 #[must_use]
 pub fn derive_title(frontmatter: &serde_json::Value, body: &str, path: &PagePath) -> String {
     if let Some(t) = frontmatter.get("title").and_then(serde_json::Value::as_str) {
@@ -134,42 +134,17 @@ pub fn derive_title(frontmatter: &serde_json::Value, body: &str, path: &PagePath
             return trimmed.to_string();
         }
     }
-    let mut fence = None;
-    let mut in_comment = false;
-    for line in body.lines() {
-        if fence.is_none() {
-            let (next, is_comment) = html_comment_step(in_comment, line);
-            in_comment = next;
-            if is_comment {
-                continue;
-            }
-        }
-        // A `# ` line inside a fenced block is a shell or Python comment,
-        // not a heading.
-        let (next, in_code) = CodeFence::step(fence, line);
-        fence = next;
-        if in_code {
-            continue;
-        }
-        if let Some(title) = atx_h1_title(line) {
-            return title.to_string();
-        }
+    // A leading H1 cannot be inside a block. Avoid parsing the rest of
+    // the page on this common path.
+    if let Some(title) = body.lines().next().and_then(atx_h1_title) {
+        return title.to_string();
+    }
+    if let Some(title) = title_lines(body).find_map(atx_h1_title) {
+        return title.to_string();
     }
     let s = path.as_str();
     let stem = s.rsplit_once('/').map_or(s, |(_, name)| name);
     stem.strip_suffix(".md").unwrap_or(stem).to_string()
-}
-
-/// Track an HTML comment block (CommonMark §4.6, type 2) across lines: it opens
-/// on a line that starts with `<!--` after at most three spaces and runs
-/// through the line that holds `-->`. Call it only outside a code fence.
-///
-/// Returns `(still_in_comment, line_is_comment)`.
-#[must_use]
-pub fn html_comment_step(in_comment: bool, line: &str) -> (bool, bool) {
-    let trimmed = line.trim_start_matches(' ');
-    let is_comment = in_comment || (line.len() - trimmed.len() <= 3 && trimmed.starts_with("<!--"));
-    (is_comment && !line.contains("-->"), is_comment)
 }
 
 /// Extract the text of a CommonMark §4.2 ATX H1 heading line.
@@ -205,45 +180,28 @@ pub fn atx_h1_title(line: &str) -> Option<&str> {
 /// own project. Collected in a `BTreeSet` so output is deduped + stable.
 type LinkKey = (Option<String>, Option<String>, String);
 
-/// Active code fence delimiter and its opening run length (CommonMark §4.5).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CodeFence {
-    glyph: char,
-    len: usize,
-}
-
-impl CodeFence {
-    /// Update the fence state based on `line`.
-    ///
-    /// Returns `(updated_fence_state, line_is_code_or_fence)`.
-    fn step(current: Option<Self>, line: &str) -> (Option<Self>, bool) {
-        let in_fence = current.is_some();
-        let leading_spaces = line.as_bytes().iter().take_while(|&&b| b == b' ').count();
-        if leading_spaces > 3 {
-            return (current, in_fence);
+/// Source lines for title extraction and similar-page hints. A list marker
+/// can introduce a fence on the same line (`- ~~~sh`). Counting indentation
+/// alone would read its comments as headings and its closer as a new fence.
+/// Keep inline code in headings such as "# Using `npm`".
+pub fn title_lines(body: &str) -> impl Iterator<Item = &str> {
+    let mut blocks = Parser::new_ext(body, markdown_options())
+        .into_offset_iter()
+        .filter_map(|(event, range)| match event {
+            Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock) => Some(range),
+            _ => None,
+        })
+        .peekable();
+    let mut offset = 0;
+    body.split_inclusive('\n').filter_map(move |line| {
+        let start = offset;
+        offset += line.len();
+        while blocks.next_if(|block| block.end <= start).is_some() {}
+        if blocks.peek().is_some_and(|block| block.start < offset) {
+            return None;
         }
-        let trimmed = &line[leading_spaces..];
-        let glyph = match trimmed.chars().next() {
-            Some(c @ ('`' | '~')) => c,
-            _ => return (current, in_fence),
-        };
-        let count = trimmed.chars().take_while(|&c| c == glyph).count();
-        if count < 3 {
-            return (current, in_fence);
-        }
-        let info = &trimmed[count..];
-        match current {
-            // A backtick fence's info string cannot contain a backtick, so
-            // ```` ```code``` text ```` is a paragraph with an inline span,
-            // not a fence that would swallow the rest of the page.
-            None if glyph == '`' && info.contains('`') => (None, false),
-            None => (Some(CodeFence { glyph, len: count }), true),
-            Some(fence) if fence.glyph == glyph && count >= fence.len && info.trim().is_empty() => {
-                (None, true)
-            }
-            Some(fence) => (Some(fence), true),
-        }
-    }
+        Some(line.trim_end_matches(['\r', '\n']))
+    })
 }
 
 /// Extract internal wiki links from a markdown body.
@@ -2369,6 +2327,26 @@ mod tests {
             ("text <!--\n# Real Title\n", "Real Title"),
         ] {
             assert_eq!(derive_title(&null, body, &path), expected, "{body:?}");
+        }
+    }
+
+    #[test]
+    fn title_skips_examples_in_list_fences_and_raw_html_blocks() {
+        let path = PagePath::new("notes/setup.md").unwrap();
+        let null = serde_json::Value::Null;
+        for example in [
+            "- ```sh\n  # install deps\n  npm ci\n  ```",
+            "1. ~~~sh\r\n   # install deps\r\n   ~~~",
+            "- ```sh\n  npm ci\n  ```",
+            "<pre>\n# install deps\n</pre>",
+        ] {
+            assert_eq!(derive_title(&null, example, &path), "setup", "{example}");
+            let body = format!("{example}\n\n# Using `npm`\n");
+            assert_eq!(
+                derive_title(&null, &body, &path),
+                "Using `npm`",
+                "{example}"
+            );
         }
     }
 

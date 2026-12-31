@@ -11578,36 +11578,6 @@ fn is_ephemeral_or_internal_hint_path(path: &PagePath) -> bool {
         || s.starts_with("profile/")
 }
 
-fn step_markdown_fence(
-    current: Option<(char, usize)>,
-    line: &str,
-) -> (Option<(char, usize)>, bool) {
-    let in_fence = current.is_some();
-    let leading_spaces = line.as_bytes().iter().take_while(|&&b| b == b' ').count();
-    if leading_spaces > 3 {
-        return (current, in_fence);
-    }
-    let trimmed = &line[leading_spaces..];
-    let Some(glyph @ ('`' | '~')) = trimmed.chars().next() else {
-        return (current, in_fence);
-    };
-    let count = trimmed.chars().take_while(|&c| c == glyph).count();
-    if count < 3 {
-        return (current, in_fence);
-    }
-    let info = &trimmed[count..];
-    match current {
-        None if glyph == '`' && info.contains('`') => (None, false),
-        None => (Some((glyph, count)), true),
-        Some((open_glyph, open_len))
-            if open_glyph == glyph && count >= open_len && info.trim().is_empty() =>
-        {
-            (None, true)
-        }
-        Some(open) => (Some(open), true),
-    }
-}
-
 /// Build a lexical similarity seed for a newly created page without falling
 /// back to directory prefixes (so `notes/webhook-retry.md` seeds
 /// `"webhook retry"`, never `"notes"`).
@@ -11617,23 +11587,9 @@ fn similarity_seed_for_new_page(
     body: &str,
     path: &PagePath,
 ) -> String {
-    let mut fence = None;
     let mut first_h1: Option<&str> = None;
     let mut first_prose: Option<&str> = None;
-    let mut in_comment = false;
-    for line in body.lines() {
-        if fence.is_none() {
-            let (next, is_comment) = ai_memory_wiki::html_comment_step(in_comment, line);
-            in_comment = next;
-            if is_comment {
-                continue;
-            }
-        }
-        let (next, in_code) = step_markdown_fence(fence, line);
-        fence = next;
-        if in_code {
-            continue;
-        }
+    for line in ai_memory_wiki::title_lines(body) {
         if first_h1.is_none()
             && let Some(title) = ai_memory_wiki::atx_h1_title(line)
         {
@@ -12534,6 +12490,8 @@ mod tests {
             "# Webhook retry policy ###\n",
             "# ###\n# Webhook retry policy\n",
             "<!--\n# Template\n-->\n# Webhook retry policy\n",
+            "- ```sh\n  # try again\n  ./retry\n  ```\n\n# Webhook retry policy\n",
+            "<pre>\n# Sample response\n</pre>\n\n# Webhook retry policy\n",
         ] {
             assert_eq!(
                 similarity_seed_for_new_page(None, &null, body, &path),
