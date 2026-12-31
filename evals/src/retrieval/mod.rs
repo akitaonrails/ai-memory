@@ -51,6 +51,7 @@ use std::sync::Arc;
 use ai_memory_core::Sanitizer;
 use anyhow::{Context, Result, bail};
 use jiff::Timestamp;
+use tokio::sync::Semaphore;
 
 use dataset::{DatasetVariant, Question};
 use ingest::{DatePrefix, IngestMode, project_for, stored_session_uuid};
@@ -116,7 +117,7 @@ pub struct RetrievalArgs {
     #[arg(long, value_delimiter = ',', default_values_t = vec![1, 3, 5, 10])]
     ks: Vec<usize>,
 
-    /// Questions ingested+queried concurrently.
+    /// Maximum concurrent questions per server run. Zero runs one at a time.
     #[arg(long, default_value_t = 8)]
     concurrency: usize,
 
@@ -552,6 +553,13 @@ pub async fn run(args: RetrievalArgs) -> Result<()> {
             );
         }
     }
+    if args.engine == Engine::Server && args.concurrency > Semaphore::MAX_PERMITS {
+        bail!(
+            "server --concurrency cannot exceed {} (got {})",
+            Semaphore::MAX_PERMITS,
+            args.concurrency
+        );
+    }
     // Captured at launch: a long run must not stamp its report with a
     // commit that landed while it was in flight.
     let commit = report::commit_sha();
@@ -885,7 +893,8 @@ async fn run_config(run: &RunContext<'_>, knobs: &Knobs) -> Result<report::Repor
     let reach_on = args.reachability;
 
     let started = std::time::Instant::now();
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(args.concurrency.max(1)));
+    let concurrency = args.concurrency.max(1);
+    let semaphore = Arc::new(Semaphore::new(concurrency));
     let mut tasks = tokio::task::JoinSet::new();
     for q in run.questions.iter().cloned() {
         let permit = semaphore.clone().acquire_owned().await?;
@@ -1038,7 +1047,7 @@ async fn run_config(run: &RunContext<'_>, knobs: &Knobs) -> Result<report::Repor
         ingest: Some(report::IngestSummary::new(
             ingest_mode,
             date_prefix,
-            args.concurrency,
+            concurrency,
             &ingests,
             wall,
         )),

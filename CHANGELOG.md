@@ -56,6 +56,9 @@ version in [`docs/changelog/`](docs/changelog/):
   links. OKF export and the web view now leave those examples as written.
   Startup removes the old link rows without editing the pages. (#3378)
 
+- Fixed `ai-memory-eval retrieval --concurrency 0` reporting zero workers
+  when it ran one. Server runs now reject limits above Tokio's maximum
+  before loading the dataset instead of panicking after launch. (#3460)
 - Refused Vertex AI credentials files whose `token_uri` points at a plain
   `http` host off loopback. The token exchange used to POST the refresh
   token, client secret or signed assertion to whatever endpoint the file named,
