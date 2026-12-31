@@ -36,6 +36,13 @@ version in [`docs/changelog/`](docs/changelog/):
   rule-based page with fifteen tool calls was already left out. A page now also
   needs fewer than 32 different words to count as repetitive. (#3441)
 
+### Security
+
+- `ai-memory restore` no longer brings back a file named `HEAD` outside the
+  wiki's own `.git`, so no restored wiki folder can act as a git repository
+  with its own configuration. The left-out files are listed with the other
+  git files a restore skips. (GHSA-9657-r2vm-25gv)
+
 ## [3.8.5] - 2026-12-27
 
 ### Fixed
