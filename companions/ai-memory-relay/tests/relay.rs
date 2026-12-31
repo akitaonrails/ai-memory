@@ -2135,17 +2135,27 @@ fn journal_transition_has_one_bounded_wait_budget() {
     let holder = rusqlite::Connection::open(&path).unwrap();
     let before = snapshot(&holder);
     let timeout = std::time::Duration::from_millis(40);
-    let start = std::time::Instant::now();
+    let mut journal_start = None;
     let mut busy = 0;
     let error = queue_under_test::Queue::open_for_test(&dir, timeout, &mut |phase| match phase {
-        OpenPhase::BeforeJournal => holder.execute_batch("BEGIN IMMEDIATE;").unwrap(),
+        OpenPhase::BeforeJournal => {
+            holder.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            // configure starts its deadline after migration and lock setup.
+            journal_start = Some(std::time::Instant::now());
+        }
         OpenPhase::JournalBusy => busy += 1,
         _ => {}
     })
     .unwrap_err();
+    let elapsed = journal_start
+        .expect("missing BeforeJournal callback")
+        .elapsed();
     assert!(queue_under_test::is_lock_contention(&error), "{error:#}");
     assert!(busy > 0);
-    assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "journal configuration took {elapsed:?} with {busy} busy responses"
+    );
     assert_eq!(snapshot(&holder), before);
     assert_eq!(
         holder
@@ -2167,7 +2177,7 @@ fn journal_reclassification_busy_preserves_committed_migration_and_retries_same_
     let before = snapshot(&holder);
     let mut committed = Vec::new();
     let mut busy = 0;
-    let start = std::time::Instant::now();
+    let mut journal_start = None;
     // Room for several attempts on every platform: Windows sleeps in ~15 ms
     // ticks, so a 40 ms budget could end after one slow attempt and one sleep.
     let result = queue_under_test::Queue::open_for_test(
@@ -2188,13 +2198,20 @@ fn journal_reclassification_busy_preserves_committed_migration_and_retries_same_
                 holder.prepare("SELECT outcome FROM receipt").unwrap();
                 committed = std::fs::read(&path).unwrap();
                 holder.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+                journal_start = Some(std::time::Instant::now());
             }
             OpenPhase::JournalBusy => busy += 1,
             _ => {}
         },
     );
     let error = result.unwrap_err();
-    assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    let elapsed = journal_start
+        .expect("missing BeforeJournal callback")
+        .elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "journal configuration took {elapsed:?} with {busy} busy responses"
+    );
     assert!(busy > 1, "one short budget must contain retries");
     assert!(queue_under_test::is_lock_contention(&error));
     let display = format!("{error:#}");
