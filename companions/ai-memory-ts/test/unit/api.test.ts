@@ -179,6 +179,19 @@ describe("api listings and search", () => {
     assert.equal(observed.total, 1);
   });
 
+  it("omits null observation options but preserves a literal query and zero offset", async () => {
+    const { server, memory } = setup();
+    const id = payloads.SESSION_ID;
+    server.routes.set(`GET ${BASE}/sessions/${id}/observations`, () => json(payloads.observations));
+    const args = { query: null, kinds: null, order: null, limit: null, offset: null, bodyMaxChars: null };
+    // @ts-expect-error JavaScript callers can share nullable filters with the MCP tool.
+    await memory.api.observations(id, args);
+    assert.equal(server.requests[0]?.query.size, 0);
+    // @ts-expect-error Null options can also occur alongside real filters.
+    await memory.api.observations(id, { ...args, query: "null", offset: 0 });
+    assert.deepEqual(Object.fromEntries(server.requests[1]?.query ?? []), { q: "null", offset: "0" });
+  });
+
   it("short searches use GET for one project or global and POST for scopes", async () => {
     const { server, memory } = setup();
     const hit = {
@@ -286,6 +299,25 @@ describe("dashboard data", () => {
     const own = await memory.api.sessionUsage(SESSION);
     assert.equal(own.calls[0]?.sessionId, SESSION);
     await assert.rejects(memory.api.sessionUsage(".."), ArgumentError);
+  });
+
+  it("omits null usage filters but keeps a literal search and a zero offset", async () => {
+    const { server, memory } = setup();
+    server.routes.set(`GET ${BASE}/usage`, () => json(report));
+    server.routes.set(`GET ${BASE}/sessions/${SESSION}/usage`, () => json(report));
+    const empty = {
+      search: null, sort: null, signalsOnly: null, offset: null, model: null, agent: null,
+      session: null, from: null, until: null, turn: null, tool: null,
+    };
+    // @ts-expect-error A JavaScript caller can load unset filters from JSON.
+    await memory.api.usage(empty);
+    assert.equal(server.requests[0]?.query.size, 0);
+    // @ts-expect-error A session report can use the same partially filled filters.
+    await memory.api.sessionUsage(SESSION, { ...empty, search: "null", offset: 0 });
+    assert.deepEqual(Object.fromEntries(server.requests[1]?.query ?? []), {
+      calls_q: "null",
+      calls_offset: "0",
+    });
   });
 
   it("usage refuses a report without its calls list", async () => {

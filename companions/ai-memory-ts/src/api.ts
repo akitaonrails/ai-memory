@@ -350,15 +350,16 @@ export class ApiNamespace {
     const scope = this.#core.scope(a.scope, where);
     requireText(sessionId, "sessionId", where);
     const path = `${projectPath(scope, where)}/sessions/${segment(sessionId, "sessionId", where)}/observations`;
+    // The MCP tool treats null as omitted. URLSearchParams would send "null".
     const body = await this.#get(
       path,
       {
-        limit: numberParam(a.limit),
-        offset: numberParam(a.offset),
-        order: a.order,
-        kinds: a.kinds === undefined ? undefined : a.kinds.join(","),
-        q: a.query,
-        body_max_chars: numberParam(a.bodyMaxChars),
+        limit: numberParam(a.limit ?? undefined),
+        offset: numberParam(a.offset ?? undefined),
+        order: a.order ?? undefined,
+        kinds: a.kinds?.join(","),
+        q: a.query ?? undefined,
+        body_max_chars: numberParam(a.bodyMaxChars ?? undefined),
       },
       options,
     );
@@ -435,17 +436,18 @@ export class ApiNamespace {
 }
 
 function usageQuery(a: ApiUsageArgs): Record<string, string | undefined> {
+  // Filters loaded from JSON can be null. URLSearchParams would send the word "null".
   return {
-    calls_q: a.search,
-    calls_sort: a.sort,
+    calls_q: a.search ?? undefined,
+    calls_sort: a.sort ?? undefined,
     calls_signal: a.signalsOnly === true ? "signals" : undefined,
-    calls_offset: numberParam(a.offset),
-    calls_model: a.model,
-    calls_agent: a.agent,
-    calls_session: a.session,
-    calls_from: a.from,
-    calls_until: a.until,
-    calls_turn: a.turn,
-    calls_tool: a.tool,
+    calls_offset: numberParam(a.offset ?? undefined),
+    calls_model: a.model ?? undefined,
+    calls_agent: a.agent ?? undefined,
+    calls_session: a.session ?? undefined,
+    calls_from: a.from ?? undefined,
+    calls_until: a.until ?? undefined,
+    calls_turn: a.turn ?? undefined,
+    calls_tool: a.tool ?? undefined,
   };
 }

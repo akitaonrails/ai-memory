@@ -36,6 +36,10 @@ version in [`docs/changelog/`](docs/changelog/):
   checkout's saved binding, and explains why that requires a reachable
   server. (#3349)
 
+- Fixed the TypeScript SDK sending `null` filters from JavaScript as the
+  word `null` in observation and token usage queries. Unset filters and
+  paging options now use server defaults. (#3357)
+
 ## [3.8.5] - 2026-12-27
 
 ### Fixed

@@ -115,6 +115,12 @@ in git first, so a root operator can restore it with
 `<checkpoint>~1` when `preCheckpoint` is `null`
 ([programmatic-memory.md](../../../docs/programmatic-memory.md#lifecycle-from-code)).
 
+## Token usage
+
+`api.usage` and `api.sessionUsage` ignore `null` values in filters loaded
+from JSON. For example, `{ model: "alpha", search: null }` matches calls
+for that model. Pass `search: "null"` to search for the word itself.
+
 ## Search
 
 `query` has three forms:
@@ -147,6 +153,10 @@ Otherwise they use GET.
 `recent` (with optional `pathPrefix`), `briefing` and `explore` give a project overview without a search.
 `explore` writes prose only when the server has an LLM provider; otherwise it
 returns the briefing with `prose: null`.
+
+When JavaScript callers share observation filters between `observations`
+and `api.observations`, both methods treat `null` as an omitted filter or
+page option. Pass `query: "null"` to search for the word itself.
 
 ## Handoffs
 
