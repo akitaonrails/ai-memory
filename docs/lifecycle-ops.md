@@ -1181,7 +1181,11 @@ The CLI is the only part that touches the filesystem: it re-reads the
 operator's local harness transcripts read-only (reusing `backfill`'s own
 session discovery, so it looks at exactly the sessions `backfill` itself
 would import for this checkout), and for each one computes the transcript's
-first and last event timestamp. It resolves each transcript's session id the
+first and last event timestamp. For Qwen Code, both steps honor the same
+runtime directory, including `advanced.runtimeOutputDir` in settings and
+`~` in `QWEN_RUNTIME_DIR` or `QWEN_HOME`.
+
+It resolves each transcript's session id the
 same way the hook router does (`SessionId::from_native`: a UUID native id
 as-is, any other native id hashed to a deterministic UUID v5), then posts the
 candidate `(session_id, started_at, ended_at)` list to

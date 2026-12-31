@@ -31,6 +31,10 @@ version in [`docs/changelog/`](docs/changelog/):
   checkout's saved binding, and explains why that requires a reachable
   server. (#3349)
 
+- Fixed `repair-backfill-timestamps` skipping Qwen Code sessions or
+  taking dates from a stale copy in the default store. Repair now reads
+  from the same configured directory as `backfill`. (#3359)
+
 ## [3.8.5] - 2026-12-27
 
 ### Fixed

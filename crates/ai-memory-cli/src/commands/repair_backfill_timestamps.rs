@@ -24,13 +24,12 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use ai_memory_core::SessionId;
-use ai_memory_workstream::{
-    ManagedHarness, build_launch_plan, export_transcript_delta_page, export_transcript_page,
-};
+use ai_memory_workstream::{ManagedHarness, export_transcript_delta_page, export_transcript_page};
 
 use super::backfill::{
     MAX_BACKFILL_PAGES_PER_SESSION, SessionRef, collect_local_sessions, next_transcript_cursor,
 };
+use super::doctor::relocated_session_dir;
 use super::run;
 use super::show::terminal_text;
 use crate::cli::RepairBackfillTimestampsArgs;
@@ -153,8 +152,8 @@ fn format_us(us: i64) -> String {
 }
 
 /// Build one candidate per local session with a readable transcript
-/// timestamp. `session_dir` is resolved once per harness (`build_launch_plan`
-/// only depends on the harness, not the session), not once per session.
+/// timestamp. Resolve the store once per harness with the same home and
+/// checkout roots used by discovery, including Qwen Code's settings.
 async fn build_candidates(
     home: &Path,
     cwd: &Path,
@@ -169,9 +168,7 @@ async fn build_candidates(
         let session_dir = match session_dirs.iter().find(|(h, _)| *h == session.harness) {
             Some((_, dir)) => dir.clone(),
             None => {
-                let dir = build_launch_plan(session.harness, None, Vec::new(), None)
-                    .ok()
-                    .and_then(|plan| plan.session_dir);
+                let dir = relocated_session_dir(session.harness, home, cwd);
                 session_dirs.push((session.harness, dir.clone()));
                 dir
             }
