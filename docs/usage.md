@@ -666,8 +666,9 @@ requires an ATX level 2-6 heading such as `## Decisions` and rejects a heading
 that already exists after whitespace/case normalization. If an unclosed code
 fence or HTML comment would hide the new heading, or an append or replacement
 would hide a heading that follows it, the whole patch fails with
-`invalid_patch`. An `end_of_page` append in the same batch can close the block
-before the heading is added.
+`invalid_patch`. This includes hiding an unnamed heading such as `##` or
+repeating a heading before the block hides the original. An `end_of_page`
+append in the same batch can close the block before a new heading is added.
 
 Edits that land at the same place keep where they resolved in the page you
 read, whatever their order in `edits`. An append to the last section stays in
