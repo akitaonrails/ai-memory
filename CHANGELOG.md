@@ -16,9 +16,8 @@ version in [`docs/changelog/`](docs/changelog/):
 - Refused `ai-memory install-hooks --agent claude-code --scope project --apply`
   when the checkout's `.claude/settings.local.json`, or the `.claude` directory
   holding it, is a symlink (a Windows junction counts). The install used to
-  follow the link and rewrite whatever file it named, which a repository could
-  point at another user-writable JSON config. `uninstall` skips the same link
-  with a warning instead of rewriting it. The user-level
+  follow the link and rewrite the file it named. `uninstall` skips the same
+  link with a warning instead of rewriting it. The user-level
   `~/.claude/settings.json` dotfile symlink still works as before. (#3399)
 
 - Fixed three credential formats that were stored in clear: the password of a
