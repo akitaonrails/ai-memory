@@ -116,7 +116,11 @@ The provider sends one `POST /hook` for session start, each nonblank user
 prompt and session end. It omits the assistant's reply. When Hermes switches
 sessions, queued prompts keep their original session ID. The new session
 records the same working directory even when `AI_MEMORY_PROJECT` sets the
-project explicitly.
+project explicitly. When Hermes passes `agent_context`, only primary sessions
+are captured: cron, subagents and flush contexts do not create or write memory
+sessions. Older Hermes versions that omit this field retain the normal capture
+behavior. Read-only project-scoped recall remains available to the provider
+when the host invokes it.
 
 Delivery is best effort. The server returns `202 Accepted` before it stores
 the event. The plugin logs failed requests and drops them without retrying.

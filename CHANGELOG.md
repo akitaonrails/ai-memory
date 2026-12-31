@@ -13,6 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed the first-party Hermes plugin recording session lifecycle and user
+  prompts for cron, subagent, and flush contexts. These contexts can use
+  project-scoped recall without creating or writing a memory session.
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
