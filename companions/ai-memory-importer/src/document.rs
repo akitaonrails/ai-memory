@@ -934,13 +934,46 @@ fn xlsx_cell_text(text: &str) -> String {
     }
 }
 
+// Decode one <t> after XML references resolve, before joining rich-text
+// runs. Two separately formatted fragments can spell a literal _x000D_.
+// https://learn.microsoft.com/en-us/openspecs/office_standards/ms-oi29500/d34ae755-c53f-4a44-a363-c6dd3ee018a4
+fn decode_xlsx_run(value: &mut String, start: usize) {
+    let Some(mut rest) = value.get(start..).filter(|run| run.contains("_x")) else {
+        return;
+    };
+    let mut decoded = String::with_capacity(rest.len());
+    while let Some((prefix, code)) = rest.split_once("_x") {
+        decoded.push_str(prefix);
+        if matches!(code.get(..5), Some("000D_" | "000d_")) {
+            decoded.push('\r');
+            rest = &code[5..];
+        } else if matches!(code.get(..5), Some("005F_" | "005f_"))
+            && let Some(literal) = code.get(5..11)
+            && literal.starts_with('x')
+            && literal.ends_with('_')
+            && literal.as_bytes()[1..5].iter().all(u8::is_ascii_hexdigit)
+        {
+            // _x005F_ protects the leading underscore of a literal _xHHHH_.
+            decoded.push('_');
+            decoded.push_str(literal);
+            rest = &code[11..];
+        } else {
+            decoded.push_str("_x");
+            rest = code;
+        }
+    }
+    decoded.push_str(rest);
+    value.truncate(start);
+    value.push_str(&decoded);
+}
+
 fn xlsx_shared_strings(xml: &str) -> Result<Vec<String>> {
     let mut reader = XmlReader::from_str(xml);
     // An empty <si/> still occupies an index in the shared string table.
     reader.config_mut().expand_empty_elements = true;
     let mut strings = Vec::new();
     let mut current = None::<String>;
-    let mut in_text = false;
+    let mut text_start = None;
     // SpreadsheetML phonetic runs annotate the base text (ISO/IEC 29500-1
     // §18.4.6). Keep reading their XML so the normal nesting checks still run.
     let mut phonetic_depth = 0_usize;
@@ -954,18 +987,20 @@ fn xlsx_shared_strings(xml: &str) -> Result<Vec<String>> {
             }
             Event::Start(tag) if tag.local_name().as_ref() == "rPh" => phonetic_depth += 1,
             Event::End(tag) if tag.local_name().as_ref() == "rPh" => phonetic_depth -= 1,
-            Event::Start(tag) if tag.local_name().as_ref() == "t" => in_text = true,
-            Event::Text(text) if in_text && phonetic_depth == 0 => {
+            Event::Start(tag) if tag.local_name().as_ref() == "t" => {
+                text_start = current.as_ref().map(String::len);
+            }
+            Event::Text(text) if text_start.is_some() && phonetic_depth == 0 => {
                 if let Some(current) = current.as_mut() {
                     push_bounded(current, &text.xml10_content())?;
                 }
             }
-            Event::CData(text) if in_text && phonetic_depth == 0 => {
+            Event::CData(text) if text_start.is_some() && phonetic_depth == 0 => {
                 if let Some(current) = current.as_mut() {
                     push_bounded(current, &text.xml10_content())?;
                 }
             }
-            Event::GeneralRef(reference) if in_text => {
+            Event::GeneralRef(reference) if text_start.is_some() => {
                 if let Some(current) = current.as_mut() {
                     let decoded = xml_reference(&reference)?;
                     if phonetic_depth == 0 {
@@ -973,7 +1008,11 @@ fn xlsx_shared_strings(xml: &str) -> Result<Vec<String>> {
                     }
                 }
             }
-            Event::End(tag) if tag.local_name().as_ref() == "t" => in_text = false,
+            Event::End(tag) if tag.local_name().as_ref() == "t" => {
+                if let (Some(value), Some(start)) = (current.as_mut(), text_start.take()) {
+                    decode_xlsx_run(value, start);
+                }
+            }
             Event::End(tag) if tag.local_name().as_ref() == "si" => {
                 strings.push(xlsx_cell_text(&current.take().unwrap_or_default()));
                 if strings.len() > MAX_SHARED_STRINGS {
@@ -1122,7 +1161,7 @@ fn extract_xlsx_sheet_with_limit(
     let mut row_cells = None::<usize>;
     let mut next_column = 0;
     let mut cell = None::<(XlsxCellMeta, String)>;
-    let mut capture_value = false;
+    let mut value_start = None;
     let mut has_text = false;
     // Inline strings use the same phonetic markup as shared strings.
     let mut phonetic_depth = 0_usize;
@@ -1175,22 +1214,20 @@ fn extract_xlsx_sheet_with_limit(
             }
             Event::Start(tag) if tag.local_name().as_ref() == "rPh" => phonetic_depth += 1,
             Event::End(tag) if tag.local_name().as_ref() == "rPh" => phonetic_depth -= 1,
-            Event::Start(tag)
-                if cell.is_some() && matches!(tag.local_name().as_ref(), "v" | "t") =>
-            {
-                capture_value = true;
+            Event::Start(tag) if matches!(tag.local_name().as_ref(), "v" | "t") => {
+                value_start = cell.as_ref().map(|(_, value)| value.len());
             }
-            Event::Text(text) if capture_value && phonetic_depth == 0 => {
+            Event::Text(text) if value_start.is_some() && phonetic_depth == 0 => {
                 if let Some((_, value)) = cell.as_mut() {
                     push_bounded(value, &text.xml10_content())?;
                 }
             }
-            Event::CData(text) if capture_value && phonetic_depth == 0 => {
+            Event::CData(text) if value_start.is_some() && phonetic_depth == 0 => {
                 if let Some((_, value)) = cell.as_mut() {
                     push_bounded(value, &text.xml10_content())?;
                 }
             }
-            Event::GeneralRef(reference) if capture_value => {
+            Event::GeneralRef(reference) if value_start.is_some() => {
                 if let Some((_, value)) = cell.as_mut() {
                     let decoded = xml_reference(&reference)?;
                     if phonetic_depth == 0 {
@@ -1199,7 +1236,11 @@ fn extract_xlsx_sheet_with_limit(
                 }
             }
             Event::End(tag) if matches!(tag.local_name().as_ref(), "v" | "t") => {
-                capture_value = false;
+                if let (Some((_, value)), Some(start)) = (cell.as_mut(), value_start.take())
+                    && tag.local_name().as_ref() == "t"
+                {
+                    decode_xlsx_run(value, start);
+                }
             }
             Event::End(tag) if tag.local_name().as_ref() == "c" => {
                 let (meta, raw) = cell
@@ -2923,6 +2964,29 @@ mod tests {
             "a jump from A to XFD must not expand the empty rectangle: {}",
             plan.body
         );
+    }
+
+    #[test]
+    fn xlsx_decodes_carriage_returns_once_per_text_run() {
+        for (runs, expected) in [
+            ("<t>São_x000D_\nPaulo</t>", "São Paulo"),
+            ("<t>A_x000d_B&#x5F;x000D_C</t>", "A B C"),
+            ("<t>_x005F_x000D_</t>", "_x000D_"),
+            ("<t>_x005f_x005F_x000D_</t>", "_x005F_x000D_"),
+            ("<t>_x005F_x123G_ _x1234_</t>", "_x005F_x123G_ _x1234_"),
+            ("<r><t>A_x00</t></r><r><t>0D_B</t></r>", "A_x000D_B"),
+            ("<t>_x000D_</t>", ""),
+        ] {
+            let shared = xlsx_shared_strings(&format!("<sst><si>{runs}</si></sst>")).unwrap();
+            let sheet = format!(
+                r#"<worksheet><sheetData><row><c t="s"><v>0</v></c><c t="inlineStr"><is>{runs}</is></c></row></sheetData></worksheet>"#
+            );
+            let mut output = String::new();
+            let has_text =
+                extract_xlsx_sheet(&sheet, &shared, NO_DATES, &mut 0, &mut output).unwrap();
+            assert_eq!(output, format!("    {expected}\t{expected}\n"), "{runs}");
+            assert_eq!(has_text, !expected.is_empty(), "{runs}");
+        }
     }
 
     #[test]

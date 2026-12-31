@@ -59,6 +59,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed slow `ai-memory-relay flush` failures on large batches. The relay
   now records a batch error in one SQLite commit instead of up to 256. (#3449)
+
+- Fixed the XLSX importer showing `_x000D_` in place of a line break.
+  Carriage returns now separate words, and escaped literal text such as
+  `_x000D_` stays intact in shared and inline strings. (#3463)
 - Refused Vertex AI credentials files whose `token_uri` points at a plain
   `http` host off loopback. The token exchange used to POST the refresh
   token, client secret or signed assertion to whatever endpoint the file named,
