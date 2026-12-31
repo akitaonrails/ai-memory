@@ -13954,7 +13954,7 @@ pub(crate) mod tests {
     #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn canon_cache_never_crosses_project_or_renamed_non_git_symlink_boundaries() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = ai_memory_test_support::tempdir_outside_any_checkout();
         let root = strip_windows_verbatim_path(&std::fs::canonicalize(tmp.path()).unwrap());
         let actor = ai_memory_core::ActorKey::default();
 
@@ -14573,7 +14573,7 @@ pub(crate) mod tests {
     // stick instead.
     #[tokio::test]
     async fn mid_session_out_of_tree_cwd_sticks_under_repo_root() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = ai_memory_test_support::tempdir_outside_any_checkout();
         let state = make_state(&tmp).await;
         let sid = "55555555-5555-5555-5555-555555555555";
         let parent = tmp.path().join("my_project");

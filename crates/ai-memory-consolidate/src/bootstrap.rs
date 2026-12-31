@@ -2765,7 +2765,7 @@ mod tests {
     /// excludes would already list.
     #[test]
     fn path_is_git_ignored_follows_the_repository_rules() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = ai_memory_test_support::tempdir_outside_any_checkout();
         let repo = tmp.path().join("repo");
         let file = repo.join("notes").join("scratch.local");
         fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -2792,7 +2792,7 @@ mod tests {
     /// `("", None)`.
     #[test]
     fn derive_project_name_main_repo_root_falls_back_to_basename() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = ai_memory_test_support::tempdir_outside_any_checkout();
         let plain = tmp.path().join("plain-dir");
         std::fs::create_dir_all(&plain).unwrap();
         let (name, root) = derive_project_name(&plain, ProjectNameStrategy::MainRepoRoot).unwrap();
