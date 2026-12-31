@@ -27,6 +27,9 @@ version in [`docs/changelog/`](docs/changelog/):
   response, matching the management console. The headers already sent the
   anti-framing pair (`X-Frame-Options: DENY`, `frame-ancestors 'none'`).
   (#3402)
+
+- Fixed broken links and mismatched numbers in web footnotes when labels
+  differ by Unicode case folding, such as `[^STRASSE]` and `[^straße]`. (#3406)
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.

@@ -13,6 +13,7 @@ use std::ops::Range;
 
 use ai_memory_core::{DEFAULT_WORKSPACE_NAME, GLOBAL_SCOPE_PROJECT, PagePath};
 use pulldown_cmark::{CowStr, Event, HeadingLevel, Options, Parser, Tag, TagEnd, html};
+use unicase::UniCase;
 
 /// Render a markdown body to HTML using GFM-ish defaults.
 ///
@@ -524,21 +525,21 @@ impl<'a, I: Iterator<Item = Event<'a>>> HeadingIdAssigner<'a, I> {
                 (name, CowStr::from(id))
             })
             .collect();
-        // pulldown-cmark matches a reference to its definition ignoring case
-        // but keeps the reference's own spelling, so `[^Note]` would link to
-        // `#Note` while the definition is `note`.
+        // Match pulldown-cmark's Unicode case folding when the reference
+        // uses a different spelling. Lowercasing alone misses e.g. STRASSE
+        // referring to a definition named straße.
         let mut folded = HashMap::new();
         for name in ordered {
             let id = renamed.get(name).unwrap_or(name);
             folded
-                .entry(name.to_lowercase())
+                .entry(UniCase::new(name.clone()))
                 .or_insert_with(|| id.clone());
         }
         for event in &mut events {
             let id = match event {
                 Event::Start(Tag::FootnoteDefinition(name)) => renamed.get(name),
                 Event::FootnoteReference(name) if labels.contains(name) => renamed.get(name),
-                Event::FootnoteReference(name) => folded.get(&name.to_lowercase()),
+                Event::FootnoteReference(name) => folded.get(&UniCase::new(name.clone())),
                 _ => None,
             };
             if let (
@@ -2006,6 +2007,9 @@ mod tests {
         for (body, id) in [
             ("Text[^Note].\n\n[^note]: A", "note"),
             ("## Note\n\nText[^NOTE].\n\n[^note]: A", "note-1"),
+            ("Text[^STRASSE].\n\n[^straße]: A", "straße"),
+            ("## Straße\n\nText[^STRASSE].\n\n[^straße]: A", "straße-1"),
+            ("Text[^Σ].\n\n[^ς]: A", "ς"),
         ] {
             let html = render(body, "default", "scratch");
             assert!(
