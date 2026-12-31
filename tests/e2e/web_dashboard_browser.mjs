@@ -32,6 +32,8 @@ const mutations = {
   'disable-session-live-refresh': {test: 'session-live-usage', from: 'timer=setTimeout(refresh,10000);', to: 'timer=0;'},
   'steal-session-select-key': {test: 'session-scrubber-select', from: 'tag === "TEXTAREA" || tag === "SELECT" || event.metaKey', to: 'tag === "TEXTAREA" || event.metaKey'},
   'drop-usage-query': {test: 'call-history', from: 'new FormData(form).forEach(function(value,key){url.searchParams.set(key,value);});', to: 'void form;'},
+  'ignore-usage-history': {test: 'call-history', from: 'if(currentQuery!==queryKey(location))load(', to: 'if(false)load('},
+  'keep-filters-on-usage-history': {test: 'call-history', from: 'if(restore&&!timer){', to: 'if(false){'},
   'forget-theme': {test: 'themes', from: 'localStorage.setItem(key,selected)', to: 'void selected'},
   'resolve-fragments-at-mount': {test: 'fragment-navigation', from: 'link.href=currentPage+link.getAttribute("href")', to: 'link.href=document.baseURI+link.getAttribute("href")'},
   'steal-browser-shortcut': {test: 'tabs', from: 'if(event.altKey||event.ctrlKey||event.metaKey)return;', to: ''},
