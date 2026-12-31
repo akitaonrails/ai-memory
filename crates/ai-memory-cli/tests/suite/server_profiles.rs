@@ -561,6 +561,7 @@ async fn checkout_commands_reach_the_marker_profile_server() {
     );
     sb.write_marker("workspace = \"team-b\"\nproject = \"repo\"\nserver = \"team-b\"\n");
 
+    let bundle = sb.home.join("routed.tar.gz");
     let commands: &[&[&str]] = &[
         &[
             "write-page",
@@ -577,6 +578,15 @@ async fn checkout_commands_reach_the_marker_profile_server() {
         &["workstreams"],
         &["pending-writes", "list"],
         &["doctor"],
+        &[
+            "export-okf",
+            "--workspace",
+            "team-b",
+            "--project",
+            "repo",
+            "--to",
+            bundle.to_str().unwrap(),
+        ],
     ];
     for args in commands {
         let out = in_repo(&sb, args, &[]);
@@ -592,6 +602,19 @@ async fn checkout_commands_reach_the_marker_profile_server() {
     assert!(
         String::from_utf8_lossy(&read.stdout).contains("profile-routed body"),
         "the page written through the profile is on server B"
+    );
+    let gzip = flate2::read::GzDecoder::new(std::fs::File::open(bundle).unwrap());
+    let mut archive = tar::Archive::new(gzip);
+    let page = archive
+        .entries()
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|entry| entry.path().unwrap().as_ref() == Path::new("notes/routed.md"))
+        .expect("the archive contains the page from server B");
+    assert!(
+        std::io::read_to_string(page)
+            .unwrap()
+            .contains("profile-routed body")
     );
 
     // Control: an explicit AI_MEMORY_SERVER_URL wins over the marker, so the
