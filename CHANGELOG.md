@@ -27,7 +27,7 @@ version in [`docs/changelog/`](docs/changelog/):
   and a file without `token_uri` still uses Google's default. (#3354)
 
 - Fixed `backfill` panicking when a pipeline stopped reading its report.
-  The exit status now reflects whether all selected sessions were imported. (#786)
+  The exit status now reflects whether all selected sessions were imported. (#3454)
 
 - Clarified failed launch probes for projects selected by ID. The error now
   names the project ID, says whether it came from `--project-id` or the
