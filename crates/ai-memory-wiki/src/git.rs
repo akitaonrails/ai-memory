@@ -1163,8 +1163,11 @@ impl GitAdapter {
             .ok_or_else(|| WikiError::Io(std::io::Error::other("file has no parent")))?;
         let source = std::fs::File::open(&path)?; // lgtm [rust/path-injection]
         let mut reader = std::io::BufReader::new(source);
+        // The reserved prefix `is_in_flight_write` skips: a process killed
+        // before the rename leaves this copy behind, and the next walk must
+        // not commit it.
         let mut tmp = tempfile::Builder::new()
-            .prefix(".ai-memory-tmp-")
+            .prefix(".ai-memory-tmp.")
             .tempfile_in(parent)?;
         let mut changed = 0_u64;
         let mut line = Vec::new();
