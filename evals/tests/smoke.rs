@@ -142,6 +142,48 @@ fn retrieval_rejects_empty_selections_before_running_or_writing_reports() {
 }
 
 #[test]
+fn retrieval_checks_cutoffs_against_the_selected_engine() {
+    let run = |extra: &[&str]| {
+        let out = tempfile::tempdir().unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_ai-memory-eval"))
+            .current_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."))
+            .args([
+                "retrieval",
+                "--dataset-variant",
+                "coding-v1",
+                "--sample",
+                "1",
+                "--server-bin",
+                "does-not-exist",
+            ])
+            .args(extra)
+            .arg("--out")
+            .arg(out.path())
+            .output()
+            .unwrap();
+        if !output.status.success() {
+            assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 0);
+        }
+        output
+    };
+    for extra in [
+        &["--ks", "0,5"][..],
+        &["--candidate", "--ks", "1,101"],
+        &["--engine", "grep", "--ks", "0"],
+    ] {
+        let result = run(extra);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && stderr.contains("--ks"),
+            "{extra:?}: {stderr}"
+        );
+    }
+    let valid = run(&["--ks", "1,100"]);
+    assert!(String::from_utf8_lossy(&valid.stderr).contains("server binary"));
+    assert!(run(&["--engine", "grep", "--ks", "101"]).status.success());
+}
+
+#[test]
 fn raw_rag_rejects_invalid_windows_before_loading_models() {
     let out = tempfile::tempdir().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_ai-memory-eval"))

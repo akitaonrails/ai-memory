@@ -181,14 +181,8 @@ fn check_embedding_input(tokenizer: &Tokenizer, text: &str) -> Result<()> {
 pub(super) async fn run(run: &RunContext<'_>) -> Result<report::Report> {
     let args = &run.args.raw_rag;
     args.validate()?;
-    if run.args.ks.is_empty()
-        || run
-            .args
-            .ks
-            .iter()
-            .any(|&k| k == 0 || k > args.raw_rag_top_k)
-    {
-        bail!("Raw-RAG --ks must be nonempty and within 1..=--raw-rag-top-k");
+    if run.args.ks.iter().any(|&k| k > args.raw_rag_top_k) {
+        bail!("Raw-RAG --ks must be within 1..=--raw-rag-top-k");
     }
     if args.raw_rag_fetch_models {
         ai_memory_llm::fetch_model(&args.raw_rag_models).await?;

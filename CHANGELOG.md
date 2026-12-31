@@ -39,6 +39,10 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed the web search form dropping an explicit result limit when
   changing filters or requesting a ranking explanation. The link to
   search all projects also keeps the limit and the explanation setting. (#3372)
+
+- Fixed `ai-memory-eval retrieval` reporting scores for cutoffs the server
+  could never reach. Server runs now reject `--ks` values above 100, and
+  all engines reject zero. (#3376)
 ## [3.8.5] - 2026-12-27
 
 ### Fixed
