@@ -15,7 +15,9 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed page titles and similar-page hints picking up shell comments from
   code fences inside lists or raw HTML blocks. A closing fence in a list
-  could also hide the actual heading that followed it. (#3073, #3255)
+  could also hide the actual heading that followed it. The importer's
+  `omc-wiki` and `agentmemory-vault` sources pick titles the same way.
+  (#3471)
 
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker

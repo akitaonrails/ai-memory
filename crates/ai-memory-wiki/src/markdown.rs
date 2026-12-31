@@ -147,18 +147,6 @@ pub fn derive_title(frontmatter: &serde_json::Value, body: &str, path: &PagePath
     stem.strip_suffix(".md").unwrap_or(stem).to_string()
 }
 
-/// Track an HTML comment block (CommonMark §4.6, type 2) across lines: it opens
-/// on a line that starts with `<!--` after at most three spaces and runs
-/// through the line that holds `-->`. Call it only outside a code fence.
-///
-/// Returns `(still_in_comment, line_is_comment)`.
-#[must_use]
-pub fn html_comment_step(in_comment: bool, line: &str) -> (bool, bool) {
-    let trimmed = line.trim_start_matches(' ');
-    let is_comment = in_comment || (line.len() - trimmed.len() <= 3 && trimmed.starts_with("<!--"));
-    (is_comment && !line.contains("-->"), is_comment)
-}
-
 /// Extract the text of a CommonMark §4.2 ATX H1 heading line.
 ///
 /// Accepts 0–3 leading ASCII spaces, a single `#` followed by a space or tab,

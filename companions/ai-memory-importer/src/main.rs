@@ -1685,52 +1685,36 @@ fn first_h1(body: &str) -> Option<String> {
     first_h1_line(body).map(str::to_owned)
 }
 
-/// The text of the first H1 line outside fenced code and HTML comments. Inside a
-/// fence a `# ` line is a shell or Python comment; fences follow CommonMark
-/// as the server's `derive_title` reads them (a run of 3+ backticks or
-/// tildes indented at most 3 spaces, closed by a bare run of the same glyph
-/// at least as long).
+/// The text of the first H1 line outside code and raw HTML blocks, read the
+/// way the server's `derive_title` reads it (#3471). A `# ` line inside a
+/// fence, even one opened by a list marker (`- ```sh`), is a shell or Python
+/// comment, and a line inside an HTML comment or `<pre>` block is not a heading.
 fn first_h1_line(body: &str) -> Option<&str> {
-    let mut fence: Option<(char, usize)> = None;
-    let mut in_comment = false;
-    for line in body.lines() {
-        let indent = line.len() - line.trim_start_matches(' ').len();
-        let marker = &line[indent..];
-        // Match the wiki's html_comment_step (#3255). A comment inside a
-        // code sample is literal, and a fence in a comment never opens.
-        if fence.is_none() && (in_comment || (indent <= 3 && marker.starts_with("<!--"))) {
-            in_comment = !line.contains("-->");
-            continue;
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+
+    // The block structure the server's `markdown_options()` parses.
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_SMART_PUNCTUATION;
+    let mut blocks = Parser::new_ext(body, options)
+        .into_offset_iter()
+        .filter_map(|(event, range)| match event {
+            Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock) => Some(range),
+            _ => None,
+        })
+        .peekable();
+    let mut offset = 0;
+    body.split_inclusive('\n').find_map(|line| {
+        let start = offset;
+        offset += line.len();
+        while blocks.next_if(|block| block.end <= start).is_some() {}
+        if blocks.peek().is_some_and(|block| block.start < offset) {
+            return None;
         }
-        if let Some(glyph) = marker.chars().next().filter(|c| matches!(c, '`' | '~'))
-            && indent <= 3
-        {
-            let run = marker.chars().take_while(|&c| c == glyph).count();
-            let info = &marker[run..];
-            if run >= 3 {
-                match fence {
-                    // A backtick info string cannot hold a backtick: this is
-                    // an inline code span, not a fence.
-                    None if glyph == '`' && info.contains('`') => {}
-                    None => {
-                        fence = Some((glyph, run));
-                        continue;
-                    }
-                    Some((open, len)) if open == glyph && run >= len && info.trim().is_empty() => {
-                        fence = None;
-                        continue;
-                    }
-                    Some(_) => continue,
-                }
-            }
-        }
-        if fence.is_none()
-            && let Some(title) = atx_h1_title(line)
-        {
-            return Some(title);
-        }
-    }
-    None
+        atx_h1_title(line.trim_end_matches(['\r', '\n']))
+    })
 }
 
 /// Extract the text of a CommonMark §4.2 ATX H1 heading line.
@@ -2353,6 +2337,20 @@ mod tests {
         assert_eq!(none.title, None);
         let inline = parse_markdown("```code``` text\n# After\n").unwrap();
         assert_eq!(inline.title.as_deref(), Some("After"));
+    }
+
+    /// Code inside a list item and raw HTML blocks are not headings (#3471).
+    #[test]
+    fn title_skips_examples_in_list_fences_and_raw_html_blocks() {
+        for example in [
+            "- ```sh\n  # install deps\n  npm ci\n  ```",
+            "1. ~~~sh\r\n   # install deps\r\n   ~~~",
+            "<pre>\n# install deps\n</pre>",
+        ] {
+            assert_eq!(first_h1_line(example), None, "{example:?}");
+            let body = format!("{example}\n\n# Using `npm`\n");
+            assert_eq!(first_h1_line(&body), Some("Using `npm`"), "{example:?}");
+        }
     }
 
     #[test]
