@@ -71,6 +71,9 @@ ai-memory removes those limits.
   default path uses **zero LLM calls**: capture, search, and handoffs all
   work with no API key.
 
+  If you add a provider later, [preview older summaries](docs/lifecycle-ops.md#consolidate-backfill)
+  and choose which sessions to send for consolidation.
+
 - **It ages memory without an LLM.** Memory decays on a schedule you can
   tune per tier, and memory you use decays *slower*: opening a page,
   searching it, or reaching it through a link counts as use. When episodic

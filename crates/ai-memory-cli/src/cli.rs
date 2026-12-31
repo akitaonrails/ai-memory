@@ -398,6 +398,8 @@ pub enum Command {
     /// only *accepted* are left alone: their text belongs to the session that
     /// wrote them.
     PurgeSession(PurgeSessionArgs),
+    /// Preview heuristic summaries or queue selected sessions for LLM consolidation.
+    ConsolidateBackfill(ConsolidateBackfillArgs),
     /// Preview or backfill deterministic summary pages for ended sessions.
     BackfillSessionSummaries(BackfillSessionSummariesArgs),
     /// Rename a project within its workspace. No files move on disk —
@@ -1819,6 +1821,26 @@ pub struct PurgeProjectArgs {
     /// backup taken before the purge still contain it.
     #[arg(long)]
     pub compact: bool,
+}
+
+/// Arguments for `consolidate-backfill`.
+#[derive(Debug, Args)]
+pub struct ConsolidateBackfillArgs {
+    /// Workspace name.
+    #[arg(long)]
+    pub workspace: String,
+    /// Project name.
+    #[arg(long)]
+    pub project: String,
+    /// Minimum number of retained observations.
+    #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..))]
+    pub min_observations: u32,
+    /// Maximum number of sessions in this batch.
+    #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=100))]
+    pub limit: u32,
+    /// Queue this session UUID. Repeat for more sessions. Omit for a read-only preview.
+    #[arg(long)]
+    pub confirm: Vec<ai_memory_core::SessionId>,
 }
 
 /// Arguments for `backfill-session-summaries`.
@@ -4760,6 +4782,40 @@ mod tests {
             Cli::try_parse_from(["ai-memory", "finalize-session", "--agent", "hermez"]).is_err(),
             "an unknown agent must be rejected, not silently accepted as Other"
         );
+    }
+
+    #[test]
+    fn consolidate_backfill_defaults_to_preview_and_requires_explicit_ids() {
+        let base = [
+            "ai-memory",
+            "consolidate-backfill",
+            "--workspace",
+            "default",
+            "--project",
+            "demo",
+        ];
+        let Command::ConsolidateBackfill(args) = Cli::try_parse_from(base).unwrap().command else {
+            panic!("expected consolidate-backfill")
+        };
+        assert!(args.confirm.is_empty());
+        assert_eq!((args.limit, args.min_observations), (20, 8));
+        assert!(Cli::try_parse_from(&base[..4]).is_err());
+        for args in [
+            vec!["--confirm"],
+            vec!["--confirm", "all"],
+            vec!["--min-observations", "0"],
+            vec!["--limit", "101"],
+        ] {
+            assert!(Cli::try_parse_from(base.into_iter().chain(args)).is_err());
+        }
+        let id = ai_memory_core::SessionId::new();
+        let value = id.to_string();
+        let args = base.into_iter().chain(["--confirm", value.as_str()]);
+        let Command::ConsolidateBackfill(parsed) = Cli::try_parse_from(args).unwrap().command
+        else {
+            panic!("expected consolidate-backfill")
+        };
+        assert_eq!(parsed.confirm, vec![id]);
     }
 
     #[test]

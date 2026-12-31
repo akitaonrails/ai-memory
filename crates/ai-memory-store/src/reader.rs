@@ -8623,6 +8623,30 @@ impl ReaderPool {
         .await
     }
 
+    /// Preview unqueued heuristic summaries in one project, oldest first.
+    ///
+    /// # Errors
+    /// Returns a store error if selection fails.
+    pub async fn heuristic_consolidation_candidates(
+        &self,
+        ws: WorkspaceId,
+        project: ProjectId,
+        min_observations: u32,
+        limit: u32,
+    ) -> StoreResult<Vec<SessionId>> {
+        self.with_conn(move |conn| {
+            crate::session_consolidation::heuristic_candidates(
+                conn,
+                ws,
+                project,
+                min_observations,
+                limit.min(100),
+                &[],
+            )
+        })
+        .await
+    }
+
     /// Read a bounded, oldest-first batch of ended sessions missing a summary.
     ///
     /// The page precondition and observation count are from the same read

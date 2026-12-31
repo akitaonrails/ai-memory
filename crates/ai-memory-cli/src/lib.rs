@@ -275,6 +275,9 @@ async fn dispatch(
         Command::Reorg(args) => commands::reorg::run(&config, args).await,
         Command::PurgeProject(args) => commands::purge_project::run(&config, args).await,
         Command::PurgeSession(args) => commands::purge_session::run(&config, args).await,
+        Command::ConsolidateBackfill(args) => {
+            commands::backfill_session_summaries::consolidate(&config, args).await
+        }
         Command::BackfillSessionSummaries(args) => {
             commands::backfill_session_summaries::run(&config, args).await
         }

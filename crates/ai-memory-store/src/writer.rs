@@ -369,6 +369,13 @@ pub(crate) enum WriteCmd {
         ingest_key: String,
         reply: oneshot::Sender<StoreResult<bool>>,
     },
+    EnqueueHeuristic {
+        ws: WorkspaceId,
+        project: ProjectId,
+        min_observations: u32,
+        only: Vec<SessionId>,
+        reply: oneshot::Sender<StoreResult<Vec<SessionId>>>,
+    },
     EnqueueSessionConsolidation {
         workspace_id: WorkspaceId,
         project_id: ProjectId,
@@ -2458,6 +2465,29 @@ impl WriterHandle {
             project_id,
             ingest_key,
             reply: tx,
+        })
+        .await?;
+        self.recv(rx).await?
+    }
+
+    /// Recheck up to 100 explicitly confirmed IDs and queue eligible summaries atomically.
+    ///
+    /// # Errors
+    /// Propagates actor and database errors.
+    pub async fn enqueue_heuristic(
+        &self,
+        ws: WorkspaceId,
+        project: ProjectId,
+        min_observations: u32,
+        only: Vec<SessionId>,
+    ) -> StoreResult<Vec<SessionId>> {
+        let (reply, rx) = oneshot::channel();
+        self.send(WriteCmd::EnqueueHeuristic {
+            ws,
+            project,
+            min_observations,
+            only,
+            reply,
         })
         .await?;
         self.recv(rx).await?
@@ -6035,6 +6065,22 @@ fn worker_loop(
                     &ingest_key,
                 );
                 send_or_warn(reply, result, "complete_observation_ingest_if_claimed");
+            }
+            WriteCmd::EnqueueHeuristic {
+                ws,
+                project,
+                min_observations,
+                only,
+                reply,
+            } => {
+                let result = crate::session_consolidation::enqueue_heuristic(
+                    &mut conn,
+                    ws,
+                    project,
+                    min_observations,
+                    &only,
+                );
+                send_or_warn(reply, result, "enqueue_heuristic");
             }
             WriteCmd::EnqueueSessionConsolidation {
                 workspace_id,
