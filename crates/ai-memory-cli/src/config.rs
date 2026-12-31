@@ -270,6 +270,14 @@ pub struct FallbackProfile {
     /// that only work with a per-account header, such as Anthropic's
     /// `anthropic-workspace-id`, where one global value cannot fit two keys.
     pub headers: Vec<String>,
+    /// Keys this entry does not recognise, such as a misspelt `api_key_env`.
+    /// They are collected instead of refused: entries have accepted unknown
+    /// keys since fallbacks shipped, so rejecting them now would stop
+    /// existing configs from starting. `Config::load` turns each one into a
+    /// load warning, because an ignored key in a fallback otherwise only
+    /// shows up once the primary is down.
+    #[serde(flatten, skip_serializing)]
+    pub unknown_keys: BTreeMap<String, serde::de::IgnoredAny>,
 }
 
 /// Formats `Name: Value` / `Name=Value` header entries for `Debug` without
@@ -644,6 +652,13 @@ pub struct Config {
     /// server's credentials (#762). Same `pub` rationale as above.
     #[serde(skip)]
     pub llm_fallback_unresolved: Vec<String>,
+    /// Problems `load` accepted but the operator should hear about. `load`
+    /// runs before logging starts, so a `tracing` call there reaches no
+    /// subscriber; the caller logs these with
+    /// [`Self::log_load_warnings`] once it does. Same `pub` rationale as
+    /// above.
+    #[serde(skip)]
+    pub load_warnings: Vec<String>,
     /// Seconds a fallback-chain candidate that reported exhausted credit,
     /// quota or billing is skipped before the next call probes it again.
     /// Only used when `llm_fallbacks` is non-empty. Defaults to 900
@@ -1941,6 +1956,7 @@ impl Default for Config {
             llm_task_configs: BTreeMap::new(),
             llm_fallback_configs: Vec::new(),
             llm_fallback_unresolved: Vec::new(),
+            load_warnings: Vec::new(),
             llm_quota_cooldown_secs: ai_memory_llm::DEFAULT_QUOTA_COOLDOWN.as_secs(),
             consolidate_on_session_end: false,
             capture_assistant: false,
@@ -2040,18 +2056,36 @@ pub struct RunProfile {
 
 /// A blank `[sanitize] allowlist` entry is a substring of every match, so it
 /// would exempt everything from redaction. The sanitizer ignores such entries
-/// too; dropping them here is where the operator hears about it.
-fn drop_blank_sanitize_allowlist_entries(sanitize: &mut ai_memory_core::SanitizeConfig) {
+/// too; the returned load warning is where the operator hears about it.
+fn drop_blank_sanitize_allowlist_entries(
+    sanitize: &mut ai_memory_core::SanitizeConfig,
+) -> Option<String> {
     let before = sanitize.allowlist.len();
     sanitize.allowlist.retain(|entry| !entry.trim().is_empty());
     let dropped = before - sanitize.allowlist.len();
-    if dropped > 0 {
-        tracing::warn!(
-            dropped,
-            "ignoring blank [sanitize] allowlist entries: an empty entry would \
-             exempt every match from redaction"
-        );
-    }
+    (dropped > 0).then(|| {
+        format!(
+            "ignoring blank [sanitize] allowlist entries ({dropped}): an empty \
+             entry would exempt every match from redaction"
+        )
+    })
+}
+
+/// One load warning per key a fallback entry at `path` did not recognise,
+/// named by its full path (`llm_fallbacks[2].reasoning_efort`).
+fn unknown_fallback_key_warnings(path: &str, profiles: &[FallbackProfile]) -> Vec<String> {
+    profiles
+        .iter()
+        .enumerate()
+        .flat_map(|(index, profile)| {
+            profile.unknown_keys.keys().map(move |key| {
+                format!(
+                    "ignoring unknown key {path}[{index}].{key}: a fallback entry \
+                     accepts provider, model, base_url, api_key_env and headers"
+                )
+            })
+        })
+        .collect()
 }
 
 /// Most environment entries one `[run.profiles.*.env]` table or one
@@ -3316,7 +3350,9 @@ impl Config {
             .profile
             .do_not_record
             .retain(|entry| !entry.trim().is_empty());
-        drop_blank_sanitize_allowlist_entries(&mut config.sanitize);
+        config
+            .load_warnings
+            .extend(drop_blank_sanitize_allowlist_entries(&mut config.sanitize));
 
         // The idle auto-end tick turns `idle_end_after_hours` into a
         // microsecond cutoff: a value above a year is a configuration
@@ -3747,6 +3783,8 @@ impl Config {
         let mut unresolved = Vec::new();
         config.llm_fallback_configs =
             config.resolve_fallbacks("llm_fallbacks", &config.llm_fallbacks, &mut unresolved)?;
+        let mut fallback_warnings =
+            unknown_fallback_key_warnings("llm_fallbacks", &config.llm_fallbacks);
         let mut tasks = BTreeMap::new();
         for (name, task) in &config.llm {
             if LlmWorkload::from_config_key(name).is_none() {
@@ -3788,17 +3826,28 @@ impl Config {
             primary.extra_headers = config
                 .profile_extra_headers(&path, &task.headers)
                 .with_context(|| format!("validating LLM task profile {path}"))?;
-            let fallbacks = config.resolve_fallbacks(
-                &format!("{path}.fallbacks"),
+            let fallbacks_path = format!("{path}.fallbacks");
+            let fallbacks =
+                config.resolve_fallbacks(&fallbacks_path, &task.fallbacks, &mut unresolved)?;
+            fallback_warnings.extend(unknown_fallback_key_warnings(
+                &fallbacks_path,
                 &task.fallbacks,
-                &mut unresolved,
-            )?;
+            ));
             tasks.insert(name.clone(), ResolvedTaskLlm { primary, fallbacks });
         }
         config.llm_task_configs = tasks;
         config.llm_fallback_unresolved = unresolved;
+        config.load_warnings.extend(fallback_warnings);
 
         Ok(config)
+    }
+
+    /// Log every [`Self::load_warnings`] entry. Call once, after logging
+    /// starts.
+    pub fn log_load_warnings(&self) {
+        for warning in &self.load_warnings {
+            tracing::warn!("{warning}");
+        }
     }
 
     /// Whether the server URL came from config/env instead of being derived
@@ -5563,8 +5612,8 @@ mod tests {
     /// adopt it, or `serve` on the same data dir would start requiring that
     /// key and accepting it as its bearer. Control: a key named by
     /// `[auth].bearer_token_file` is adopted.
-    /// A blank allowlist entry would turn redaction off; loading drops it and
-    /// keeps the real entries.
+    /// A blank allowlist entry would turn redaction off; loading drops it,
+    /// keeps the real entries and reports a load warning.
     #[test]
     fn config_load_drops_blank_sanitize_allowlist_entries() {
         let tmp = TempDir::new().unwrap();
@@ -5583,6 +5632,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.sanitize.allowlist, vec!["KEEP_ME".to_string()]);
+        // `load` runs before logging starts, so the warning is carried out
+        // for the caller to log rather than emitted into no subscriber.
+        assert_eq!(cfg.load_warnings.len(), 1, "{:?}", cfg.load_warnings);
+        assert!(
+            cfg.load_warnings[0].contains("ignoring blank [sanitize] allowlist entries (2)"),
+            "{:?}",
+            cfg.load_warnings
+        );
     }
 
     #[test]
@@ -5665,6 +5722,7 @@ mod tests {
                 "X-Tenant=tenant_eq_secret".into(),
                 "bare-pasted-token-secret".into(),
             ],
+            ..FallbackProfile::default()
         };
         let task = TaskLlmSettings {
             provider: "anthropic".into(),
@@ -11294,6 +11352,44 @@ headers = [{ name = "Authorization", value_file = "secrets/wake" }]
         assert_eq!(fallbacks[0].model, "m");
         assert_eq!(fallbacks[0].base_url.as_deref(), Some("http://127.0.0.1:9"));
         assert!(cfg.llm_provider_chain().unwrap().is_none());
+    }
+
+    #[test]
+    fn unknown_fallback_keys_become_load_warnings_naming_their_path() {
+        let cfg = load_with_toml(
+            "[[llm_fallbacks]]\nprovider = 'openai-compat'\nmodel = 'm'\n\
+             base_url = 'http://127.0.0.1:9'\n\
+             [[llm_fallbacks]]\nprovider = 'openai-compat'\nmodel = 'm'\n\
+             base_url = 'http://127.0.0.1:9'\napi_key_evn = 'KEY'\n\
+             [llm.consolidation]\nprovider = 'openai-compat'\nmodel = 'm'\n\
+             base_url = 'http://127.0.0.1:9'\n\
+             [[llm.consolidation.fallbacks]]\nprovider = 'openai-compat'\nmodel = 'm'\n\
+             base_url = 'http://127.0.0.1:9'\nreasoning_efort = 'high'\n",
+        )
+        .unwrap();
+        // The misspelt keys are still ignored: both fallbacks resolve.
+        assert_eq!(cfg.llm_fallback_configs.len(), 2);
+        assert_eq!(cfg.llm_task_configs["consolidation"].fallbacks.len(), 1);
+        let warnings = cfg.load_warnings.join("\n");
+        assert_eq!(cfg.load_warnings.len(), 2, "{warnings}");
+        assert!(
+            warnings.contains("llm_fallbacks[1].api_key_evn"),
+            "{warnings}"
+        );
+        assert!(
+            warnings.contains("llm.consolidation.fallbacks[0].reasoning_efort"),
+            "{warnings}"
+        );
+    }
+
+    #[test]
+    fn known_fallback_keys_leave_no_load_warning() {
+        let cfg = load_with_toml(
+            "[[llm_fallbacks]]\nprovider = 'openai-compat'\nmodel = 'm'\n\
+             base_url = 'http://127.0.0.1:9'\nheaders = ['X-Tenant: t']\n",
+        )
+        .unwrap();
+        assert!(cfg.load_warnings.is_empty(), "{:?}", cfg.load_warnings);
     }
 
     /// `fallback_provider_config` takes the resolved credential as a plain

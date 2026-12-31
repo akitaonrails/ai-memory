@@ -64,6 +64,14 @@ version in [`docs/changelog/`](docs/changelog/):
   key and password commands name the command that issues a new secret. The
   original I/O error is kept. (#3476, #3501)
 
+- Warned at startup about a key a fallback entry does not recognise, in
+  `[[llm_fallbacks]]` or a task's `fallbacks`. A misspelt `api_key_env` used to
+  load silently and only failed once the primary was down. The warning names
+  the full path, such as `llm_fallbacks[3].api_key_evn`; the key is still
+  ignored, so existing configs keep starting. The warning about blank
+  `[sanitize] allowlist` entries now appears too: it was emitted before
+  logging started and never reached the log. (#3503)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
