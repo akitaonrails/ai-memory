@@ -90,6 +90,9 @@ version in [`docs/changelog/`](docs/changelog/):
   pages as repetitive. The ratio of repeated words rises with length, so a
   rule-based page with fifteen tool calls was already left out. A page now also
   needs fewer than 32 different words to count as repetitive. (#3441)
+
+- Fixed `bootstrap --resume` repeating completed work when the file system
+  listed unchanged docs or Rust modules in a different order. (#3468)
 ## [3.8.5] - 2026-12-27
 
 ### Fixed

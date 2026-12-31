@@ -1369,6 +1369,9 @@ fn collect_docs(repo_path: &Path) -> Result<Vec<BootstrapSource>, BootstrapError
             }
         }
     }
+    // read_dir order varies across checkouts. Both budget pruning and
+    // the resume fingerprint depend on source order within each kind.
+    out.sort_unstable_by(|a, b| a.label.cmp(&b.label));
     debug!(count = out.len(), "collected docs/*.md");
     Ok(out)
 }
@@ -1430,6 +1433,8 @@ fn collect_rust_module_headers(repo_path: &Path) -> Result<Vec<BootstrapSource>,
             }
         }
     }
+    // Use the same stable path order as collect_docs.
+    out.sort_unstable_by(|a, b| a.label.cmp(&b.label));
     debug!(count = out.len(), "collected rust module headers");
     Ok(out)
 }
@@ -2891,6 +2896,37 @@ mod tests {
     // ----------------------------------------------------------------
     // Durable per-chunk progress + --resume (#621)
     // ----------------------------------------------------------------
+
+    #[test]
+    fn bootstrap_resume_is_independent_of_directory_iteration_order() {
+        let repo = TempDir::new().unwrap();
+        let ws = WorkspaceId::new();
+        let project = ProjectId::new();
+        // Visit a nested directory after the top-level entries, even though
+        // its files sort first. This does not rely on the host's read_dir order.
+        for dir in ["docs", "src"] {
+            fs::create_dir_all(repo.path().join(dir).join("api")).unwrap();
+        }
+        for name in ["z", "api/a"] {
+            fs::write(repo.path().join(format!("docs/{name}.md")), name).unwrap();
+            fs::write(
+                repo.path().join(format!("src/{name}.rs")),
+                format!("//! {name}"),
+            )
+            .unwrap();
+        }
+        let collect = || collect_sources(repo.path(), None, false, false, true, true).unwrap();
+        let fingerprint = |sources| {
+            let (kept, _, _) = prune_sources_to_budget(sources, 10_000);
+            bootstrap_fingerprint(ws, project, 24_000, &plan_bootstrap_chunks(kept, 24_000))
+        };
+        let mut sorted = collect();
+        sorted.sort_by(|a, b| a.label.cmp(&b.label));
+        let expected = fingerprint(sorted);
+        assert_eq!(fingerprint(collect()), expected);
+        fs::write(repo.path().join("docs/api/a.md"), "new text").unwrap();
+        assert_ne!(fingerprint(collect()), expected);
+    }
 
     /// Same inputs (workspace, project, chunk budget, chunk contents)
     /// hash to the same fingerprint every time; a different budget (which
