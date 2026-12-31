@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use crate::ack::{self, BatchAck};
+use crate::ack;
 use crate::fsguard;
 use crate::http::{self, BatchItem, Sender, Token};
 use crate::identity::{self, InputEvent, MAX_BATCH_ITEMS, ValidEvent};
@@ -366,9 +366,7 @@ fn flush_locked(dir: &Path, options: &FlushOptions) -> Result<Report> {
             Ok(delivery) => delivery,
             Err(e) => {
                 // Transport failure: everything stays pending, by definition.
-                for item in &batch.items {
-                    queue.record_failure(&item.ingest_key, "transport")?;
-                }
+                queue.record_failures(&keys, "transport")?;
                 failure = Some(format!("{e} (all {} item(s) kept)", batch.items.len()));
                 break;
             }
@@ -392,9 +390,7 @@ fn flush_locked(dir: &Path, options: &FlushOptions) -> Result<Report> {
                 }
                 _ => "unexpected status",
             };
-            for item in &batch.items {
-                queue.record_failure(&item.ingest_key, &format!("http {}", delivery.status))?;
-            }
+            queue.record_failures(&keys, &format!("http {}", delivery.status))?;
             failure = Some(format!(
                 "HTTP {} from /hook/batch: {detail}; all {} item(s) kept pending",
                 delivery.status,
@@ -404,9 +400,7 @@ fn flush_locked(dir: &Path, options: &FlushOptions) -> Result<Report> {
         }
 
         if delivery.body_over_limit {
-            for item in &batch.items {
-                queue.record_failure(&item.ingest_key, "oversized ack")?;
-            }
+            queue.record_failures(&keys, "oversized ack")?;
             failure = Some(format!(
                 "HTTP {} from /hook/batch: hook batch ack exceeded {} bytes; \
                  refusing to parse it; all {} item(s) kept pending",
@@ -417,12 +411,10 @@ fn flush_locked(dir: &Path, options: &FlushOptions) -> Result<Report> {
             break;
         }
 
-        let parsed: BatchAck = match serde_json::from_slice(&delivery.body) {
+        let parsed = match ack::parse(&delivery.body) {
             Ok(parsed) => parsed,
             Err(_) => {
-                for item in &batch.items {
-                    queue.record_failure(&item.ingest_key, "malformed ack")?;
-                }
+                queue.record_failures(&keys, "malformed ack")?;
                 failure = Some(format!(
                     "HTTP {} from /hook/batch with an unreadable ack ({} byte(s)); \
                      all {} item(s) kept pending",
@@ -436,9 +428,7 @@ fn flush_locked(dir: &Path, options: &FlushOptions) -> Result<Report> {
         let accepted = match ack::validate(batch.items.len(), &parsed) {
             Ok(accepted) => accepted,
             Err(rejected) => {
-                for item in &batch.items {
-                    queue.record_failure(&item.ingest_key, "inconsistent ack")?;
-                }
+                queue.record_failures(&keys, "inconsistent ack")?;
                 failure = Some(format!(
                     "HTTP {} from /hook/batch with an inconsistent ack ({rejected}); \
                      all {} item(s) kept pending",

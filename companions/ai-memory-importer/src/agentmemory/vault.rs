@@ -329,10 +329,19 @@ pub(crate) fn plan(
         let provenance = provenance_line(page.record, &page.id, version, &key);
         let body = format!("{}\n\n---\n{provenance}\n", body.trim_end());
         let mut previous_bodies = Vec::new();
+        // The previous renderer already skipped nested code, but it turned
+        // links with an escaped separator into plain text.
+        let previous = page
+            .body
+            .contains(r"\|")
+            .then(|| super::rewrite_wikilinks_outside_code(&page.body, resolve, false));
         for legacy_linked in [
             rewrite_wikilinks_legacy(&page.body, resolve),
             rewrite_wikilinks_by_line(&page.body, resolve),
-        ] {
+        ]
+        .into_iter()
+        .chain(previous)
+        {
             if legacy_linked == linked {
                 continue;
             }
@@ -825,6 +834,36 @@ pub(crate) mod tests {
                 .iter()
                 .all(|page| page["versions"][0]["status"] == "planned")
         );
+    }
+
+    #[test]
+    fn table_links_keep_the_escaped_pipe_and_recognize_the_previous_body() {
+        let td = tempdir().unwrap();
+        let table = concat!(
+            "| Page | Status |\n| --- | --- |\n",
+            "| [[beta.md\\|Beta]] | active |\n| [[gone\\|Missing]] | missing |\n",
+        );
+        let prose = "See [[beta|Beta]] and `[[beta\\|Beta]]`.";
+        let code = "> ```sh\n> echo [[beta]]\n> ```";
+        put(
+            td.path(),
+            "memories/alpha.md",
+            &format!("{table}\n{prose}\n\n{code}"),
+        );
+        put(td.path(), "memories/beta.md", "# Beta");
+        let plan = plan(td.path(), &dest(), DEFAULT_DEST_PREFIX, None).unwrap();
+        let version = &plan.pages[0].versions[0];
+        let link = "[[imported/agentmemory/memories/beta\\|Beta]]";
+        assert!(version.body.contains(&format!("| {link} | active |")));
+        assert!(version.body.contains("| Missing | missing |"));
+        assert!(
+            version
+                .body
+                .contains("See [[imported/agentmemory/memories/beta|Beta]] and `[[beta\\|Beta]]`.")
+        );
+        assert!(version.body.contains(code));
+        let previous = version.body.replace(link, "Beta");
+        assert!(version.previous_bodies.contains(&previous));
     }
 
     #[test]

@@ -42,10 +42,10 @@ const MAX_PDF_STREAM_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SHEETS: usize = 64;
 const MAX_SPREADSHEET_CELLS: usize = 100_000;
 const MAX_SHARED_STRINGS: usize = MAX_SPREADSHEET_CELLS;
-/// Blank cells omitted from the worksheet stay in place up to this gap.
+/// Keep omitted columns in a spreadsheet or merged Word cell up to this gap.
 /// A wider jump, such as A to XFD, keeps one separator: expanding it would
 /// materialize the empty rectangle and blow the extraction budget.
-const MAX_XLSX_OMITTED_COLUMNS: u32 = 32;
+const MAX_OFFICE_OMITTED_COLUMNS: u32 = 32;
 
 /// Extract one supported local document into one attributed wiki page.
 #[derive(Parser, Debug, Clone)]
@@ -658,7 +658,12 @@ fn extract_pptx(bytes: &[u8]) -> Result<String> {
             bail!("PPTX slide relationship points to missing entry {name:?}");
         };
         let slide_text = xml_text(&xml)?;
-        has_text |= has_extractable_text(&slide_text);
+        // Keep visible slide numbers in the output, but a scanned deck with
+        // automatic numbering still has no text to import. Only check again
+        // while looking for the first content and a field could be present.
+        if !has_text && has_extractable_text(&slide_text) {
+            has_text = !xml.contains("fld") || has_extractable_text(&xml_text_part(&xml, true)?);
+        }
         push_bounded(&mut output, &format!("## Slide {}\n\n", position + 1))?;
         push_bounded(&mut output, &slide_text)?;
         push_bounded(&mut output, "\n\n")?;
@@ -929,13 +934,46 @@ fn xlsx_cell_text(text: &str) -> String {
     }
 }
 
+// Decode one <t> after XML references resolve, before joining rich-text
+// runs. Two separately formatted fragments can spell a literal _x000D_.
+// https://learn.microsoft.com/en-us/openspecs/office_standards/ms-oi29500/d34ae755-c53f-4a44-a363-c6dd3ee018a4
+fn decode_xlsx_run(value: &mut String, start: usize) {
+    let Some(mut rest) = value.get(start..).filter(|run| run.contains("_x")) else {
+        return;
+    };
+    let mut decoded = String::with_capacity(rest.len());
+    while let Some((prefix, code)) = rest.split_once("_x") {
+        decoded.push_str(prefix);
+        if matches!(code.get(..5), Some("000D_" | "000d_")) {
+            decoded.push('\r');
+            rest = &code[5..];
+        } else if matches!(code.get(..5), Some("005F_" | "005f_"))
+            && let Some(literal) = code.get(5..11)
+            && literal.starts_with('x')
+            && literal.ends_with('_')
+            && literal.as_bytes()[1..5].iter().all(u8::is_ascii_hexdigit)
+        {
+            // _x005F_ protects the leading underscore of a literal _xHHHH_.
+            decoded.push('_');
+            decoded.push_str(literal);
+            rest = &code[11..];
+        } else {
+            decoded.push_str("_x");
+            rest = code;
+        }
+    }
+    decoded.push_str(rest);
+    value.truncate(start);
+    value.push_str(&decoded);
+}
+
 fn xlsx_shared_strings(xml: &str) -> Result<Vec<String>> {
     let mut reader = XmlReader::from_str(xml);
     // An empty <si/> still occupies an index in the shared string table.
     reader.config_mut().expand_empty_elements = true;
     let mut strings = Vec::new();
     let mut current = None::<String>;
-    let mut in_text = false;
+    let mut text_start = None;
     // SpreadsheetML phonetic runs annotate the base text (ISO/IEC 29500-1
     // §18.4.6). Keep reading their XML so the normal nesting checks still run.
     let mut phonetic_depth = 0_usize;
@@ -949,18 +987,20 @@ fn xlsx_shared_strings(xml: &str) -> Result<Vec<String>> {
             }
             Event::Start(tag) if tag.local_name().as_ref() == "rPh" => phonetic_depth += 1,
             Event::End(tag) if tag.local_name().as_ref() == "rPh" => phonetic_depth -= 1,
-            Event::Start(tag) if tag.local_name().as_ref() == "t" => in_text = true,
-            Event::Text(text) if in_text && phonetic_depth == 0 => {
+            Event::Start(tag) if tag.local_name().as_ref() == "t" => {
+                text_start = current.as_ref().map(String::len);
+            }
+            Event::Text(text) if text_start.is_some() && phonetic_depth == 0 => {
                 if let Some(current) = current.as_mut() {
                     push_bounded(current, &text.xml10_content())?;
                 }
             }
-            Event::CData(text) if in_text && phonetic_depth == 0 => {
+            Event::CData(text) if text_start.is_some() && phonetic_depth == 0 => {
                 if let Some(current) = current.as_mut() {
                     push_bounded(current, &text.xml10_content())?;
                 }
             }
-            Event::GeneralRef(reference) if in_text => {
+            Event::GeneralRef(reference) if text_start.is_some() => {
                 if let Some(current) = current.as_mut() {
                     let decoded = xml_reference(&reference)?;
                     if phonetic_depth == 0 {
@@ -968,7 +1008,11 @@ fn xlsx_shared_strings(xml: &str) -> Result<Vec<String>> {
                     }
                 }
             }
-            Event::End(tag) if tag.local_name().as_ref() == "t" => in_text = false,
+            Event::End(tag) if tag.local_name().as_ref() == "t" => {
+                if let (Some(value), Some(start)) = (current.as_mut(), text_start.take()) {
+                    decode_xlsx_run(value, start);
+                }
+            }
             Event::End(tag) if tag.local_name().as_ref() == "si" => {
                 strings.push(xlsx_cell_text(&current.take().unwrap_or_default()));
                 if strings.len() > MAX_SHARED_STRINGS {
@@ -1058,13 +1102,13 @@ fn xlsx_cell_meta(tag: &quick_xml::events::BytesStart<'_>) -> Result<XlsxCellMet
 /// How many omitted columns to emit before this cell.
 ///
 /// Cells without a reference stay sequential. A backwards or duplicate
-/// reference emits nothing extra. A gap past [`MAX_XLSX_OMITTED_COLUMNS`]
+/// reference emits nothing extra. A gap past [`MAX_OFFICE_OMITTED_COLUMNS`]
 /// stays a single separator.
 fn xlsx_omitted_columns(expected: u32, column: u32) -> u32 {
     let Some(gap) = column.checked_sub(expected) else {
         return 0;
     };
-    if gap > MAX_XLSX_OMITTED_COLUMNS {
+    if gap > MAX_OFFICE_OMITTED_COLUMNS {
         0
     } else {
         gap
@@ -1117,7 +1161,7 @@ fn extract_xlsx_sheet_with_limit(
     let mut row_cells = None::<usize>;
     let mut next_column = 0;
     let mut cell = None::<(XlsxCellMeta, String)>;
-    let mut capture_value = false;
+    let mut value_start = None;
     let mut has_text = false;
     // Inline strings use the same phonetic markup as shared strings.
     let mut phonetic_depth = 0_usize;
@@ -1170,22 +1214,20 @@ fn extract_xlsx_sheet_with_limit(
             }
             Event::Start(tag) if tag.local_name().as_ref() == "rPh" => phonetic_depth += 1,
             Event::End(tag) if tag.local_name().as_ref() == "rPh" => phonetic_depth -= 1,
-            Event::Start(tag)
-                if cell.is_some() && matches!(tag.local_name().as_ref(), "v" | "t") =>
-            {
-                capture_value = true;
+            Event::Start(tag) if matches!(tag.local_name().as_ref(), "v" | "t") => {
+                value_start = cell.as_ref().map(|(_, value)| value.len());
             }
-            Event::Text(text) if capture_value && phonetic_depth == 0 => {
+            Event::Text(text) if value_start.is_some() && phonetic_depth == 0 => {
                 if let Some((_, value)) = cell.as_mut() {
                     push_bounded(value, &text.xml10_content())?;
                 }
             }
-            Event::CData(text) if capture_value && phonetic_depth == 0 => {
+            Event::CData(text) if value_start.is_some() && phonetic_depth == 0 => {
                 if let Some((_, value)) = cell.as_mut() {
                     push_bounded(value, &text.xml10_content())?;
                 }
             }
-            Event::GeneralRef(reference) if capture_value => {
+            Event::GeneralRef(reference) if value_start.is_some() => {
                 if let Some((_, value)) = cell.as_mut() {
                     let decoded = xml_reference(&reference)?;
                     if phonetic_depth == 0 {
@@ -1194,7 +1236,11 @@ fn extract_xlsx_sheet_with_limit(
                 }
             }
             Event::End(tag) if matches!(tag.local_name().as_ref(), "v" | "t") => {
-                capture_value = false;
+                if let (Some((_, value)), Some(start)) = (cell.as_mut(), value_start.take())
+                    && tag.local_name().as_ref() == "t"
+                {
+                    decode_xlsx_run(value, start);
+                }
             }
             Event::End(tag) if tag.local_name().as_ref() == "c" => {
                 let (meta, raw) = cell
@@ -1470,7 +1516,7 @@ fn is_transcript_tag(value: &str, webvtt: bool) -> bool {
     let value = value.trim_start_matches('/');
     // SubRip also accepts uppercase emphasis tags. Match the whole tag
     // so comparisons like `A < B > C` survive.
-    if !webvtt && matches!(value, "B" | "I" | "U") {
+    if !webvtt && matches!(value, "B" | "I" | "U" | "s" | "S") {
         return true;
     }
     // SubRip uses font tags for text styling and allows HTML-like attributes.
@@ -1488,7 +1534,10 @@ fn is_transcript_tag(value: &str, webvtt: bool) -> bool {
         .next()
         .unwrap_or_default();
     matches!(name, "b" | "c" | "i" | "lang" | "ruby" | "rt" | "u" | "v")
-        || (value.contains(':')
+        // Only WebVTT has timestamps inside cue text.
+        // https://www.w3.org/TR/webvtt1/#webvtt-cue-timestamp
+        || (webvtt
+            && value.contains(':')
             && value
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || matches!(byte, b':' | b'.')))
@@ -1571,11 +1620,45 @@ fn is_markup_compatibility(reader: &NsReader<&[u8]>, name: QName<'_>) -> Result<
     Ok(uri == "http://schemas.openxmlformats.org/markup-compatibility/2006")
 }
 
+fn is_word_namespace(namespace: ResolveResult<'_>) -> Result<bool> {
+    let ResolveResult::Bound(namespace) = namespace else {
+        return Ok(false);
+    };
+    let uri = quick_xml::escape::unescape(namespace.as_ref())
+        .context("decode WordprocessingML namespace")?;
+    Ok(matches!(
+        uri.as_ref(),
+        "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            | "http://purl.oclc.org/ooxml/wordprocessingml/main"
+    ))
+}
+
+/// Word can store a horizontal merge as one cell occupying several grid columns.
+/// https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.gridspan
+fn docx_cell_span(
+    reader: &NsReader<&[u8]>,
+    tag: &quick_xml::events::BytesStart<'_>,
+) -> Result<u32> {
+    for attribute in tag.attributes() {
+        let attribute = attribute.context("parse Word grid span")?;
+        let (namespace, name) = reader.resolver().resolve_attribute(attribute.key);
+        if name.as_ref() == "val" && is_word_namespace(namespace)? {
+            let value = attribute.normalized_value(quick_xml::XmlVersion::Implicit1_0)?;
+            if let Ok(width) = value.trim().parse::<u32>()
+                && (1..=MAX_OFFICE_OMITTED_COLUMNS + 1).contains(&width)
+            {
+                return Ok(width);
+            }
+        }
+    }
+    Ok(1)
+}
+
 fn xml_text(xml: &str) -> Result<String> {
     xml_text_part(xml, false)
 }
 
-fn xml_text_part(xml: &str, speaker_notes: bool) -> Result<String> {
+fn xml_text_part(xml: &str, skip_slide_numbers: bool) -> Result<String> {
     let mut reader = NsReader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut output = String::new();
@@ -1586,7 +1669,8 @@ fn xml_text_part(xml: &str, speaker_notes: bool) -> Result<String> {
     // picture or paragraph separators alone must not hide a readable fallback.
     let mut alternatives = Vec::new();
     let mut last_text_end = 0;
-    let mut cell_start = None;
+    // A nested table must not overwrite its enclosing cell's span.
+    let mut cells = Vec::new();
     let mut starts_with_table = None;
     loop {
         let before = output.len();
@@ -1622,20 +1706,12 @@ fn xml_text_part(xml: &str, speaker_notes: bool) -> Result<String> {
             // Word puts the pronunciation in w:rt before the text in w:rubyBase.
             // Including both can split a single word across several readings.
             // https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.ruby
-            Event::Start(tag) if tag.local_name().as_ref() == "rt" => {
-                if let (ResolveResult::Bound(namespace), _) =
-                    reader.resolver().resolve_element(tag.name())
-                {
-                    let uri = quick_xml::escape::unescape(namespace.as_ref())
-                        .context("decode WordprocessingML namespace")?;
-                    if matches!(
-                        uri.as_ref(),
-                        "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
-                            | "http://purl.oclc.org/ooxml/wordprocessingml/main"
-                    ) {
-                        skipped_depth = 1;
-                    }
-                }
+            // A tracked cell property change also carries the old grid span.
+            Event::Start(tag)
+                if matches!(tag.local_name().as_ref(), "rt" | "tcPrChange")
+                    && is_word_namespace(reader.resolver().resolve_element(tag.name()).0)? =>
+            {
+                skipped_depth = 1;
             }
             // These tab lists define paragraph layout, not tab characters:
             // https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.tabs
@@ -1650,9 +1726,8 @@ fn xml_text_part(xml: &str, speaker_notes: bool) -> Result<String> {
             {
                 skipped_depth = 1;
             }
-            // A generated slide number alone must not make an empty notes part count as text.
             Event::Start(tag)
-                if speaker_notes
+                if skip_slide_numbers
                     && tag.local_name().as_ref() == "fld"
                     && is_slide_number_field(&reader, &tag)? =>
             {
@@ -1683,7 +1758,14 @@ fn xml_text_part(xml: &str, speaker_notes: bool) -> Result<String> {
                         if matches!(event, Event::Empty(_)) {
                             push_bounded(&mut output, "\t")?;
                         } else {
-                            cell_start = Some(output.len());
+                            cells.push((output.len(), 1));
+                        }
+                    }
+                    "gridSpan"
+                        if is_word_namespace(reader.resolver().resolve_element(tag.name()).0)? =>
+                    {
+                        if let Some((_, width)) = cells.last_mut() {
+                            *width = docx_cell_span(&reader, tag)?;
                         }
                     }
                     "br" | "cr" => push_bounded(&mut output, "\n")?,
@@ -1702,14 +1784,16 @@ fn xml_text_part(xml: &str, speaker_notes: bool) -> Result<String> {
                     // An empty <p></p> emits a newline that <p/> does not.
                     // Left in a blank cell, it makes normalize_text trim the
                     // preceding tab and shifts the next value one column left.
-                    if let Some(start) = cell_start.take()
-                        && output
-                            .get(start..)
-                            .is_some_and(|cell| cell.trim().is_empty())
+                    let (start, width) = cells.pop().unwrap_or((output.len(), 1));
+                    if output
+                        .get(start..)
+                        .is_some_and(|cell| cell.trim().is_empty())
                     {
                         output.truncate(start);
                     }
-                    push_bounded(&mut output, "\t")?;
+                    for _ in 0..width {
+                        push_bounded(&mut output, "\t")?;
+                    }
                 }
                 _ => {}
             },
@@ -2470,6 +2554,56 @@ mod tests {
     }
 
     #[test]
+    fn docx_merged_cells_keep_the_next_value_in_its_column() {
+        let xml = r#"<w:tbl xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:tr><w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p/></w:tc>
+                <w:tc><w:p><w:r><w:t>Ada</w:t></w:r></w:p></w:tc></w:tr>
+            <w:tr><w:tc><w:tcPr><w:gridSpan w:val="2"></w:gridSpan></w:tcPr>
+                <w:p><w:r><w:t>Overnight</w:t></w:r></w:p></w:tc>
+                <w:tc><w:p><w:r><w:t>Ben</w:t></w:r></w:p></w:tc></w:tr>
+            <w:tr><w:tc/><w:tc/><w:tc><w:p><w:r><w:t>Cal</w:t></w:r></w:p></w:tc></w:tr>
+        </w:tbl>"#;
+        assert_eq!(
+            xml_text(xml).unwrap(),
+            "\t\tAda\n\nOvernight\n\t\tBen\n\n\t\tCal"
+        );
+    }
+
+    #[test]
+    fn a_nested_table_keeps_its_enclosing_docx_cell_span() {
+        let xml = r#"<w:tr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr>
+                <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Inner</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/>
+            </w:tc><w:tc><w:p><w:r><w:t>Outer</w:t></w:r></w:p></w:tc>
+        </w:tr>"#;
+        assert_eq!(xml_text(xml).unwrap(), "Inner\n\n\t\tOuter");
+    }
+
+    #[test]
+    fn docx_grid_span_uses_only_the_current_bounded_word_value() {
+        for (span, tabs) in [
+            ("3", 3),
+            ("33", 33),
+            ("34", 1),
+            ("0", 1),
+            ("invalid", 1),
+            ("4294967295", 1),
+        ] {
+            let xml = format!(
+                r#"<x:tr xmlns:x="http://purl.oclc.org/ooxml/wordprocessingml/main" xmlns:z="urn:other">
+                    <x:tc><x:tcPr>
+                        <x:gridSpan z:val="7" x:val="{span}"/>
+                        <z:gridSpan x:val="6"/>
+                        <x:tcPrChange><x:tcPr><x:gridSpan x:val="5"/></x:tcPr></x:tcPrChange>
+                    </x:tcPr><x:p></x:p></x:tc>
+                    <x:tc><x:p><x:r><x:t>Pat</x:t></x:r></x:p></x:tc>
+                </x:tr>"#
+            );
+            assert_eq!(xml_text(&xml).unwrap(), format!("{}Pat", "\t".repeat(tabs)));
+        }
+    }
+
+    #[test]
     fn pptx_table_keeps_breaks_and_paragraphs_inside_a_cell() {
         for empty in [
             "<a:tc/>",
@@ -2602,6 +2736,50 @@ mod tests {
             "{}",
             plan.body
         );
+    }
+
+    #[test]
+    fn pptx_generated_slide_number_alone_is_not_extractable_text() {
+        let temp = TempDir::new().unwrap();
+        let file = temp.path().join("number.pptx");
+        for (field, expected) in [
+            (r#"<d:fld type="slidenum"><d:t>1</d:t></d:fld>"#, None),
+            ("<d:r><d:t>1</d:t></d:r>", Some("1")),
+            (
+                r#"<d:fld type="datetime1"><d:t>2026</d:t></d:fld>"#,
+                Some("2026"),
+            ),
+        ] {
+            let slide = format!(
+                r#"<p:sld xmlns:p="p" xmlns:d="http://purl.oclc.org/ooxml/drawingml/main">
+                    <p:pic/><d:p>{field}</d:p>
+                </p:sld>"#
+            );
+            write_zip(
+                &file,
+                &[
+                    (
+                        "ppt/presentation.xml",
+                        r#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>"#,
+                    ),
+                    (
+                        "ppt/_rels/presentation.xml.rels",
+                        r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>"#,
+                    ),
+                    ("ppt/slides/slide1.xml", &slide),
+                ],
+            );
+            let plan = plan_document(&file, "w", "p", DEFAULT_DEST_PREFIX, None);
+            if let Some(expected) = expected {
+                assert!(plan.unwrap().body.lines().any(|line| line == expected));
+            } else {
+                assert!(
+                    plan.unwrap_err()
+                        .to_string()
+                        .contains("no extractable text")
+                );
+            }
+        }
     }
 
     #[test]
@@ -2789,6 +2967,29 @@ mod tests {
             "a jump from A to XFD must not expand the empty rectangle: {}",
             plan.body
         );
+    }
+
+    #[test]
+    fn xlsx_decodes_carriage_returns_once_per_text_run() {
+        for (runs, expected) in [
+            ("<t>São_x000D_\nPaulo</t>", "São Paulo"),
+            ("<t>A_x000d_B&#x5F;x000D_C</t>", "A B C"),
+            ("<t>_x005F_x000D_</t>", "_x000D_"),
+            ("<t>_x005f_x005F_x000D_</t>", "_x005F_x000D_"),
+            ("<t>_x005F_x123G_ _x1234_</t>", "_x005F_x123G_ _x1234_"),
+            ("<r><t>A_x00</t></r><r><t>0D_B</t></r>", "A_x000D_B"),
+            ("<t>_x000D_</t>", ""),
+        ] {
+            let shared = xlsx_shared_strings(&format!("<sst><si>{runs}</si></sst>")).unwrap();
+            let sheet = format!(
+                r#"<worksheet><sheetData><row><c t="s"><v>0</v></c><c t="inlineStr"><is>{runs}</is></c></row></sheetData></worksheet>"#
+            );
+            let mut output = String::new();
+            let has_text =
+                extract_xlsx_sheet(&sheet, &shared, NO_DATES, &mut 0, &mut output).unwrap();
+            assert_eq!(output, format!("    {expected}\t{expected}\n"), "{runs}");
+            assert_eq!(has_text, !expected.is_empty(), "{runs}");
+        }
     }
 
     #[test]
@@ -3535,6 +3736,21 @@ mod tests {
         assert_eq!(
             extract_transcript(b"<B>Text</B>", true).unwrap().trim(),
             "<B>Text</B>"
+        );
+    }
+
+    #[test]
+    fn subrip_keeps_literal_times_and_strips_strikethrough() {
+        let srt = b"1\n00:00:01,000 --> 00:00:03,000\n<12:15>\n\n2\n00:00:03,000 --> 00:00:04,000\narchi<s>tec</s>ture <S>old</S> <style> A < S > B\n";
+        assert_eq!(
+            extract_transcript(srt, false).unwrap().trim(),
+            "<12:15>\n\narchitecture old <style> A < S > B"
+        );
+        let vtt =
+            b"WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nA <00:01.500>word<00:02.000> <s>here</s>\n";
+        assert_eq!(
+            extract_transcript(vtt, true).unwrap().trim(),
+            "A word <s>here</s>"
         );
     }
 

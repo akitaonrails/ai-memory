@@ -13,6 +13,48 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed `ai-memory-wikisync sync` importing earlier pages before the
+  server rejected an unknown `tier` in a later file. Sync now refuses
+  the batch during planning and `--check` reports the refusal with exit
+  code 4. (#3356)
+
+- Fixed `ai-memory-wikisync sync` refusing body-only edits to exported pages
+  whose server frontmatter carried a blank tag (such as `""`, spaces, a tab
+  or a nonbreaking space). An import now accepts a blank tag only when the
+  file's tag list matches the server's string tag list verbatim, order and
+  whitespace included; new files, modified tag lists and non-string server
+  tags stay refused. (#3355)
+
+- Fixed the Hermes plugin's suggested history migration commands for
+  project and workspace names starting with a dash. The CLI now receives
+  each name as a value, so a move can finish with the intended merge. (#3370)
+
+- Fixed the TypeScript SDK's `pages.update` dropping `consolidated_by: "agent"`
+  on agent-curated session summaries, which let automatic `SessionEnd`
+  consolidation overwrite the edit. It now raises `ProtocolError` before
+  calling the change function and directs callers to `pages.patch`. (#3369)
+
+- Fixed the TypeScript SDK returning current pages when a historical query
+  was reused with `api.search` or `api.searchExplain`. Both methods now
+  reject a nonblank `asOf` and direct callers to `query`. (#3405)
+
+- Printed the source session id through `display_session_id` in the
+  `ai-memory-importer` agentmemory replay failure message, as the plan
+  output already does, so a long id is bounded to 64 characters plus `...`.
+  The raw id could make the error line arbitrarily long. (#3417)
+
+- Fixed the TypeScript SDK's `pages.write` silently ignoring a non-boolean
+  `createOnly` value. Passing `"true"` could overwrite an existing page.
+  The SDK now raises `ArgumentError` before sending a request. (#3448)
+
+- Fixed SRT imports dropping literal times such as `<12:15>` and leaving
+  strikethrough markup in the middle of words. WebVTT cues still omit
+  inline timestamps. (#3488)
+
+- Fixed `ai-memory-relay` stopping after a connection dropped while reading
+  an HTTP 200 acknowledgment. It now retries the same batch with the same
+  keys. HTTP 429 and oversized responses still stop the flush. (#3493)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
@@ -20,11 +62,60 @@ version in [`docs/changelog/`](docs/changelog/):
   are covered too. `"auth": true`, `"auth": "userOnly"` and `_auth=${NPM_AUTH}`
   stay as written. (#3279, #3351)
 
+- Fixed the `ai-memory-wikisync` post-merge hook skipping sync when a
+  workspace, project, destination or included family started with a dash.
+  Run `install-hook` again to update an affected hook. (#3395)
+
+- Fixed slow `ai-memory-relay flush` failures on large batches. The relay
+  now records a batch error in one SQLite commit instead of up to 256. (#3449)
+
+- Fixed the XLSX importer showing `_x000D_` in place of a line break.
+  Carriage returns now separate words, and escaped literal text such as
+  `_x000D_` stays intact in shared and inline strings. (#3463)
+
+- Fixed the Hermes upgrade notice skipping a temporary rename when the
+  target's Git alias matched the old project name. The suggested
+  `move-project` command used to fail with a name conflict. (#3473)
+
+- Fixed `ai-memory-importer agentmemory-export --replay-observations`
+  reporting a successful replay without mentioning events the server
+  dropped. The manifest now records outcomes by session and the CLI
+  warns about drops, as it does for external conversations. (#3495)
+
+- Fixed `ai-memory-wikisync` reusing an old ETag when a new page arrived
+  without one. After a server restore, `sync --check` could report that
+  the repository was up to date while it still held the wrong page. (#3498)
+
 - Refused Vertex AI credentials files whose `token_uri` points at a plain
   `http` host off loopback. The token exchange used to POST the refresh
   token, client secret or signed assertion to whatever endpoint the file named,
   in clear text. `https` endpoints and loopback `http` endpoints still work,
   and a file without `token_uri` still uses Google's default. (#3354)
+
+- Fixed `ai-memory-importer document` dropping the date from XLSX cells
+  formatted with a month and a time, such as `mmm hh:mm`. Two entries
+  at the same time in different months now keep their distinct dates.
+  The importer also recognizes `AM/PM` and `A/P` as time markers. (#3358)
+
+- Fixed `ai-memory-importer document` shifting a DOCX table value left
+  after a horizontally merged cell. The importer now keeps the column
+  separators for the merged cell. (#3371)
+
+- Fixed the Git commands suggested by `ai-memory-wikisync` for destinations
+  containing pattern characters. Copying a command for `wiki[1]` could
+  remove tracked files from `wiki1` too. (#3393)
+
+- Stopped `ai-memory-relay` from reloading a deferred session's oldest pending
+  event for every later batch in the same flush. This reduces the work needed
+  to deliver other sessions after a partial acknowledgment. (#3432)
+
+- Fixed the TypeScript SDK's `api.handoffs` repeating the first page or
+  returning handoffs from other sessions when callers reused MCP options.
+  It now rejects `after` and `acceptedBySession` before sending a request. (#3458)
+
+- Fixed the TypeScript SDK dropping its cached capabilities when a refresh
+  was already canceled or had an invalid timeout. Unrelated calls could fail
+  if they had to repeat the handshake. (#3487)
 
 - Clarified failed launch probes for projects selected by ID. The error now
   names the project ID, says whether it came from `--project-id` or the
@@ -38,6 +129,33 @@ version in [`docs/changelog/`](docs/changelog/):
   with its own configuration. The left-out files are listed with the other
   git files a restore skips. (GHSA-9657-r2vm-25gv)
 
+- Fixed the TypeScript SDK sending `null` filters from JavaScript as the
+  word `null` in observation and token usage queries. Unset filters and
+  paging options now use server defaults. (#3357)
+
+- Fixed the TypeScript SDK silently dropping `appliesTo` and `enforcedBy`
+  when a single-page input was reused in `pages.writeBatch`. The SDK now
+  rejects the batch before it can erase profile metadata. (#3394)
+
+- Fixed the document importer accepting a PPTX whose only text was
+  automatically generated slide numbers. Decks with other text still
+  keep visible slide numbers and the original slide order. (#3404)
+
+- Fixed `ai-memory-wikisync` reporting a conflict on the first edit of an
+  older export when the server page had a null or blank `title`. The title
+  now keeps following the heading after the edit. (#3431)
+
+- Stopped `ai-memory-wikisync sync --propagate-deletes` from deleting a page
+  whose wiki frontmatter changed before reindexing. New sync and export
+  baselines also track fields omitted from Git, such as `abstract`. (#3450)
+
+- Fixed `ai-memory-importer agentmemory-vault` turning Obsidian table links
+  such as `[[beta\|Beta]]` into plain text. A rerun repairs the links on
+  unchanged pages imported by earlier versions. (#3451)
+
+- Fixed `ai-memory-relay flush` removing queued events when the server
+  returned an array in place of an acknowledgment or a result object.
+  The whole batch now stays pending for retry. (#3496)
 ## [3.8.5] - 2026-12-27
 
 ### Fixed

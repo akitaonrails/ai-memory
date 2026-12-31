@@ -211,8 +211,18 @@ def test_the_server_renames_an_old_folder_project_in_place(server, client, tmp_p
     assert notices == []
 
 
-@pytest.mark.parametrize("workspace", ["default", "team", "occupied"])
-def test_the_printed_commands_repair_a_split(server, client, tmp_path, monkeypatch, workspace):
+@pytest.mark.parametrize(
+    ("workspace", "project", "steps"),
+    [
+        ("default", "shared", 1),
+        ("team", "split-team", 3),
+        ("occupied", "shared", 3),
+        ("moved", "-shared project", 2),
+    ],
+)
+def test_the_printed_commands_repair_a_split(
+    server, client, tmp_path, monkeypatch, workspace, project, steps
+):
     name = f"split-{workspace}"
     repo = checkout(tmp_path / name, f"https://github.com/acme/{name}")
     old_build_session(server, repo, name)
@@ -224,7 +234,6 @@ def test_the_printed_commands_repair_a_split(server, client, tmp_path, monkeypat
             eventually(lambda: names(client, workspace), lambda found: name in found)
             unrelated_id = names(client, workspace)[name]
     # The marker names another project, so the server cannot claim the old one.
-    project = name if workspace == "team" else "shared"
     (repo / ".ai-memory.toml").write_text(f'workspace = "{workspace}"\nproject = "{project}"\n')
     provider, notices = start_session(server, monkeypatch, repo)
     assert len(notices) == 1
@@ -240,7 +249,7 @@ def test_the_printed_commands_repair_a_split(server, client, tmp_path, monkeypat
         if "active session's project" in done.stderr:
             done = subprocess.run([BIN, *args, "--force"], env=env, capture_output=True, text=True)
         assert done.returncode == 0, f"{command}: {done.stderr}"
-    assert len(commands) == (1 if workspace == "default" else 3)
+    assert len(commands) == steps
     if workspace == "occupied":
         assert names(client, workspace)[name] == unrelated_id
         assert client.has_hermes_sessions(workspace, name, "/other")
