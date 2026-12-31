@@ -720,7 +720,9 @@ agree. Every question in a report must carry the same complete hit/recall
 cutoff grid. The comparison rejects mismatches before printing a table.
 Configs and question sets may differ, and older reports that lack later
 optional fields, including the digest, still load. Empty runs and runs with
-no shared questions remain supported.
+no shared questions remain supported. If no question IDs overlap, the
+comparison shows the run labels and question counts and omits scores and
+ranking changes. A zero score means a measured miss on shared questions.
 The comparison labels show each report's recorded concurrency when available.
 A/B reports and `retrieval-compare` also show `embedding_cache=true` on each
 side that recorded the document embedding cache as enabled. This setting

@@ -41,6 +41,10 @@ version in [`docs/changelog/`](docs/changelog/):
   proposed page by path to related pages from the existing-page list in
   its input, so promoted gotchas, decisions, concepts and rules no longer
   stand alone in the graph. (#3456)
+
+- Stopped `ai-memory-eval retrieval-compare` from printing zero scores
+  and deltas when two reports have no questions in common. It now shows
+  the question counts and explains why no scores are available. (#3459)
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
