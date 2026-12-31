@@ -1867,6 +1867,164 @@ async fn sync_refuses_to_drop_server_tags_on_a_body_only_edit() {
 }
 
 #[tokio::test]
+async fn sync_preserves_exported_blank_tags_on_body_only_edit() {
+    for tags in [
+        json!(["db", "", "ops"]),
+        json!([""]),
+        json!(["   "]),
+        json!(["\t"]),
+        json!(["\u{00a0}"]),
+        json!([" db "]),
+    ] {
+        let mut page = decision();
+        page.frontmatter["tags"] = tags.clone();
+        page.pinned = false;
+        let unrelated = FixturePage::new("decisions/other.md", "# Other\nOriginal.\n");
+        let (addr, fixture) = serve(Fixture::with_pages(vec![page, unrelated])).await;
+        let (_tmp, dest) = temp_dest();
+        let args = sync_args(addr, &dest, None);
+
+        sync(addr, &dest).await.expect("initial export");
+        assert_eq!(
+            bidi::run(&args, SyncMode::Check).await.unwrap().status(),
+            CheckStatus::InSync,
+            "tags: {tags}"
+        );
+
+        let path = dest.join("decisions/db.md");
+        let edit = fs::read_to_string(&path)
+            .unwrap()
+            .replace("Use Postgres.", "Edited in Git.");
+        fs::write(&path, &edit).unwrap();
+        let other_path = dest.join("decisions/other.md");
+        let other_edit = fs::read_to_string(&other_path)
+            .unwrap()
+            .replace("Original.", "Updated.");
+        fs::write(&other_path, &other_edit).unwrap();
+
+        assert_eq!(
+            bidi::run(&args, SyncMode::Check).await.unwrap().status(),
+            CheckStatus::Drift,
+            "tags: {tags}"
+        );
+        sync(addr, &dest)
+            .await
+            .expect("body-only import should succeed");
+        assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 2);
+        let updated = fixture.page("decisions/db.md").unwrap();
+        assert!(updated.body.contains("Edited in Git."));
+        assert_eq!(updated.frontmatter["tags"], tags);
+        assert!(
+            fixture
+                .page("decisions/other.md")
+                .unwrap()
+                .body
+                .contains("Updated.")
+        );
+        assert_eq!(
+            bidi::run(&args, SyncMode::Check).await.unwrap().status(),
+            CheckStatus::InSync,
+            "tags: {tags}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sync_still_refuses_new_changed_or_non_string_blank_tags() {
+    let mut page = decision();
+    page.frontmatter["tags"] = json!(["db", "", "ops"]);
+    page.pinned = false;
+    let (addr, fixture) = serve(Fixture::with_pages(vec![page])).await;
+    let (_tmp, dest) = temp_dest();
+    let args = sync_args(addr, &dest, None);
+    sync(addr, &dest).await.expect("initial export");
+
+    let path = dest.join("decisions/db.md");
+    let exported = fs::read_to_string(&path).unwrap();
+
+    // Reordering, changing whitespace, adding or dropping another tag while
+    // keeping a blank tag must still be refused.
+    for changed in [
+        "[\"\", \"db\", \"ops\"]",
+        "[\"db\", \" \", \"ops\"]",
+        "[\"db\", \"\", \"ops\", \"extra\"]",
+        "[\"db\", \"\"]",
+        "[\" db \", \"\", \"ops\"]",
+    ] {
+        let edited = exported
+            .replace("[\"db\", \"\", \"ops\"]", changed)
+            .replace("Use Postgres.", "Edited in Git.");
+        fs::write(&path, &edited).unwrap();
+        assert_eq!(
+            bidi::run(&args, SyncMode::Check).await.unwrap().status(),
+            CheckStatus::Blocked,
+            "changed tags: {changed}"
+        );
+        let err = sync(addr, &dest)
+            .await
+            .expect_err("changed blank tags refused");
+        assert!(err.to_string().contains("refused"), "{changed}: {err}");
+        assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 0);
+    }
+
+    // A brand-new local file with a blank tag is still refused.
+    fs::write(&path, &exported).unwrap();
+    let new_file = dest.join("decisions/new.md");
+    fs::write(
+        &new_file,
+        "---\ntitle: \"New\"\ntags: [\"db\", \"\"]\n---\n# New\n",
+    )
+    .unwrap();
+    assert_eq!(
+        bidi::run(&args, SyncMode::Check).await.unwrap().status(),
+        CheckStatus::Blocked
+    );
+    let err = sync(addr, &dest)
+        .await
+        .expect_err("new file blank tag refused");
+    assert!(err.to_string().contains("refused"));
+    assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 0);
+    fs::remove_file(&new_file).unwrap();
+
+    // Removing the blank tag cleans up the list and imports normally.
+    let cleaned = exported
+        .replace("[\"db\", \"\", \"ops\"]", "[\"db\", \"ops\"]")
+        .replace("Use Postgres.", "Cleaned.");
+    fs::write(&path, &cleaned).unwrap();
+    sync(addr, &dest)
+        .await
+        .expect("removing blank tag succeeds");
+    assert_eq!(
+        fixture.page("decisions/db.md").unwrap().frontmatter["tags"],
+        json!(["db", "ops"])
+    );
+
+    // Non-string server tags alongside a blank tag remain refused (#2893).
+    let mut mixed = decision();
+    mixed.frontmatter["tags"] = json!(["db", "", 2026]);
+    mixed.pinned = false;
+    let (addr2, fixture2) = serve(Fixture::with_pages(vec![mixed])).await;
+    let (_tmp2, dest2) = temp_dest();
+    let args2 = sync_args(addr2, &dest2, None);
+    sync(addr2, &dest2).await.expect("initial export");
+    let path2 = dest2.join("decisions/db.md");
+    let edit2 = fs::read_to_string(&path2)
+        .unwrap()
+        .replace("Use Postgres.", "Edited in Git.");
+    fs::write(&path2, &edit2).unwrap();
+    assert_eq!(
+        bidi::run(&args2, SyncMode::Check).await.unwrap().status(),
+        CheckStatus::Blocked
+    );
+    assert!(sync(addr2, &dest2).await.is_err());
+    assert_eq!(fixture2.mcp_writes.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        fixture2.page("decisions/db.md").unwrap().frontmatter["tags"],
+        json!(["db", "", 2026])
+    );
+}
+
+#[tokio::test]
 async fn sync_refuses_to_drop_unrepresentable_frontmatter_on_a_body_only_edit() {
     for frontmatter in [
         json!({"type": ["Decision", "ADR"]}),
