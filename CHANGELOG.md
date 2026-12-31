@@ -147,7 +147,7 @@ version in [`docs/changelog/`](docs/changelog/):
   per-project read grants, private-profile isolation and owner filtering while
   keeping `all_owners=true` root-only once operators are distinguished. The CLI
   falls back to `GET /admin/open-sessions` only when an older server has no
-  `/open-sessions` route, and `/admin/open-sessions` stays root-only.
+  `/open-sessions` route, and `/admin/open-sessions` stays root-only (#3520).
 - `ai-memory purge-session` now also removes the messages the session sent and
   the transcript that `ai-memory run` imported for it. It used to leave both.
   The preview, the report, the CLI line, the web console and the TypeScript SDK
