@@ -31,6 +31,11 @@ version in [`docs/changelog/`](docs/changelog/):
   in clear text. `https` endpoints and loopback `http` endpoints still work,
   and a file without `token_uri` still uses Google's default. (#3354)
 
+- Fixed `ai-memory-importer document` dropping the date from XLSX cells
+  formatted with a month and a time, such as `mmm hh:mm`. Two entries
+  at the same time in different months now keep their distinct dates.
+  The importer also recognizes `AM/PM` and `A/P` as time markers. (#3358)
+
 - Clarified failed launch probes for projects selected by ID. The error now
   names the project ID, says whether it came from `--project-id` or the
   checkout's saved binding, and explains why that requires a reachable
