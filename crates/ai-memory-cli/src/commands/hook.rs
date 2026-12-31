@@ -1067,16 +1067,16 @@ fn agent_needs_session_id_state(agent_kind: AgentKind) -> bool {
     )
 }
 
-fn session_id_query_suffix(
+fn query_session_id(
     data_dir: &Path,
     agent: &str,
     event: &str,
     raw: &serde_json::Value,
     session_id_pin: Option<&str>,
-) -> String {
+) -> Option<String> {
     let agent_kind = AgentKind::from_wire(agent);
     if !agent_needs_session_id_state(agent_kind) {
-        return String::new();
+        return None;
     }
     if payload_has_session_id(raw) {
         // Junie sends `session_id` on `SessionStart` and `UserPromptSubmit`,
@@ -1088,10 +1088,10 @@ fn session_id_query_suffix(
         {
             store_session_id(data_dir, agent_kind, &native_id);
         }
-        return String::new();
+        return None;
     }
     if let Some(session_id) = session_id_pin {
-        return format!("&session_id={}", url_encode(session_id));
+        return Some(session_id.to_owned());
     }
 
     let session_id = if event == "session-start" {
@@ -1100,7 +1100,11 @@ fn session_id_query_suffix(
         stored_session_id(data_dir, agent_kind)
             .unwrap_or_else(|| fresh_session_id(data_dir, agent_kind))
     };
-    format!("&session_id={}", url_encode(&session_id))
+    Some(session_id)
+}
+
+fn session_id_query_suffix(id: Option<&str>) -> String {
+    id.map_or_else(String::new, |id| format!("&session_id={}", url_encode(id)))
 }
 
 /// Join the server base with a hook request path and query.
@@ -3010,8 +3014,12 @@ where
         }
     }
 
+    // Junie may omit the ID on SessionEnd. Resolve the fallback only once
+    // so a concurrent SessionStart cannot change which journal we read
+    // between measuring usage and building the hook URL.
+    let query_id = query_session_id(&dd, &args.agent, &args.event, &json, session_id_pin);
     // Token-usage visibility (docs: token-cost tracking): at session-end for
-    // transcript-based agents (Claude Code, Codex) and at both stop and
+    // transcript-based agents (Claude Code, Codex, Junie) and at both stop and
     // session-end for Antigravity CLI (which reads the small cached statusLine
     // snapshot, since Antigravity has no conversation-end event). Spliced the
     // same way `_ai_memory_capture` is above, so it rides the existing
@@ -3021,7 +3029,7 @@ where
         && let Some(usage) = compute_session_usage(
             agent_kind,
             &json,
-            canonical_session_id.as_deref(),
+            canonical_session_id.as_deref().or(query_id.as_deref()),
             &runtime_env,
             home.as_deref(),
             &dd,
@@ -3049,7 +3057,7 @@ where
     let handoff_scoped = policy_cwd.is_some();
     let spool = hook_spool::spool_dir(&dd);
     let mut incremental_background_drain = false;
-    let session_qs = session_id_query_suffix(&dd, &args.agent, &args.event, &json, session_id_pin);
+    let session_qs = session_id_query_suffix(query_id.as_deref());
     // The lineage rides with the managed-run id: every request this
     // invocation makes (`POST /hook` and each `GET /handoff`) carries both.
     let managed_qs = format!(
@@ -5631,16 +5639,14 @@ mod tests {
             "tool_response": {"success": true, "output": "ok", "error": null}
         });
 
-        let first =
-            session_id_query_suffix(data_dir, "devin", "session-start", &session_start, None);
-        let second =
-            session_id_query_suffix(data_dir, "devin", "post-tool-use", &post_tool_use, None);
+        let first = query_session_id(data_dir, "devin", "session-start", &session_start, None);
+        let second = query_session_id(data_dir, "devin", "post-tool-use", &post_tool_use, None);
 
-        assert!(first.starts_with("&session_id="), "{first}");
+        assert!(first.is_some());
         assert_eq!(second, first);
         assert_eq!(
             stored_session_id(data_dir, AgentKind::Devin).as_deref(),
-            first.strip_prefix("&session_id=")
+            first.as_deref()
         );
     }
 
@@ -5920,11 +5926,68 @@ mod tests {
             "hook_event_name": "PostToolUse"
         });
 
-        let suffix =
-            session_id_query_suffix(tmp.path(), "devin", "post-tool-use", &with_session, None);
+        let id = query_session_id(tmp.path(), "devin", "post-tool-use", &with_session, None);
 
-        assert!(suffix.is_empty());
+        assert!(id.is_none());
         assert!(stored_session_id(tmp.path(), AgentKind::Devin).is_none());
+    }
+
+    #[tokio::test]
+    async fn junie_session_end_reads_usage_from_the_session_it_closes() {
+        for (native, pin, expected) in [
+            (None, "", 420),
+            (None, "pinned", 760),
+            (Some("stored"), "pinned", 420),
+            (None, "missing", 0),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let data_dir = tmp.path().join("data");
+            store_session_id(&data_dir, AgentKind::Junie, "stored");
+            for (id, tokens) in [("stored", 420), ("pinned", 760)] {
+                let dir = tmp.path().join("sessions").join(id);
+                fs::create_dir_all(&dir).unwrap();
+                let event = serde_json::json!({
+                    "kind": "SessionCostTrajectorySnapshotEvent",
+                    "snapshot": {"totals": {"inputTokens": tokens}}
+                });
+                fs::write(dir.join("events.jsonl"), event.to_string()).unwrap();
+            }
+            let mut args = devin_hook_args("session-end");
+            args.agent = "junie".into();
+            let mut payload = serde_json::json!({"project_path": tmp.path()});
+            if let Some(id) = native {
+                payload["session_id"] = id.into();
+            }
+            run_with_payload_in_home(
+                Some(data_dir.clone()),
+                args,
+                payload.to_string(),
+                &mut Vec::new(),
+                |_, _| Ok(()),
+                None,
+                RuntimeEnv::with_process_env_for_tests(&[
+                    ("JUNIE_HOME", tmp.path().to_str().unwrap()),
+                    ("AI_MEMORY_SESSION_ID", pin),
+                ]),
+            )
+            .await
+            .unwrap();
+            let entries = read_spooled_entries(&hook_spool::spool_dir(&data_dir));
+            let end = entries
+                .iter()
+                .find(|e| e.url.contains("event=session-end"))
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_str(&end.body).unwrap();
+            if native.is_none() {
+                let id = if pin.is_empty() { "stored" } else { pin };
+                assert!(end.url.contains(&format!("&session_id={id}")));
+            }
+            if expected == 0 {
+                assert!(body.get("_ai_memory_usage").is_none());
+            } else {
+                assert_eq!(body["_ai_memory_usage"]["input_tokens"], expected);
+            }
+        }
     }
 
     #[tokio::test]
@@ -6039,14 +6102,13 @@ mod tests {
     }
 
     #[test]
-    fn session_id_query_suffix_is_opt_in_per_agent() {
+    fn query_session_id_is_opt_in_per_agent() {
         let tmp = tempfile::tempdir().unwrap();
         let raw = serde_json::json!({"hook_event_name": "PostToolUse"});
 
-        let suffix =
-            session_id_query_suffix(tmp.path(), "claude-code", "post-tool-use", &raw, None);
+        let id = query_session_id(tmp.path(), "claude-code", "post-tool-use", &raw, None);
 
-        assert!(suffix.is_empty());
+        assert!(id.is_none());
         assert!(stored_session_id(tmp.path(), AgentKind::ClaudeCode).is_none());
     }
 
@@ -6059,16 +6121,16 @@ mod tests {
         let data_dir = tmp.path();
         let bare = serde_json::json!({"hook_event_name": "SessionStart"});
 
-        let first = session_id_query_suffix(data_dir, "zcode", "session-start", &bare, None);
-        let after_stop = session_id_query_suffix(data_dir, "zcode", "stop", &bare, None);
-        let next_turn = session_id_query_suffix(data_dir, "zcode", "pre-tool-use", &bare, None);
+        let first = query_session_id(data_dir, "zcode", "session-start", &bare, None);
+        let after_stop = query_session_id(data_dir, "zcode", "stop", &bare, None);
+        let next_turn = query_session_id(data_dir, "zcode", "pre-tool-use", &bare, None);
 
-        assert!(first.starts_with("&session_id="), "{first}");
+        assert!(first.is_some());
         assert_eq!(after_stop, first);
         assert_eq!(next_turn, first);
         assert_eq!(
             stored_session_id(data_dir, AgentKind::Zcode).as_deref(),
-            first.strip_prefix("&session_id=")
+            first.as_deref()
         );
     }
 
@@ -6079,11 +6141,11 @@ mod tests {
             let data_dir = temp.path();
             let payload = serde_json::json!({});
             let previous =
-                session_id_query_suffix(data_dir, agent.as_str(), "session-start", &payload, None);
+                query_session_id(data_dir, agent.as_str(), "session-start", &payload, None);
             let current =
-                session_id_query_suffix(data_dir, agent.as_str(), "session-start", &payload, None);
-            let previous_id = previous.strip_prefix("&session_id=").unwrap();
-            let current_id = current.strip_prefix("&session_id=").unwrap();
+                query_session_id(data_dir, agent.as_str(), "session-start", &payload, None);
+            let previous_id = previous.as_deref().unwrap();
+            let current_id = current.as_deref().unwrap();
             assert_ne!(previous_id, current_id);
 
             // The old finalizer matched its own ID before SessionStart
@@ -6096,7 +6158,7 @@ mod tests {
             let retired = slot.with_extension("retired");
             fs::write(&retired, format!("  {previous_id}\r\n")).unwrap();
             assert_eq!(
-                session_id_query_suffix(data_dir, agent.as_str(), "post-tool-use", &payload, None),
+                query_session_id(data_dir, agent.as_str(), "post-tool-use", &payload, None),
                 current
             );
 
@@ -6107,7 +6169,7 @@ mod tests {
             fs::write(&retired, format!(" {current_id} \r\n")).unwrap();
             assert!(stored_session_id(data_dir, agent).is_none());
             assert_ne!(
-                session_id_query_suffix(data_dir, agent.as_str(), "post-tool-use", &payload, None),
+                query_session_id(data_dir, agent.as_str(), "post-tool-use", &payload, None),
                 current
             );
         }
@@ -6121,10 +6183,9 @@ mod tests {
             "hook_event_name": "PostToolUse"
         });
 
-        let suffix =
-            session_id_query_suffix(tmp.path(), "zcode", "post-tool-use", &with_session, None);
+        let id = query_session_id(tmp.path(), "zcode", "post-tool-use", &with_session, None);
 
-        assert!(suffix.is_empty());
+        assert!(id.is_none());
         assert!(stored_session_id(tmp.path(), AgentKind::Zcode).is_none());
     }
 
@@ -6138,7 +6199,7 @@ mod tests {
         // id is cleared by `finalize-session` (or overwritten by the next
         // session-start), never by Stop.
         let bare = serde_json::json!({"hook_event_name": "Stop"});
-        let _ = session_id_query_suffix(data_dir, "zcode", "stop", &bare, None);
+        let _ = query_session_id(data_dir, "zcode", "stop", &bare, None);
 
         assert_eq!(
             stored_session_id(data_dir, AgentKind::Zcode).as_deref(),
