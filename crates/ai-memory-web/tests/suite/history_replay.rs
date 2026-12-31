@@ -303,6 +303,44 @@ async fn history_compare_link_keeps_the_current_listing_page() {
     assert!(compared.contains(&format!("data-version=\"{middle}\"")));
 }
 
+/// Expiry can leave a bookmarked offset several pages past the end. One
+/// click should reach the last visible page with the same comparison.
+#[tokio::test]
+async fn history_stale_bookmark_links_to_the_last_visible_page() {
+    let f = Fixture::new().await;
+    let scope = f.scope("default", "app").await;
+    let path = "notes/plan.md";
+    let past = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1);
+    for i in 0..4 {
+        f.write_expiring(scope, path, &format!("expired {i}"), None, Some(past))
+            .await;
+    }
+    let first = f.write(scope, path, "first revision\n", None).await;
+    f.write(scope, path, "middle revision\n", None).await;
+    let last = f.write(scope, path, "last revision\n", None).await;
+
+    let app = f.web();
+    let route = format!("/w/default/app/h/{path}?offset=6&limit=2&from={first}&to={last}");
+    let (status, html) = get(&app, &route).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("Versions 0–0 of 3"));
+    assert!(html.contains(r#"name="offset" value="2""#));
+    assert!(!html.contains("Older versions"));
+    let (before, _) = html.split_once(">Newer versions</a>").unwrap();
+    let (_, link) = before.rsplit_once("href=\"").unwrap();
+    let href = link
+        .split_once('"')
+        .unwrap()
+        .0
+        .replace("&#38;", "&")
+        .replace("&amp;", "&");
+    let (status, recovered) = get(&app, &format!("/{href}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(recovered.contains("Versions 3–3 of 3"));
+    assert!(recovered.contains(&format!("data-version=\"{first}\"")));
+    assert!(recovered.contains("-first revision") && recovered.contains("+last revision"));
+}
+
 /// K supersessions leave K+1 versions, listed newest first in both views, and
 /// the default diff is the latest against the version it replaced.
 #[tokio::test]

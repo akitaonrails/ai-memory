@@ -17,6 +17,8 @@ const faults = [
   ['disable-session-live-refresh', 'session-live-usage'],
   ['steal-session-select-key', 'session-scrubber-select'],
   ['drop-usage-query', 'call-history'],
+  ['ignore-usage-history', 'call-history'],
+  ['keep-filters-on-usage-history', 'call-history'],
   ['forget-theme', 'themes'],
   ['resolve-fragments-at-mount', 'fragment-navigation'],
   ['steal-browser-shortcut', 'tabs'],

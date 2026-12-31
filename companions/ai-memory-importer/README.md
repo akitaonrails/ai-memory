@@ -24,8 +24,9 @@ directories. It reads only top-level `*.md` files, skips `index.md` and
 letters get a digest suffix, `omc/<slug>-<hash>.md`.
 
 When choosing a page title from the first `#` heading, both `omc-wiki` and
-`agentmemory-vault` skip fenced code and HTML comment blocks. The comments
-remain in the page body. An explicit OMC frontmatter title takes precedence.
+`agentmemory-vault` skip code blocks (including fences inside list items)
+and raw HTML blocks such as comments and `<pre>`, as the server does. Those
+lines remain in the page body. An explicit OMC frontmatter title takes precedence.
 
 ### Generic external conversations
 

@@ -4276,7 +4276,7 @@ remote or uses a custom host/port.
 | `CLAUDE.md` / `AGENTS.md` (project rules) | never dropped |
 | `README.md` at the repo root | very-late |
 | `docs/**/*.md` | late |
-| Substantive git commits (body >120 chars OR conventional-commit prefix) | mid |
+| Substantive Git commits (at least 120 bytes of summary and body combined, or a recognized conventional commit prefix) | mid, oldest first |
 | Module-level `//!` doc-comments in `**/*.rs` | first to drop |
 
 **Flags:**
@@ -4303,7 +4303,14 @@ remote or uses a custom host/port.
 --exclude-code             (skip Rust module headers)
 --dry-run                  (collect + estimate but don't call LLM or write)
 --force                    (re-bootstrap, overwrites the prior manifest)
+--resume                   (reuse completed chunks of an interrupted run)
 ```
+
+Bootstrap orders docs and Rust module headers by relative path within each
+group before applying the budget. Recreating the same files in a different
+order therefore keeps the same chunk plan. If the sources or the plan change,
+`--resume` starts fresh. This can happen once when resuming a run made by
+an older version that read files in directory order.
 
 **Budgets and the estimate.** Bootstrap estimates tokens as bytes ÷ 4, which
 undercounts non-English text and code, so it fills only 80% of

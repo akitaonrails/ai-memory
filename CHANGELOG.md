@@ -55,6 +55,53 @@ version in [`docs/changelog/`](docs/changelog/):
   an HTTP 200 acknowledgment. It now retries the same batch with the same
   keys. HTTP 429 and oversized responses still stop the flush. (#3493)
 
+- Fixed `memory_patch_page` accepting edits that hid a later heading inside
+  a code fence or HTML comment when the edit repeated the heading or the
+  heading had no title. (#3379)
+
+- Applied the handoff body gate to the pending-handoff card on the
+  `/api/v1` workspace and project overviews. Like the handoff listing, an
+  unnamed non-root caller now gets the card's metadata with `redacted: true`
+  and no `summary`, `open_questions` or `next_steps`; root and a named
+  caller still get the body. (#3401)
+
+- Added `X-Content-Type-Options: nosniff` to every `/web` and `/api/v1`
+  response, matching the management console. The headers already sent the
+  anti-framing pair (`X-Frame-Options: DENY`, `frame-ancestors 'none'`).
+  (#3402)
+
+- Fixed broken links and mismatched numbers in web footnotes when labels
+  differ by Unicode case folding, such as `[^STRASSE]` and `[^straße]`. (#3406)
+
+- Created the pre-migration backup archive owner-only (`0600`) on Unix. It
+  holds every page, session and message in the data directory and used to
+  take the process umask (`0644` on a default setup), readable by other
+  local users. (#3408)
+
+- Gave the auto-improve reviewer the same wikilink guidance as
+  consolidation and bootstrap. Its prompt now asks the model to link a
+  proposed page by path to related pages from the existing-page list in
+  its input, so promoted gotchas, decisions, concepts and rules no longer
+  stand alone in the graph. (#3456)
+
+- Stopped `ai-memory-eval retrieval-compare` from printing zero scores
+  and deltas when two reports have no questions in common. It now shows
+  the question counts and explains why no scores are available. (#3459)
+
+- Fixed the project dashboard showing the wrong response page after Back or
+  Forward between tabs. Changing the sort order could also bring back a
+  search you had left. (#3470)
+
+- Fixed page titles and similar-page hints picking up shell comments from
+  code fences inside lists or raw HTML blocks. A closing fence in a list
+  could also hide the actual heading that followed it. The importer's
+  `omc-wiki` and `agentmemory-vault` sources pick titles the same way.
+  (#3471)
+
+- Fixed `export-okf` failing for a whole project when a page deadline used
+  an offset such as `-0300` or omitted the seconds. New writes and startup
+  repair now preserve the deadline in an OKF timestamp. (#3499)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
@@ -86,6 +133,22 @@ version in [`docs/changelog/`](docs/changelog/):
   without one. After a server restore, `sync --check` could report that
   the repository was up to date while it still held the wrong page. (#3498)
 
+- Stopped counting examples in HTML comments and raw HTML blocks as page
+  links. OKF export and the web view now leave those examples as written.
+  Startup removes the old link rows without editing the pages. (#3378)
+
+- Fixed `ai-memory-eval retrieval --concurrency 0` reporting zero workers
+  when it ran one. Server runs now reject limits above Tokio's maximum
+  before loading the dataset instead of panicking after launch. (#3460)
+
+- Fixed the shell eval example counting CRLF twice toward the 2,400-character
+  rule limit. Changing line endings alone could make a proposal fail. (#3467)
+
+- Fixed `export-okf` links that strict OKF readers could not resolve when
+  a wikilink contained a space in the page name or fragment. The exported
+  destination now uses `%20` and keeps literal percent signs in filenames
+  distinct from URL escapes. (#3489)
+
 - Refused Vertex AI credentials files whose `token_uri` points at a plain
   `http` host off loopback. The token exchange used to POST the refresh
   token, client secret or signed assertion to whatever endpoint the file named,
@@ -116,6 +179,17 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed the TypeScript SDK dropping its cached capabilities when a refresh
   was already canceled or had an invalid timeout. Unrelated calls could fail
   if they had to repeat the handshake. (#3487)
+
+- Fixed `bootstrap` dropping the newest commits first when the input
+  budget could fit only part of the history. It now keeps the most
+  recent commits that fit. (#3474)
+
+- Fixed `lint` reporting a clean CRLF source as `code_stale` after
+  `git rm --cached` and missing edits to files still on disk when
+  Git's index marks them `assume-unchanged` or `skip-worktree`. (#3492)
+
+- Fixed the web UI adding a wiki path to the recipient of an email link
+  written as `<dev@example.org>`. (#3500)
 
 - Clarified failed launch probes for projects selected by ID. The error now
   names the project ID, says whether it came from `--project-id` or the
@@ -156,6 +230,34 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed `ai-memory-relay flush` removing queued events when the server
   returned an array in place of an acknowledgment or a result object.
   The whole batch now stays pending for retry. (#3496)
+
+- Fixed the web page history showing an impossible version range when
+  older versions expired. From a bookmark past the end, **Newer versions**
+  and **Compare selected** now return to the last page of visible versions
+  in one step and keep the selected comparison. (#3360)
+
+- Fixed the web search form dropping an explicit result limit when
+  changing filters or requesting a ranking explanation. The link to
+  search all projects also keeps the limit and the explanation setting. (#3372)
+
+- Fixed `ai-memory-eval retrieval` reporting scores for cutoffs the server
+  could never reach. Server runs now reject `--ks` values above 100, and
+  all engines reject zero. (#3376)
+
+- Fixed the opt-in entropy filter of the experience pass skipping long session
+  pages as repetitive. The ratio of repeated words rises with length, so a
+  rule-based page with fifteen tool calls was already left out. A page now also
+  needs fewer than 32 different words to count as repetitive. (#3441)
+
+- Fixed `bootstrap --resume` repeating completed work when the file system
+  listed unchanged docs or Rust modules in a different order. (#3468)
+
+- Documented how to count session pages with missing vectors per question
+  in a retained retrieval benchmark, even when the query's vector stream
+  ran. (#1854)
+
+- Fixed wikilink labels such as `<dev@example.org>` opening an email or
+  web link instead of the wiki page in the web UI and OKF exports. (#3497)
 ## [3.8.5] - 2026-12-27
 
 ### Fixed

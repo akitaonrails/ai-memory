@@ -94,7 +94,9 @@ search: the same hybrid ranker and per-project read rule as a scoped
 ranks, raw scores, RRF contributions, fused score, authority, `trust_weight`,
 intent boost, rerank score, plus per-stream timings). `limit` clamps to `1..=100`, default
 `20`; without a scope it is the cross-project FTS5 search (default `50`), whose
-trace is the FTS time alone. Start
+trace is the FTS time alone. The form and the link to search all projects
+keep an explicit `limit` and the **Explain ranking** choice. If you omit
+`limit`, switching scope uses the new scope's default. Start
 with:
 
 ```http
@@ -578,7 +580,7 @@ plus `briefing` and `health` aggregated across all of its projects:
 
 ```json
 {
-  "handoff":  { "agent": "claude-code", "at": "…", "project": "ai-memory", "summary": "…", "open_questions": [ … ], "next_steps": [ … ] },
+  "handoff":  { "agent": "claude-code", "at": "…", "project": "ai-memory", "summary": "…", "open_questions": [ … ], "next_steps": [ … ], "redacted": false },
   "briefing": { "counts": { … }, "activity_7d": { … }, "rules": [ … ], "recent_pages": [ … ] },
   "health":   { "stale": 4, "duplicates": 1, "contradictions": 0, "orphans": 12,
                 "audited_at": null, "stale_pages": [HealthPage, …],
@@ -587,11 +589,14 @@ plus `briefing` and `health` aggregated across all of its projects:
 ```
 
 **Project overview** uses the same response shape, scoped to that project. In
-either response, `handoff` is `null` when no open handoff matches the scope:
+either response, `handoff` is `null` when no open handoff matches the scope.
+The card follows the handoff listing's body gate: a caller that is neither
+named nor root gets `redacted: true` without `summary`, `open_questions` and
+`next_steps`:
 
 ```json
 {
-  "handoff":  { "agent": "claude-code", "at": "…", "project": "ai-memory", "summary": "…", "open_questions": [ … ], "next_steps": [ … ] },
+  "handoff":  { "agent": "claude-code", "at": "…", "project": "ai-memory", "summary": "…", "open_questions": [ … ], "next_steps": [ … ], "redacted": false },
   "briefing": { … },
   "health":   { … }
 }
@@ -845,6 +850,11 @@ a version whose `expires_at` has passed is not listed and its id is a `404`,
 and a page whose live version expired has no history at all (`404`), because
 the next forget sweep deletes every row at its path. A `supersedes` link to a
 hidden version is `null`. Never cached (`no-store`).
+
+An `offset` past the last visible version returns an empty `versions` array
+and still computes the requested diff. In the built-in HTML view, **Newer
+versions** and **Compare selected** take a stale bookmark back to the last
+page of visible versions and keep the comparison.
 
 The diff is bounded. A side larger than 512 KiB or 10,000 lines, or a pair
 more than 1,000 changed lines apart, returns `status: "too_large"` with a
