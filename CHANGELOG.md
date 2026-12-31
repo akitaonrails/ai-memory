@@ -20,6 +20,7 @@ version in [`docs/changelog/`](docs/changelog/):
   process hosts both your session and its subagents. Top-level sessions keep no
   origin. `ai-memory upgrade` regenerates the extension; sessions stored before
   that stay in the harvest. (#3482)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
