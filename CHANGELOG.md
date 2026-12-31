@@ -30,6 +30,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed broken links and mismatched numbers in web footnotes when labels
   differ by Unicode case folding, such as `[^STRASSE]` and `[^straße]`. (#3406)
+
+- Created the pre-migration backup archive owner-only (`0600`) on Unix. It
+  holds every page, session and message in the data directory and used to
+  take the process umask (`0644` on a default setup), readable by other
+  local users. (#3408)
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
