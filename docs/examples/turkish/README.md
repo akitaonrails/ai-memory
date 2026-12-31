@@ -26,11 +26,11 @@ template tuned for Turkish and mixed Turkish/English workspaces.
 ## Usage
 
 Back up your existing `config.toml`, merge the settings you need from
-`config.tr.toml` (keeping `[auth]` at the end of the file), then restart the
+`config.tr.toml` (keeping your existing `[auth]` table last), then restart the
 server and verify:
 
 ```sh
 ai-memory status
 ai-memory doctor
-ai-memory reembed   # Re-index existing pages after changing embedding_model
+ai-memory embed     # Re-embed existing pages after changing embedding_model
 ```

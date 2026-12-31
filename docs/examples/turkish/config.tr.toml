@@ -62,6 +62,5 @@ stopwords = [
     "why", "will", "with", "would", "you", "your"
 ]
 
-# NOTE: keep `[auth]` as the final table in config.toml.
-[auth]
-secure_cookie = false
+# Keep the `[auth]` table that `ai-memory init` wrote as the last table in
+# your config.toml; this example does not change it.
