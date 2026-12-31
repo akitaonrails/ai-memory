@@ -53,6 +53,11 @@ version in [`docs/changelog/`](docs/changelog/):
   data directory or the bundled binary changed, now wait for launchd to drop
   the old agent before they load the new one. (#3442)
 
+- Fixed `ai-memory run codex` adding `resume <linked-id>` to explicit
+  `exec fork` and `e fork` commands and to the `agents`, `queue`,
+  `migrate-rollouts` and `migrate-nfs-db` utilities. Forks keep the chosen
+  parent and now reject `--fresh`. Utilities run outside the linked session. (#3480)
+
 ## [3.8.5] - 2026-12-27
 
 ### Fixed
