@@ -72,7 +72,8 @@ version in [`docs/changelog/`](docs/changelog/):
   version, hook event ledgers and pending proposal files: live pages get a new
   version through the wiki, older versions are redacted in place.
   `--value-stdin` also removes one exact value no rule matches, as typed,
-  JSON-escaped or percent-encoded. It is read from a pipe, never echoed, logged
+  JSON-escaped or percent-encoded, and in the lowercased copies kept by query
+  signals and entity names. It is read from a pipe, never echoed, logged
   or audited, and needs the root bearer on every install. Each applied run
   writes one audit-log row. After an apply the command scans again and exits 3
   while a copy may remain: matches left, a page path or project name that holds
@@ -95,9 +96,10 @@ version in [`docs/changelog/`](docs/changelog/):
   credential they came from. (#2950)
 - Added `GET /scope`, a read-only route that names the project a capture with
   the same parameters is stored in, with its workspace and ids. It takes the
-  `/handoff` query and the same bearer, creates nothing, answers `404` for a
-  scope no capture has opened yet, and `403` without naming the project when
-  the caller cannot read it. (#3144)
+  `/handoff` query and the same bearer, reads it as the capture does, creates
+  nothing, answers `404` for a scope no capture has opened yet, `400` for
+  marker aliases the capture would drop, and `403` without naming the project
+  when the caller cannot read it. (#3144)
 - Added `kind`, `tier`, `pathPrefix` and `tag` to the TypeScript SDK's
   `api.search` and `api.searchExplain` for one or more projects. The server
   applies the filters before ranking and limiting results. (#2492, #3209)

@@ -624,6 +624,20 @@ fn parse_attach_idle_secs(value: Option<&str>) -> i64 {
         })
 }
 
+/// Provenance of a project override. Provenance describes an override, so it
+/// is meaningless without one: pinning it to `Unspecified` keeps every
+/// downstream check from having to re-test the override alongside it.
+pub(crate) fn override_project_source(
+    project_override: Option<&str>,
+    raw: Option<&str>,
+) -> ProjectSource {
+    if project_override.is_some() {
+        ProjectSource::parse(raw)
+    } else {
+        ProjectSource::Unspecified
+    }
+}
+
 pub(crate) fn marker_aliases_from_wire(
     project: Option<&str>,
     project_source: ProjectSource,
@@ -1018,14 +1032,8 @@ impl HookEnvelope {
         let workspace_override = query.workspace.filter(|s| !s.is_empty());
         let project_override = query.project.filter(|s| !s.is_empty());
         let project_strategy = ProjectStrategy::parse(query.project_strategy.as_deref());
-        // Provenance describes an override, so it is meaningless without one.
-        // Pinning it to `Unspecified` here keeps every downstream check from
-        // having to re-test `project_override.is_some()` alongside it.
-        let project_source = if project_override.is_some() {
-            ProjectSource::parse(query.project_src.as_deref())
-        } else {
-            ProjectSource::Unspecified
-        };
+        let project_source =
+            override_project_source(project_override.as_deref(), query.project_src.as_deref());
         let identity = match (query.identity.as_deref(), query.identity_src.as_deref()) {
             (Some(identity), Some(source)) => {
                 ai_memory_core::repository_identity::accept_wire_identity(identity, source)

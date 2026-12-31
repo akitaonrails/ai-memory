@@ -2952,6 +2952,39 @@ impl HandoffQuery {
             .and_then(ai_memory_core::repository_identity::IdentityStyle::from_str_opt)
             .unwrap_or_default()
     }
+
+    /// The workspace override as the capture reads it: an empty value is none.
+    fn workspace_override(&self) -> Option<&str> {
+        self.workspace.as_deref().filter(|s| !s.is_empty())
+    }
+
+    /// The project override as the capture reads it: an empty value is none.
+    fn project_override(&self) -> Option<&str> {
+        self.project.as_deref().filter(|s| !s.is_empty())
+    }
+
+    /// The project override's provenance as the capture reads it.
+    fn project_source(&self) -> ProjectSource {
+        crate::payload::override_project_source(
+            self.project_override(),
+            self.project_src.as_deref(),
+        )
+    }
+
+    /// The marker aliases as the capture validates them.
+    fn marker_aliases(
+        &self,
+    ) -> Result<
+        ai_memory_core::repository_identity::MarkerAliases,
+        ai_memory_core::repository_identity::MarkerAliasError,
+    > {
+        crate::payload::marker_aliases_from_wire(
+            self.project_override(),
+            self.project_source(),
+            self.repository_identity().as_ref(),
+            self.aliases.as_deref(),
+        )
+    }
 }
 
 /// Synchronous endpoint used by `session-start.sh` to discover any
@@ -3744,7 +3777,7 @@ struct CaptureScope {
 /// but creates, claims, renames, caches and publishes nothing, so a scope no
 /// capture has opened yet is a `404`. A refusal is a `403` that, unlike
 /// `/brief`'s, names no project. A managed run's scope is fixed by its wrapper, so
-/// a `managed_run` query is a `400`.
+/// a `managed_run` query is a `400`, as are marker aliases the capture drops.
 async fn handle_scope(
     State(state): State<Arc<HookState>>,
     Query(query): Query<HandoffQuery>,
@@ -3766,7 +3799,10 @@ async fn handle_scope(
         level_ext.map(|axum::Extension(level)| level),
         viewer_ext.map(|axum::Extension(viewer)| viewer),
     );
-    match lookup_capture_scope(&state, &query, caller).await {
+    let Ok(aliases) = query.marker_aliases() else {
+        return (StatusCode::BAD_REQUEST, "invalid marker aliases").into_response();
+    };
+    match lookup_capture_scope(&state, &query, &aliases, caller).await {
         Ok(Some(scope)) => Json(scope).into_response(),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => match e.downcast_ref::<ai_memory_store::ScopeResolutionError>() {
@@ -3788,26 +3824,19 @@ async fn handle_scope(
 async fn lookup_capture_scope(
     state: &HookState,
     query: &HandoffQuery,
+    aliases: &ai_memory_core::repository_identity::MarkerAliases,
     caller: ai_memory_store::ScopeCaller,
 ) -> anyhow::Result<Option<CaptureScope>> {
-    let repository = query.repository_identity();
-    let aliases = crate::payload::marker_aliases_from_wire(
-        query.project.as_deref(),
-        ProjectSource::parse(query.project_src.as_deref()),
-        repository.as_ref(),
-        query.aliases.as_deref(),
-    )
-    .map_err(|_| anyhow::anyhow!("invalid marker aliases"))?;
     let Some(((ws, proj), renamed)) = resolve_project_ids_in_mode(
         state,
         query.cwd.as_deref(),
-        query.workspace.as_deref(),
-        query.project.as_deref(),
+        query.workspace_override(),
+        query.project_override(),
         ProjectStrategy::parse(query.project_strategy.as_deref()),
-        repository.as_ref(),
+        query.repository_identity().as_ref(),
         query.identity_style(),
-        &aliases,
-        ProjectSource::parse(query.project_src.as_deref()),
+        aliases,
+        query.project_source(),
         ProjectResolveMode::Lookup,
         caller.user_id(),
     )

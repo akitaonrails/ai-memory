@@ -1130,7 +1130,8 @@ shown with that part masked.
   `[REDACTED:<kind>]` marker, so it can never corrupt the markers already
   stored. It needs the root bearer on every install, and it is never logged,
   stored in the audit log or printed in the report. JSON-escaped and
-  percent-encoded copies of the value are found too.
+  percent-encoded copies of the value are found too, and so are the
+  lowercased copies that query signals and entity names keep.
 - **Audit.** Each applied run writes one `audit_log` row (op
   `redact_rescrub`): the actor, the scope, whether a value was used, the
   counts and the `incomplete` codes. Never the value or `--allow-text`.
