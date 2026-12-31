@@ -13,6 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed `move-session --from-project` omitting the resolved workspace from
+  the confirmation command. Running it from another checkout on the same
+  server could move sessions from the wrong workspace. (#3396)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.

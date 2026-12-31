@@ -1602,6 +1602,42 @@ async fn audit_known_findings(#[case] check: &str, #[case] replacements: usize) 
     );
 }
 
+#[rstest::rstest]
+#[case::default("", None, "--from-workspace default")]
+#[case::marker(r#"workspace = "team space""#, None, "--from-workspace 'team space'")]
+#[case::leading_dash(r#"workspace = "-team""#, None, "--from-workspace=-team")]
+#[case::explicit(r#"workspace = "other""#, Some("chosen"), "--from-workspace chosen")]
+#[tokio::test]
+async fn move_session_confirmation_keeps_the_resolved_source_workspace(
+    #[case] marker: &str,
+    #[case] explicit: Option<&str>,
+    #[case] source: &str,
+) {
+    let fixture = Fixture::json("/admin/move-session", json!({"sessions": []})).await;
+    let root = tempfile::tempdir().unwrap();
+    git2::Repository::init(root.path()).unwrap();
+    std::fs::write(root.path().join(".ai-memory.toml"), marker).unwrap();
+    let mut args = vec![
+        "move-session",
+        "--from-project",
+        "scratch",
+        "--to",
+        "target",
+    ];
+    if let Some(workspace) = explicit {
+        args.extend(["--from-workspace", workspace]);
+    }
+    let output = cli(root.path(), &fixture.url, &args).await;
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(&format!(
+            "ai-memory move-session --from-project scratch {source} --to target --confirm"
+        )),
+        "{stdout}"
+    );
+}
+
 #[tokio::test]
 async fn move_session_batch() {
     let fixture = Fixture::json(

@@ -866,9 +866,11 @@ sessions rooted elsewhere (mid-session routing before sticky).
 "force"?, "create"?}` or the batch form `{"from_workspace"?, "from_project",
 "workspace"?, "project", "pages"?, "confirm"?, "force"?, "create"?}`.
 `workspace` (the destination) defaults to the source workspace;
-`from_workspace` defaults to `default`. The CLI resolves `--from-project`
-like every other scope argument (marker, else literal); `--to` and
-`--to-workspace` stay literal.
+`from_workspace` defaults to `default`. For a batch, the CLI takes the source
+workspace from `--from-workspace`, the checkout marker, or `default`, in that
+order. The dry run includes the resolved `--from-workspace` in the suggested
+`--confirm` command so you can run it from another checkout on the same
+server. The destination flags `--to` and `--to-workspace` stay literal.
 
 **What moves, per session, in ONE transaction:** the `sessions` row, every
 `observations` row of the session (including any that landed in another
