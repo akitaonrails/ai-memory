@@ -5199,7 +5199,10 @@ pub fn hook_auth_header_path_in(data_dir: &Path) -> PathBuf {
 /// # Errors
 /// Propagates IO failures from creating the data dir or writing either file.
 pub fn store_hook_auth_token(data_dir: &Path, token: &str) -> std::io::Result<()> {
-    std::fs::create_dir_all(data_dir)?;
+    // Owner-only (0700 on Unix, an owner-only ACL on Windows) from creation:
+    // a missing data dir used to be created with `create_dir_all`, i.e. the
+    // umask (0755). The token files inside are 0600 either way.
+    crate::commands::path_util::create_private_dir(data_dir)?;
     let token_path = hook_auth_token_path_in(data_dir);
     let header_path = hook_auth_header_path_in(data_dir);
     let previous_token = read_optional_secret_bytes(&token_path)?;
@@ -5437,6 +5440,10 @@ mod tests {
                     path.display()
                 );
             }
+            // A data dir this call had to create is owner-only too, not the
+            // umask's 0755.
+            let dir_mode = std::fs::metadata(&dd).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "{} must be 0700", dd.display());
         }
     }
 

@@ -28,6 +28,12 @@ version in [`docs/changelog/`](docs/changelog/):
   error page or a truncated tar entry. Both commands now check the tar
   records before replacing the destination. (#3407)
 
+- Created a missing data directory owner-only when `store_hook_auth_token`
+  writes the hook credential pair (0700 on Unix, an owner-only ACL on
+  Windows), as the other private directories already are. It used to take the
+  process umask (0755 on a typical setup). The token files themselves were
+  already 0600. (#3413)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
