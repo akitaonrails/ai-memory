@@ -333,6 +333,9 @@ ai-memory-wikisync uninstall-hook --dest docs/wiki [--hooks-dir DIR]
   `core.hooksPath` is set in the repository's config, the install is refused:
   pass `--hooks-dir` with that directory, or `--print` the block for your hook
   manager.
+- Workspace, project, destination and family names starting with a dash
+  stay attached to their option in the generated command (for example,
+  `--dest='-wiki'`). Run `install-hook` again to update an existing hook.
 - No token is ever written (`--token` is refused; the hook reads
   `AI_MEMORY_AUTH_TOKEN` when it runs), every argument is single-quoted, and
   newlines or NUL are refused. The file is replaced atomically, with mode

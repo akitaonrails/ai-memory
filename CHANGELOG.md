@@ -40,6 +40,10 @@ version in [`docs/changelog/`](docs/changelog/):
   are covered too. `"auth": true`, `"auth": "userOnly"` and `_auth=${NPM_AUTH}`
   stay as written. (#3279, #3351)
 
+- Fixed the `ai-memory-wikisync` post-merge hook skipping sync when a
+  workspace, project, destination or included family started with a dash.
+  Run `install-hook` again to update an affected hook. (#3395)
+
 - Refused Vertex AI credentials files whose `token_uri` points at a plain
   `http` host off loopback. The token exchange used to POST the refresh
   token, client secret or signed assertion to whatever endpoint the file named,
