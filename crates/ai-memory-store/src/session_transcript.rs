@@ -21,6 +21,19 @@ use crate::error::{StoreError, StoreResult};
 /// what is left.
 pub(crate) const EVENT_HAS_TEXT: &str = "NOT (content = '' AND metadata_json = '{}')";
 
+const NATIVES_SQL: &str = "SELECT DISTINCT workstream_id, native_session_id FROM workstream_events \
+                           WHERE agent_kind = ?1";
+
+fn events_by_native_sql() -> String {
+    format!(
+        "SELECT sequence, segment_path, {EVENT_HAS_TEXT} FROM workstream_events \
+         WHERE workstream_id = ?1 AND agent_kind = ?2 AND native_session_id = ?3"
+    )
+}
+
+const BLANK_EVENT_SQL: &str = "UPDATE workstream_events SET content = '', metadata_json = '{}' \
+                               WHERE workstream_id = ?1 AND sequence = ?2";
+
 /// The stored transcript of one session.
 #[derive(Debug, Default)]
 pub(crate) struct SessionTranscript {
@@ -87,14 +100,8 @@ pub(crate) fn collect(
 
     // Every workstream, not only this project's: what a moved session or
     // another operator's run leaves behind has to be counted.
-    let mut natives = conn.prepare(
-        "SELECT DISTINCT workstream_id, native_session_id FROM workstream_events \
-         WHERE agent_kind = ?1",
-    )?;
-    let mut by_native = conn.prepare(&format!(
-        "SELECT sequence, segment_path, {EVENT_HAS_TEXT} FROM workstream_events \
-         WHERE workstream_id = ?1 AND agent_kind = ?2 AND native_session_id = ?3",
-    ))?;
+    let mut natives = conn.prepare(NATIVES_SQL)?;
+    let mut by_native = conn.prepare(&events_by_native_sql())?;
     let mut events = Vec::new();
     let mut skipped = 0;
     let found: Vec<(Vec<u8>, String)> = natives
@@ -132,10 +139,7 @@ pub(crate) fn collect(
 /// events that a delivery cursor has already passed, and a later sync would
 /// import the deleted events again.
 pub(crate) fn blank_events(conn: &Connection, events: &[(Vec<u8>, i64)]) -> StoreResult<u64> {
-    let mut statement = conn.prepare(
-        "UPDATE workstream_events SET content = '', metadata_json = '{}' \
-         WHERE workstream_id = ?1 AND sequence = ?2",
-    )?;
+    let mut statement = conn.prepare(BLANK_EVENT_SQL)?;
     let mut blanked = 0;
     for (workstream, sequence) in events {
         blanked += statement.execute(params![workstream, sequence])? as u64;
@@ -170,4 +174,62 @@ fn segment_run(path: &str) -> Option<ManagedRunId> {
     let name = path.rsplit('/').next()?;
     let (run, _) = name.rsplit_once('-')?;
     ManagedRunId::from_str(run).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v133_session_purge_seeks_transcript_events() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrations::run_to(&mut conn, 132).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'w',1);
+             INSERT INTO projects(id,workspace_id,name,created_at) VALUES(zeroblob(16),zeroblob(16),'p',1);
+             INSERT INTO workstreams(id,workspace_id,project_id,repo_fingerprint,worktree_fingerprint,
+                                     name,cwd,created_at,selected_at,updated_at)
+                 VALUES(zeroblob(16),zeroblob(16),zeroblob(16),'repo','tree','main','/',1,1,1);
+             INSERT INTO workstream_events(workstream_id,sequence,event_id,agent_kind,native_session_id,
+                                           kind,content,created_at)
+                 VALUES(zeroblob(16),1,'e','codex','native','message','hello',1);",
+        )
+        .unwrap();
+        crate::migrations::run(&mut conn).unwrap();
+
+        // Preview and commit share both reads. Only commit blanks the matched rows.
+        let by_native = events_by_native_sql();
+        for (sql, key) in [
+            (
+                NATIVES_SQL,
+                "USING COVERING INDEX idx_workstream_events_session (agent_kind=?)",
+            ),
+            (
+                by_native.as_str(),
+                "(agent_kind=? AND native_session_id=? AND workstream_id=?)",
+            ),
+            (BLANK_EVENT_SQL, "(workstream_id=? AND sequence=?)"),
+        ] {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let plan: Vec<String> = stmt
+                .raw_query()
+                .mapped(|row| row.get(3))
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert!(
+                plan.iter()
+                    .any(|step| step.starts_with("SEARCH workstream_events ") && step.contains(key))
+                    && !plan
+                        .iter()
+                        .any(|step| step.starts_with("SCAN ") || step.contains("TEMP B-TREE")),
+                "{sql}: {plan:?}"
+            );
+        }
+        let event: (i64, Option<String>, bool) = conn
+            .query_row(&by_native, params![[0_u8; 16], "codex", "native"], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(event, (1, None, true));
+    }
 }
