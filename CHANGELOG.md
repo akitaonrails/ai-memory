@@ -57,6 +57,8 @@ version in [`docs/changelog/`](docs/changelog/):
   workspace, project, destination or included family started with a dash.
   Run `install-hook` again to update an affected hook. (#3395)
 
+- Fixed slow `ai-memory-relay flush` failures on large batches. The relay
+  now records a batch error in one SQLite commit instead of up to 256. (#3449)
 - Refused Vertex AI credentials files whose `token_uri` points at a plain
   `http` host off loopback. The token exchange used to POST the refresh
   token, client secret or signed assertion to whatever endpoint the file named,

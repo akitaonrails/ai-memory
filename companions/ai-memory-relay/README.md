@@ -119,6 +119,9 @@ session order.
 One process can flush a queue at a time. Other processes can enqueue during a
 flush. HTTP runs outside the SQLite write transaction. If a response is lost
 after the server commits, the event stays pending and a retry uses the same key.
+The relay commits attempt timestamps before sending. If a whole batch fails,
+it records the error for all sent items in one separate transaction. A failed
+error update leaves the original retry deadlines intact.
 
 The relay validates the complete batch acknowledgement before changing its
 queue. It honors both contiguous and noncontiguous accepted indexes, including

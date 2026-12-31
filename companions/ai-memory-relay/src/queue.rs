@@ -639,11 +639,24 @@ impl Queue {
     /// Charge one item with a delivery failure. The class is a short label,
     /// never a server body and never payload.
     pub fn record_failure(&mut self, key: &str, class: &str) -> Result<()> {
+        self.record_failures(&[key], class)
+    }
+
+    /// A failed batch can have 256 items. With synchronous=FULL, separate
+    /// updates would wait for a durable commit per item after one request.
+    pub(crate) fn record_failures(&mut self, keys: &[impl AsRef<str>], class: &str) -> Result<()> {
         let class: String = class.chars().filter(|c| !c.is_control()).take(80).collect();
-        self.conn.execute(
-            "UPDATE pending SET last_error = ?2 WHERE ingest_key = ?1",
-            params![key, class],
-        )?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut update =
+                tx.prepare("UPDATE pending SET last_error = ?2 WHERE ingest_key = ?1")?;
+            for key in keys {
+                update.execute(params![key.as_ref(), class])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
