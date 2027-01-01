@@ -30,6 +30,10 @@ version in [`docs/changelog/`](docs/changelog/):
   between the count and the listing. This could hide the link to older
   versions. (#3373)
 
+- Sped up full-text page searches for long prompts on stores with many
+  older versions. The search can skip ranking pages the filters exclude
+  without dropping repeated terms from the prompt. (#3368)
+
 - Refused Vertex AI credentials files whose `token_uri` points at a plain
   `http` host off loopback. The token exchange used to POST the refresh
   token, client secret or signed assertion to whatever endpoint the file named,

@@ -1175,6 +1175,12 @@ once and hands the same embedder and rerank stage to the MCP server and to
 `LlmSlotScheduler` for LLM-backed rerankers) is shared, so the web search cannot
 add provider calls past it. A search with no scope stays the cross-project FTS5
 ranker, as `memory_query(global=true)` is.
+
+For long prompts (an estimated 128 terms or more), the page search orders
+`pages_fts` matches by rank and then rowid. This lets SQLite filter by
+scope, version and expiry before sorting. Shorter queries keep FTS5's
+native rank ordering. Both paths keep repeated terms and their BM25 weight.
+
 `/web/search` takes `kind` and `tier` filters, while `memory_query` and scoped
 `GET`/`POST /api/v1/search` (`#2492`) take `kind`, `tier`, literal `path_prefix`,
 and exact `tag` filters. Every stream applies its `PageFilter` in its own query,
