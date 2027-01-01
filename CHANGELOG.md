@@ -13,6 +13,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed `NEAR(...)` searches dropping the proximity constraint when an
+  operand held punctuation, such as `NEAR(current.md beta)`,
+  `NEAR(ui-refresh scroll)` or `NEAR(foo() bar)`. Such operands are now
+  quoted as phrases instead of the group falling back to a plain OR of
+  the words. (#3303)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
