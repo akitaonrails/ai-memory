@@ -53,6 +53,7 @@ mod query_pin_first;
 mod query_reasoning;
 mod query_retrieval_history;
 mod query_superseded;
+mod read_page_page_id_hint;
 mod read_page_related;
 mod recap_identity;
 mod restore_page_authz;

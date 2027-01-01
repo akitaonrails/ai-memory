@@ -15112,6 +15112,39 @@ impl ReaderPool {
         .await
     }
 
+    /// The path of the live page that has a version with this id, within one
+    /// project. Lets a read that used a page id in place of a path name the
+    /// right path.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn live_path_of_page_id(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        page_id: PageId,
+    ) -> StoreResult<Option<String>> {
+        self.with_conn(move |conn| {
+            let path = conn
+                .query_row(
+                    "SELECT path FROM pages AS hit \
+                     WHERE id = ?1 AND workspace_id = ?2 AND project_id = ?3 \
+                       AND EXISTS (SELECT 1 FROM pages AS live \
+                                   WHERE live.workspace_id = ?2 AND live.project_id = ?3 \
+                                     AND live.path = hit.path AND live.is_latest = 1)",
+                    params![
+                        page_id.as_bytes(),
+                        workspace_id.as_bytes(),
+                        project_id.as_bytes()
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(path)
+        })
+        .await
+    }
+
     /// Check whether restoring the original frontmatter would revive a purged
     /// session summary. This precheck does not reserve a later write.
     ///
