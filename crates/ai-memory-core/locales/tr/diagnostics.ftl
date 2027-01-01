@@ -151,6 +151,7 @@ diag-creating-data-root = veri kökü oluşturuluyor: { $value0 }
 diag-creating-config-dir = yapılandırma dizini oluşturuluyor: { $value0 }
 diag-could-not-locate-for-claude-settings-json = ~/.claude/settings.json için $HOME konumu bulunamadı
 diag-could-not-resolve-current-dir-for-the = proje kapsamlı Claude Code ayarları için geçerli dizin çözümlenemedi
+diag-refusing-to-replace-symlinked-claude-settings = sembolik bağlantılı Claude Code ayarlarının yerine yazma reddedildi: { $value0 }
 diag-could-not-locate-for-codex-hooks-json = ~/.codex/hooks.json için $HOME konumu bulunamadı
 diag-could-not-locate-for-commandcode-settings-json = ~/.commandcode/settings.json için $HOME konumu bulunamadı
 diag-could-not-locate-for-cursor-hooks-json = ~/.cursor/hooks.json için $HOME konumu bulunamadı

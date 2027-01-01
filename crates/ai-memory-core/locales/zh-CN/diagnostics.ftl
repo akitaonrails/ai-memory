@@ -157,6 +157,7 @@ diag-creating-data-root = 创建数据根目录 { $value0 } 时出错
 diag-creating-config-dir = 创建配置目录 { $value0 } 时出错
 diag-could-not-locate-for-claude-settings-json = 无法为 ~/.claude/settings.json 定位 $HOME
 diag-could-not-resolve-current-dir-for-the = 无法为项目级 Claude Code 设置解析当前目录
+diag-refusing-to-replace-symlinked-claude-settings = 拒绝替换符号链接的 Claude Code 设置 { $value0 }
 diag-could-not-locate-for-codex-hooks-json = 无法为 ~/.codex/hooks.json 定位 $HOME
 diag-could-not-locate-for-commandcode-settings-json = 无法为 ~/.commandcode/settings.json 定位 $HOME
 diag-could-not-locate-for-cursor-hooks-json = 无法为 ~/.cursor/hooks.json 定位 $HOME

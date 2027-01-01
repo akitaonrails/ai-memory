@@ -669,6 +669,7 @@ cli-status-server-reachable-forbidden = sunucuya { $url } adresinden ulaşılabi
 cli-status-server-reachable-error = sunucuya { $url } adresinden ulaşılabiliyor, { $status } durum kodunu döndürdü
 cli-status-server-reachable-unprocessed = sunucuya { $url } adresinden ulaşılabiliyor, ancak yanıt işlenemedi
 cli-uninstall-warning-skipping-the-active-omp-profile-error = uyarı: etkin OMP profili atlanıyor: { $value0 }
+cli-uninstall-warning-skipping-symlinked-claude-settings = uyarı: sembolik bağlantılı Claude Code ayarları atlanıyor: { $value0 }
 cli-uninstall-getting-cwd-for-hook-removal = kanca kaldırma için CWD alınıyor
 cli-uninstall-getting-cwd-for-instruction-removal = yönerge kaldırma için CWD alınıyor
 cli-uninstall-getting-cwd-for-skill-removal = beceri kaldırma için CWD alınıyor
@@ -898,6 +899,7 @@ cli-api-key-renamed-api-key = ✓ '{ $value0 }' API anahtarının adı '{ $value
 cli-api-key-renaming-api-credential = API kimlik bilgisi yeniden adlandırılıyor
 
 cli-api-key-token-not-delivered = Sunucu '{ $value0 }' API anahtarı için bir belirteç oluşturdu, ancak yazılmadan önce stdout kapandı. Yeni bir belirteç almak için `ai-memory api-key rotate { $value0 }` çalıştırın.
+cli-api-key-token-write-failed = Sunucu '{ $value0 }' API anahtarı için bir token verdi, ancak stdout'a yazılamadı. Yeni bir token almak için `ai-memory api-key rotate { $value0 }` komutunu çalıştırın.
 
 cli-backfill-session-stopped-at-the-byte-limit = ai-memory: { $value0 } oturumu { $value1 }: { $value2 } olay içe aktarıldı ve { $value3 } baytlık backfill sınırında durduruldu; sonraki olaylar içe aktarılmadı
 
@@ -908,6 +910,8 @@ cli-backfill-session-stopped-at-the-page-limit = ai-memory: { $value0 } oturumu 
 cli-message-pop-stdout-closed = { $value0 } numaralı mesaj { $value1 }/{ $value2 } gelen kutusundan alındı, ancak yazılmadan önce stdout kapandı ve stderr'e de yazılamadı.
 
 cli-message-pop-stdout-closed-copied-to-stderr = { $value0 } numaralı mesaj { $value1 }/{ $value2 } gelen kutusundan alındı, ancak yazılmadan önce stdout kapandı. Yukarıdaki stderr çıktısı tek kopyadır.
+cli-message-pop-stdout-failed = { $value0 } mesajı { $value1 }/{ $value2 } gelen kutusundan alındı, ancak stdout'a yazılamadı ve stderr'e de yazılamadı.
+cli-message-pop-stdout-failed-copied-to-stderr = { $value0 } mesajı { $value1 }/{ $value2 } gelen kutusundan alındı, ancak stdout'a yazılamadı. Yukarıda stderr'de gösterilen çıktı tek kopyadır.
 
 cli-message-truncated-field = Sunucu { $value0 } alanını { $value1 } karakterden { $value2 } karaktere kısalttı.
 
@@ -994,5 +998,6 @@ cli-redact-value-unreadable = --value-stdin değeri standart girdiden okuyamadı
 cli-show-renamed-checkout-needs-the-server = { $value0 }/{ $value1 } proje kimliği ile seçildi çünkü checkout işaretçisi hâlâ { $value2 } adını taşıyor. Bu checkout'ta `ai-memory run` gibi, kimlik tabanlı başlatma erişilebilir bir sunucu gerektirir; sunucuyu başlatıp tekrar deneyin.
 
 cli-user-password-not-delivered = Sunucu '{ $value0 }' kullanıcısı için geçici bir parola belirledi, ancak yazılmadan önce stdout kapandı. Yeni bir parola almak için `ai-memory user reset-password { $value0 }` çalıştırın.
+cli-user-password-write-failed = Sunucu '{ $value0 }' kullanıcısı için geçici bir parola belirledi, ancak stdout'a yazılamadı. Yeni bir parola almak için `ai-memory user reset-password { $value0 }` komutunu çalıştırın.
 
 cli-workstream-search-ignored-cursor = Sunucu --before-sequence konumunda veya sonrasında olaylar döndürdü. Daha eski olaylarda gezinmek için sunucuyu güncelleyin.
