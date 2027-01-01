@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the web inbox erasing a draft when an earlier send finished.
+  Editing the subject or body while waiting now keeps both fields, the
+  character count and keyboard focus. (#3247)
+
 ## [3.8.6] - 2027-01-01
 
 ### Fixed
