@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed pending TypeScript SDK calls failing when a superseded MCP
   handshake or tool listing returned an error after a refresh. The SDK
-  now uses the current session for calls it has yet to send.
+  now uses the current session for calls it has yet to send. (#3542)
 
 ## [3.8.6] - 2027-01-01
 
