@@ -145,6 +145,27 @@ def test_home_routes_match_every_other_client(case, tmp_path):
         assert route.aliases == case["aliases"]
 
 
+@pytest.mark.parametrize(
+    ("selector", "same", "other"),
+    [
+        ("C:/Work/Équipe", "c:/work/ÉQUIPE", "c:/work/équipe"),
+        ("//Server/Équipe/Work", "//server/Équipe/work", "//server/équipe/work"),
+    ],
+)
+def test_windows_home_routes_fold_only_ascii(selector, same, other):
+    def route(path, workspace):
+        return f'[routes.path."{path}"]\nroute_workspace = "{workspace}"\nroute_project = "api"\n'
+
+    home = "C:/Users/tester"
+    first = route(selector, "alpha")
+    assert select_home_route(first, f"{other}/src", home, None) is None
+    both = first + route(other, "beta")
+    assert select_home_route(both, f"{same}/src", home, None).workspace == "alpha"
+    assert select_home_route(both, f"{other}/src", home, None).workspace == "beta"
+    with pytest.raises(InvalidHomeRoutes):
+        select_home_route(first + route(same, "beta"), same, home, None)
+
+
 # -- git remotes ------------------------------------------------------------
 
 

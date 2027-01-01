@@ -62,6 +62,10 @@ checkout. The first match wins:
 The server and plugin skip the remote if its normalized identity, after trimming,
 exceeds 512 bytes or contains whitespace, control characters or an empty path segment.
 
+Like the native hooks, home routes ignore ASCII case on Windows drive and
+UNC paths. For example, `C:/Work/Équipe` matches `c:/work/Équipe/src` and
+leaves `c:/work/équipe/src` to its own route.
+
 The workspace is the marker's, else `default`. See
 [the marker file](https://github.com/akitaonrails/ai-memory/blob/main/docs/marker-file.md)
 for every key. Two cases to know about:
