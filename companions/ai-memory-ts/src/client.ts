@@ -749,6 +749,9 @@ export class HandoffsNamespace {
   ): Promise<Raw> {
     const a = argsObject(args, where);
     const scope = this.#core.scope(a.scope, where);
+    if ("allOwners" in a && a.allOwners === true && a.anyOwner !== true) {
+      throw new ArgumentError(`${where}: use anyOwner to list every operator's handoffs`);
+    }
     const decoded = await this.#core.invoke(
       "memory_handoff_list",
       wire({

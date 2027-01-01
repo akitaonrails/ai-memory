@@ -194,6 +194,11 @@ created it. Others cannot list or claim it unless it was begun with
 with the root token have no owner. `handoffs.list` shows open handoffs without
 claiming any, and `handoffs.cancel` expires one. See [usage.md](../../../docs/usage.md).
 
+To list every operator's handoffs as root, use `anyOwner: true` with
+`handoffs.list` or `handoffs.history` and `allOwners: true` with
+`api.handoffs`. Passing only the other method's switch raises
+`ArgumentError` before the request is sent.
+
 To continue from a `nextAfter` cursor, pass it as `after` to `handoffs.list`
 or `handoffs.history`. Both methods also support `acceptedBySession` to
 find handoffs a particular session claimed. The HTTP endpoint supports

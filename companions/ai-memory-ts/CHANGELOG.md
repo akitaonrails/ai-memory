@@ -97,6 +97,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Rejected `asOf` with `global: true` or `scopes` in `query`. The client used
   to drop the historical cutoff and return current results. (#1519)
 
+- Fixed incomplete handoff listings when a root caller reused the wrong
+  owner option. `api.handoffs` now points to `allOwners`, and
+  `handoffs.list` and `handoffs.history` point to `anyOwner`.
+
 - Fixed `api.handoffs` silently ignoring `after` and `acceptedBySession`.
   It now raises `ArgumentError` and points to `handoffs.list` or
   `handoffs.history`. (#3458)
