@@ -740,7 +740,10 @@ there, so a session that changed repositories mid-flight shows up in both.
 `false` (only effectively ended sessions). Substantive observations in the
 requested project after the persisted end make the read view open the session
 again: `ended_at` is `null`, and `include_open=false` excludes it.
-Lifecycle-only observations do not reopen it. The stored end stays the writer's
+Lifecycle-only observations do not reopen it, and neither do rows the
+session's close count (`sessions.ended_observation_count`) already covers, so a
+session whose end `repair-backfill-timestamps` moved before its older
+observations stays closed. The stored end stays the writer's
 finalization watermark, and this read changes neither history nor handoff
 admission. Owner-filtered like handoffs: a
 caller the server can name sees their own sessions plus unattributed ones;
@@ -840,7 +843,8 @@ Every stored version of one page path, newest first, and a unified diff
 between two of them. Superseded versions (`is_latest: false`) are listed: a
 version another write replaced stays readable, so two concurrent writers
 both show up. `limit` clamped `1..=200`, default `50`; `offset` default `0`;
-`total` counts every version at the path. `to` defaults to the newest
+`total` counts all visible versions at the path. Each request reads `total`
+and `versions` from one snapshot. `to` defaults to the newest
 version, `from` to the version `to` replaced (none for a first version, which
 then diffs against empty). Both are version ids from this listing (the `id`
 also returned by §4.4). An id from another project, workspace or path is a

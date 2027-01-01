@@ -384,9 +384,16 @@ ai-memory search "wal mode" --global                  # every project
 ai-memory search "wal mode" --global --json -n 20
 ```
 
+A boolean operator can sit next to a quoted phrase. For example,
+`deploy NOT"release notes"` excludes the same pages as
+`deploy NOT "release notes"`. Inside quotes, `NOT` is part of the phrase.
+
 Use `title:NEAR(alpha beta, 0)` to match adjacent words in either order in
 page titles. Spaces around the colon are optional. For example,
 `body : NEAR(alpha beta, 0)` applies the same test to page bodies.
+
+Use `alpha NOT (beta OR gamma)` to find pages that contain `alpha` and
+neither of the other terms. Spaces inside the parentheses are optional.
 
 Without a flag the scope comes from the current directory, the same way as
 every other client command (see [marker-file.md](marker-file.md)).

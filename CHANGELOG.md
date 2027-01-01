@@ -197,6 +197,41 @@ version in [`docs/changelog/`](docs/changelog/):
 - Reduced memory use during embedding backfill. The list of current pages
   now holds only IDs and paths while waiting for the embedding provider. (#3434)
 
+- Fixed `NEAR(...)` searches dropping the proximity constraint when an
+  operand held punctuation, such as `NEAR(current.md beta)`,
+  `NEAR(ui-refresh scroll)` or `NEAR(foo() bar)`. Such operands are now
+  quoted as phrases instead of the group falling back to a plain OR of
+  the words. (#3303)
+
+- Fixed `workstream-search` dropping words such as `title:` inside quoted
+  phrases. Searching for `"title: release notes"` used to match events
+  containing only `release notes`. (#3446)
+
+- Fixed direct observation inserts leaving the row and its primary FTS entry
+  committed when the auxiliary CJK index write failed, which duplicated the
+  observation on retry. The insert now commits as one transaction. (#3461)
+
+- Fixed session observation search scanning every matching observation across
+  all scopes before filtering by session, which made a small session page take
+  tens of milliseconds on a large store. Small sessions (up to 128 rows) now
+  probe FTS terms per session row through the session index, while larger
+  sessions keep the FTS-first join so a rare term stays proportional to the
+  matches. (#3462)
+
+- Fixed search results for groups with spaces inside the parentheses.
+  `alpha NOT ( beta OR gamma )` now excludes the same pages as
+  `alpha NOT (beta OR gamma)`. (#3477)
+
+- Named the right path when `memory_read_page` gets `sessions/<page id>.md`,
+  built from the `id` of a query hit in place of its `path`. The not-found
+  error now says which path to read. (#3516)
+
+- Fixed `repair-backfill-timestamps` reopening a finished session. Once the
+  repair moved the end before the imported observations, the project session
+  list, recent session activity and the interrupted-session lookup read those
+  observations as new work. Work already covered by the session's close count
+  now leaves it closed, and a real later prompt still reopens it. (#3485)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
@@ -247,6 +282,22 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed `backup`, `backup-agents` and `export-okf` exiting with a panic after
   writing an archive if the reader closed stdout. An empty `backup-agents`
   selection still signals the Docker wrapper to skip its file check. (#3478)
+
+- Fixed page history reporting a stale version count when a write landed
+  between the count and the listing. This could hide the link to older
+  versions. (#3373)
+
+- Sped up full-text page searches for long prompts on stores with many
+  older versions. The search can skip ranking pages the filters exclude
+  without dropping repeated terms from the prompt. (#3368)
+
+- Changed the forget sweep and dream pass to read 1,024 pages at a time.
+  Other reads can run between batches, and the planner no longer holds
+  the entire project's frontmatter in memory. (#3412)
+
+- Fixed CJK and Arabic searches returning pages and observations that
+  matched only a configured stopword. The auxiliary index now applies
+  the same stopword list as the primary search. (#3447)
 
 - Refused Vertex AI credentials files whose `token_uri` points at a plain
   `http` host off loopback. The token exchange used to POST the refresh
@@ -304,6 +355,10 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed the Jev choice adapter returning indexed scores when the LLM
   reranker requested an array. The server used to discard those scores
   and keep the original search order. (#3445)
+
+- Fixed `AND`, `OR` and `NOT` next to a quoted phrase in search.
+  `alpha NOT"beta"` used to search for the word `NOT` instead of excluding
+  pages containing `beta`. (#3479)
 
 - Clarified failed launch probes for projects selected by ID. The error now
   names the project ID, says whether it came from `--project-id` or the
@@ -409,6 +464,10 @@ version in [`docs/changelog/`](docs/changelog/):
   matrix multiplications out over the global pool sized to every core, so on
   a many-core host the workers of one search contended for all of them.
   `RAYON_NUM_THREADS` is no longer needed to cap the reranker. (#3386)
+
+- Sped up raw observation searches when no wiki page matches. Both the
+  primary and CJK indexes now skip matches before the project's first
+  observation and after its last. (#3368)
 
 ## [3.8.5] - 2026-12-27
 

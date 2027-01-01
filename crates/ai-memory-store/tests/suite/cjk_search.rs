@@ -999,3 +999,93 @@ async fn unspaced_cjk_questions_match_across_streams_and_rank_exact_phrases_firs
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn direct_insert_rolls_back_if_the_auxiliary_index_rejects_the_row() {
+    use ai_memory_core::{NewObservation, ObservationKind, Sanitized, Sanitizer};
+    use ai_memory_store::StoreError;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (workspace_id, project_id) = scope(&store, "test", "atomic").await;
+    let session_id = session(&store, workspace_id, project_id).await;
+    let db = rusqlite::Connection::open(store.db_path()).unwrap();
+    let obs = Sanitized::new(
+        NewObservation {
+            workspace_id,
+            project_id,
+            session_id,
+            occurred_at: None,
+            kind: ObservationKind::UserPrompt,
+            title: "probe".into(),
+            body: "orchardtoken 大東京駅".into(),
+            importance: 5,
+            extension: None,
+            source_event: None,
+            file_path: None,
+            trust_class: None,
+        },
+        &Sanitizer::builtin(),
+    );
+
+    let counts = || {
+        db.query_row(
+            "SELECT (SELECT COUNT(*) FROM observations),
+                    (SELECT COUNT(*) FROM observations_fts WHERE observations_fts MATCH 'orchardtoken'),
+                    (SELECT COUNT(*) FROM observations_cjk_fts)",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    let before = counts();
+    // Reserve only the next auxiliary rowid so the base INSERT and its FTS
+    // trigger can succeed before the second index rejects the write.
+    let reserved: i64 = db
+        .query_row(
+            "SELECT COALESCE(MAX(rowid), 0) + 1 FROM observations",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    db.execute(
+        "INSERT INTO observations_cjk_fts(rowid, title, body) VALUES (?1, 'reserved', '')",
+        rusqlite::params![reserved],
+    )
+    .unwrap();
+    let err = store
+        .writer
+        .insert_observation(obs.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            StoreError::Sqlite(ref e)
+                if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)
+        ),
+        "{err:?}"
+    );
+    assert_eq!(
+        db.execute(
+            "DELETE FROM observations_cjk_fts WHERE rowid = ?1",
+            rusqlite::params![reserved]
+        )
+        .unwrap(),
+        1
+    );
+    let after_error = counts();
+    store.writer.insert_observation(obs).await.unwrap();
+    let after_retry = counts();
+    assert_eq!(
+        (after_error, after_retry),
+        (before, (before.0 + 1, before.1 + 1, before.2 + 1)),
+        "failed insert must leave neither the row nor its indexes; retry must add exactly one"
+    );
+}
