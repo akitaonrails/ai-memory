@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed the TypeScript SDK opening an MCP session for a tool call with an
   invalid `timeoutMs`. Wrapped methods and `callTool` now reject the call
-  with `ConfigError` before sending a request.
+  with `ConfigError` before sending a request. (#3541)
 
 ## [3.8.6] - 2027-01-01
 
