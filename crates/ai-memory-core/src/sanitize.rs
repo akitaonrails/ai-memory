@@ -7857,6 +7857,13 @@ mod tests {
     /// time is too noisy to bound alone, so this compares growth: sixteen times
     /// the input may take about sixteen times as long, not 256 (measured
     /// in a debug build: 16 to 19 after the fix, 46 to 99 before it).
+    ///
+    /// The small input runs sixteen times back to back, so both samples take
+    /// about as long and share the CPU alike on a loaded host; one short
+    /// sample next to one long one made a busy machine look super-linear
+    /// (#3466). A pair that misses the bound is measured again, up to three
+    /// times, for a stall that hits only one side. A real quadratic
+    /// regression misses on every pair.
     #[test]
     fn boundary_scrub_is_linear_on_one_long_line() {
         let s = Sanitizer::builtin();
@@ -7870,23 +7877,28 @@ mod tests {
             (concat!("-----BEGIN ", "PRIVATE KEY-----"), body_line),
             ("-----BEGIN CERT----- ", body_line),
         ];
-        let time = |head: &str, unit: &str, bytes: usize, runs: usize| {
-            let payload = format!("{head}{}", unit.repeat(bytes / unit.len()));
-            (0..runs)
-                .map(|_| {
-                    let start = std::time::Instant::now();
-                    let _ = s.scrub(&payload);
-                    start.elapsed()
-                })
-                .min()
-                .unwrap_or_default()
+        let payload = |head: &str, unit: &str, bytes: usize| {
+            format!("{head}{}", unit.repeat(bytes / unit.len()))
+        };
+        let time = |payload: &str, runs: usize| {
+            let start = std::time::Instant::now();
+            for _ in 0..runs {
+                let _ = s.scrub(payload);
+            }
+            start.elapsed()
         };
         for (head, unit) in shapes {
-            let small = time(head, unit, 32 * 1024, 3);
-            let large = time(head, unit, 512 * 1024, 1);
+            let small = payload(head, unit, 32 * 1024);
+            let large = payload(head, unit, 512 * 1024);
+            let mut pairs = Vec::new();
+            let linear = (0..3).any(|_| {
+                let pair = (time(&small, 16), time(&large, 1));
+                pairs.push(pair);
+                pair.1 < pair.0 * 2
+            });
             assert!(
-                large < small * 32,
-                "boundary scrub grew super-linearly for {unit:?}: {small:?} -> {large:?}"
+                linear,
+                "boundary scrub grew super-linearly for {unit:?} (16 x 32 KiB vs 512 KiB): {pairs:?}"
             );
         }
     }

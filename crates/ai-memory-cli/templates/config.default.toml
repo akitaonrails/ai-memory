@@ -844,10 +844,10 @@ min_session_age_secs = 600
 # alone and never deleted. Off by default. A page is skipped as near-empty
 # below min_chars non-whitespace characters, as low entropy below
 # min_entropy_bits_per_char (Shannon entropy per character, finite and at least
-# 0), and as repetitive when 1 - distinct_tokens / total_tokens exceeds
-# max_repetition_ratio (0.0 to 1.0). The repetition check starts once a body
-# has repetition_min_tokens tokens, so a short terse note is never judged
-# repetitive.
+# 0), and as repetitive when it has fewer than 32 different tokens and
+# 1 - distinct_tokens / total_tokens exceeds max_repetition_ratio (0.0 to 1.0).
+# The repetition check starts once a body has repetition_min_tokens tokens, so
+# a short terse note is never judged repetitive.
 # [auto_improve.scheduler.experience_entropy_filter]
 # enabled = false
 # min_chars = 16
@@ -1195,9 +1195,11 @@ brief_on_project_change = false
 #
 # harvest_prompts is "all" (the default) or "interactive". "interactive" skips
 # prompts from sessions a launcher stamped as automation (an orchestrator sets
-# `AI_MEMORY_SESSION_ORIGIN=automation` in the harness environment), so a
-# generated brief is not harvested as your own preference. Those sessions are
-# still captured, and their curated pages and stack signals still contribute.
+# `AI_MEMORY_SESSION_ORIGIN=automation` in the harness environment; the
+# OpenCode plugins and the OMP extension mark a subagent's session themselves),
+# so a generated brief is not harvested as your own preference. Those sessions
+# are still captured, and their curated pages and stack signals still
+# contribute.
 # [profile]
 # enabled = "auto"
 # share = "auto"

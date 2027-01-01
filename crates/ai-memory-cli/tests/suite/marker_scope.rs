@@ -317,9 +317,13 @@ async fn wiki_git_stub(tag: &'static str) -> (String, WikiHit, tokio::task::Join
 }
 
 /// Build a profile-routed checkout: `install_base` is the install default, the
-/// marker selects profile `team-b` -> `profile_base`. Returns `(home, data,
-/// repo)`; the `TempDir` is leaked into `home` and cleaned by the OS.
-fn profiled_checkout(install_base: &str, profile_base: &str) -> (PathBuf, PathBuf, PathBuf) {
+/// marker selects profile `team-b` -> `profile_base`. Returns `(guard, home,
+/// data, repo)`; keep `guard` alive for the test so the checkout is removed
+/// when it ends.
+fn profiled_checkout(
+    install_base: &str,
+    profile_base: &str,
+) -> (TempDir, PathBuf, PathBuf, PathBuf) {
     let tmp = TempDir::new().expect("tempdir");
     let home = tmp.path().canonicalize().expect("canonicalise home");
     let data = home.join("data");
@@ -346,8 +350,7 @@ fn profiled_checkout(install_base: &str, profile_base: &str) -> (PathBuf, PathBu
         "server add failed: {}",
         String::from_utf8_lossy(&add.stderr)
     );
-    std::mem::forget(tmp);
-    (home, data, repo)
+    (tmp, home, data, repo)
 }
 
 /// `checkpoints` follows the checkout's server profile, like its paired
@@ -359,7 +362,7 @@ fn profiled_checkout(install_base: &str, profile_base: &str) -> (PathBuf, PathBu
 async fn checkpoints_follows_the_checkout_profile_like_restore_page() {
     let (install_base, install_hits, install_srv) = wiki_git_stub("aaaaaaa").await;
     let (profile_base, profile_hits, profile_srv) = wiki_git_stub("bbbbbbb").await;
-    let (home, data, repo) = profiled_checkout(&install_base, &profile_base);
+    let (_checkout, home, data, repo) = profiled_checkout(&install_base, &profile_base);
 
     let out = crate::e2e_support::hermetic(bin())
         .args(["checkpoints", "--json"])
@@ -397,7 +400,7 @@ async fn checkpoints_follows_the_checkout_profile_like_restore_page() {
 async fn commit_targets_the_checkout_profile_server() {
     let (install_base, install_hits, install_srv) = wiki_git_stub("aaaaaaa").await;
     let (profile_base, profile_hits, profile_srv) = wiki_git_stub("bbbbbbb").await;
-    let (home, data, repo) = profiled_checkout(&install_base, &profile_base);
+    let (_checkout, home, data, repo) = profiled_checkout(&install_base, &profile_base);
 
     let out = crate::e2e_support::hermetic(bin())
         .args(["commit", "--message", "manual"])

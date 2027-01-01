@@ -101,6 +101,8 @@ fn pending_count(dir: &Path) -> i64 {
 enum Reply {
     /// Status plus a JSON body.
     Json(u16, String),
+    /// Send a valid JSON prefix, then disconnect before the HTTP body ends.
+    Truncated(u16),
     /// `200 {"accepted": <however many items arrived>}`. Used where the test is
     /// about batching, not about a specific ack shape.
     AcceptAll,
@@ -179,6 +181,14 @@ fn stub(replies: Vec<Reply>) -> Stub {
             }
             match reply {
                 Reply::Json(status, payload) => respond(&mut socket, status, &payload),
+                Reply::Truncated(status) => {
+                    let body = r#"{"accepted":1}"#;
+                    let _ = write!(
+                        socket,
+                        "HTTP/1.1 {status} Status\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len() + 1
+                    );
+                }
                 Reply::AcceptAll => {
                     respond(&mut socket, 200, &format!(r#"{{"accepted":{items}}}"#))
                 }
@@ -399,6 +409,40 @@ fn a_lost_response_keeps_the_batch_and_retries_the_same_ingest_key() {
 }
 
 #[test]
+fn a_lost_ack_body_retries_only_on_http_200() {
+    for (case, reply, retry) in [
+        ("short-200", Reply::Truncated(200), true),
+        ("short-429", Reply::Truncated(429), false),
+        ("short-500", Reply::Truncated(500), false),
+        ("bad-json", Reply::Json(200, "{".into()), false),
+    ] {
+        let root = fixture(case);
+        let server = stub(vec![reply, Reply::AcceptAll]);
+        let dir = bind(&root, &server.url());
+        enqueue(
+            &dir,
+            &root,
+            "in.json",
+            serde_json::json!([event("e-1", "codex", "session-start", "s-1")]),
+        )
+        .unwrap();
+
+        let mut report = flush(&dir);
+        if !retry {
+            assert_eq!(report.exit_code(), 2, "{case}: {report:?}");
+            assert_eq!(server.bodies().len(), 1, "{case}");
+            assert_eq!(pending_count(&dir), 1, "{case}");
+            report = flush(&dir);
+        }
+        assert_eq!(report.exit_code(), 0, "{case}: {report:?}");
+        assert_eq!(pending_count(&dir), 0, "{case}");
+        let sent = server.bodies();
+        assert_eq!(sent.len(), 2, "{case}");
+        assert_eq!(sent[0], sent[1], "{case}");
+    }
+}
+
+#[test]
 fn a_reopened_queue_recognizes_an_acknowledged_event() {
     let root = fixture("restart-after-ack");
     let server = stub(vec![Reply::Json(200, r#"{"accepted":1}"#.into())]);
@@ -455,6 +499,66 @@ fn an_unauthenticated_rejection_keeps_everything_pending() {
     assert!(failure.contains("HTTP 401"), "{failure}");
     assert_eq!(pending_count(&dir), 2);
     assert_eq!(report.exit_code(), 2);
+}
+
+#[test]
+fn a_batch_failure_updates_all_sent_items_or_none() {
+    let root = fixture("batch-failure");
+    let server = stub(vec![
+        Reply::Json(500, "{}".into()),
+        Reply::Json(500, "{}".into()),
+    ]);
+    let dir = bind(&root, &server.url());
+    enqueue(
+        &dir,
+        &root,
+        "in.json",
+        serde_json::json!([
+            event("e-1", "codex", "session-start", "s-1"),
+            event("e-2", "codex", "session-start", "s-2"),
+            event("e-3", "codex", "session-end", "s-2"),
+        ]),
+    )
+    .unwrap();
+
+    let db = rusqlite::Connection::open(dir.join(fsguard::DB_FILE)).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER interrupt_failure BEFORE UPDATE OF last_error ON pending
+         WHEN NEW.event_id = 'e-2'
+         BEGIN SELECT RAISE(ABORT, 'injected update failure'); END;",
+    )
+    .unwrap();
+    let pending = || -> Vec<(String, i64, Option<String>)> {
+        db.prepare("SELECT event_id, attempts, last_error FROM pending ORDER BY event_id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let error = relay::flush(&dir, &FlushOptions::default()).unwrap_err();
+    assert!(error.to_string().contains("injected update failure"));
+    // Stamping the two heads before sending stays durable even when
+    // recording the failure after the request has to roll back.
+    assert_eq!(
+        pending(),
+        [
+            ("e-1".into(), 1, None),
+            ("e-2".into(), 1, None),
+            ("e-3".into(), 0, None),
+        ]
+    );
+
+    db.execute_batch("DROP TRIGGER interrupt_failure").unwrap();
+    assert_eq!(flush(&dir).exit_code(), 2);
+    assert_eq!(
+        pending(),
+        [
+            ("e-1".into(), 2, Some("http 500".into())),
+            ("e-2".into(), 2, Some("http 500".into())),
+            ("e-3".into(), 0, None),
+        ]
+    );
 }
 
 #[test]
@@ -722,6 +826,45 @@ fn selection_does_not_decode_bodies_behind_a_session_head() {
         .unwrap();
     assert_eq!(batch.items[0].body_json, tail.body_json);
     assert_eq!(batch.items[0].event_id, "second");
+}
+
+#[test]
+fn selection_does_not_decode_expired_or_deferred_session_heads() {
+    let root = fixture("held-heads");
+    let dir = bind(&root, "http://127.0.0.1:9/");
+    let mut queue = Queue::open(&dir).unwrap();
+    let expired = valid("old", "codex", "session-start", "s-a");
+    let deferred = valid("later", "codex", "session-start", "s-b");
+    let ready = valid("ready", "codex", "session-start", "s-c");
+    queue
+        .enqueue(&[expired.clone(), deferred.clone(), ready], 100)
+        .unwrap();
+    queue.stamp_attempt(&[expired.ingest_key], 200).unwrap();
+    let now = 200 + identity::RETRY_WINDOW_MS;
+    queue.stamp_attempt(&[deferred.ingest_key], now).unwrap();
+
+    // As with a session tail, a BLOB makes an unnecessary text read fail.
+    let conn = rusqlite::Connection::open(queue.path()).unwrap();
+    conn.execute_batch(
+        "UPDATE pending SET body_json = CAST(body_json AS BLOB) WHERE session_id IN ('s-a', 's-b')",
+    )
+    .unwrap();
+    let held = HashSet::from([("codex".to_owned(), "s-b".to_owned())]);
+    let batch = queue.select_batch(3, 1024, now, &held, |_| 1).unwrap();
+    assert_eq!(batch.blocked_sessions, 1);
+    assert_eq!(batch.items.len(), 1);
+    assert_eq!(batch.items[0].event_id, "ready");
+
+    conn.execute_batch(
+        "UPDATE pending SET body_json = CAST(body_json AS TEXT) WHERE session_id = 's-b'",
+    )
+    .unwrap();
+    let batch = queue
+        .select_batch(3, 1024, now, &HashSet::new(), |_| 1)
+        .unwrap();
+    assert_eq!(batch.items.len(), 2);
+    assert_eq!(batch.items[0].body_json, deferred.body_json);
+    assert_eq!(batch.items[1].event_id, "ready");
 }
 
 #[test]
@@ -1992,17 +2135,27 @@ fn journal_transition_has_one_bounded_wait_budget() {
     let holder = rusqlite::Connection::open(&path).unwrap();
     let before = snapshot(&holder);
     let timeout = std::time::Duration::from_millis(40);
-    let start = std::time::Instant::now();
+    let mut journal_start = None;
     let mut busy = 0;
     let error = queue_under_test::Queue::open_for_test(&dir, timeout, &mut |phase| match phase {
-        OpenPhase::BeforeJournal => holder.execute_batch("BEGIN IMMEDIATE;").unwrap(),
+        OpenPhase::BeforeJournal => {
+            holder.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            // configure starts its deadline after migration and lock setup.
+            journal_start = Some(std::time::Instant::now());
+        }
         OpenPhase::JournalBusy => busy += 1,
         _ => {}
     })
     .unwrap_err();
+    let elapsed = journal_start
+        .expect("missing BeforeJournal callback")
+        .elapsed();
     assert!(queue_under_test::is_lock_contention(&error), "{error:#}");
     assert!(busy > 0);
-    assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "journal configuration took {elapsed:?} with {busy} busy responses"
+    );
     assert_eq!(snapshot(&holder), before);
     assert_eq!(
         holder
@@ -2024,7 +2177,7 @@ fn journal_reclassification_busy_preserves_committed_migration_and_retries_same_
     let before = snapshot(&holder);
     let mut committed = Vec::new();
     let mut busy = 0;
-    let start = std::time::Instant::now();
+    let mut journal_start = None;
     // Room for several attempts on every platform: Windows sleeps in ~15 ms
     // ticks, so a 40 ms budget could end after one slow attempt and one sleep.
     let result = queue_under_test::Queue::open_for_test(
@@ -2045,13 +2198,20 @@ fn journal_reclassification_busy_preserves_committed_migration_and_retries_same_
                 holder.prepare("SELECT outcome FROM receipt").unwrap();
                 committed = std::fs::read(&path).unwrap();
                 holder.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+                journal_start = Some(std::time::Instant::now());
             }
             OpenPhase::JournalBusy => busy += 1,
             _ => {}
         },
     );
     let error = result.unwrap_err();
-    assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    let elapsed = journal_start
+        .expect("missing BeforeJournal callback")
+        .elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "journal configuration took {elapsed:?} with {busy} busy responses"
+    );
     assert!(busy > 1, "one short budget must contain retries");
     assert!(queue_under_test::is_lock_contention(&error));
     let display = format!("{error:#}");
@@ -2390,8 +2550,14 @@ fn sparse_drop_ack_dequeues_and_records_outcomes() {
 }
 
 #[test]
-fn malformed_results_keep_every_item_pending() {
+fn malformed_acks_keep_every_item_pending() {
     let cases = [
+        // Serde can decode structs positionally. Neither array names the
+        // fields the relay needs before it can release a queued event.
+        r#"[2]"#,
+        r#"{"accepted":2,"results":[{"index":0,"outcome":"stored"},[1,"replayed"]]}"#,
+        r#"{"accepted":0,"accepted":2}"#,
+        r#"{"accepted":1,"results":[{"index":1,"index":0,"outcome":"stored"}]}"#,
         r#"{"accepted":2,"results":[]}"#,
         r#"{"accepted":2,"results":null}"#,
         r#"{"accepted":2,"results":[{"index":0,"outcome":"stored"},{"index":1}]}"#,
@@ -2434,7 +2600,7 @@ fn malformed_results_keep_every_item_pending() {
 fn old_server_and_future_outcome_strings_are_unknown() {
     for body in [
         r#"{"accepted":1}"#,
-        r#"{"accepted":1,"results":[{"index":0,"outcome":"future_outcome"}]}"#,
+        r#"{"accepted":1,"results":[{"index":0,"outcome":"future_outcome","extra":1}],"future":true}"#,
     ] {
         let root = fixture("unknown-outcome");
         let server = stub(vec![Reply::Json(200, body.into())]);

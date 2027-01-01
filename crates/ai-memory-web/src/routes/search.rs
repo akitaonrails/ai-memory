@@ -157,6 +157,9 @@ pub(crate) async fn handler(
         StatusCode::INTERNAL_SERVER_ERROR.into_response()
     };
 
+    // Carry only explicit limits across scope changes. Otherwise the new
+    // scope should use its own default.
+    let requested_limit = params.limit.map(|limit| limit.clamp(1, MAX_LIMIT));
     let mut hits = Vec::new();
     // One more hit than shown is requested, so a cut-off list can be told
     // apart from one that has exactly `limit` matches.
@@ -210,10 +213,7 @@ pub(crate) async fn handler(
                     });
                 }
             } else {
-                let limit = params
-                    .limit
-                    .unwrap_or(SCOPED_DEFAULT_LIMIT)
-                    .clamp(1, MAX_LIMIT);
+                let limit = requested_limit.unwrap_or(SCOPED_DEFAULT_LIMIT);
                 limit_used = limit;
                 let result = match crate::recall::search_scopes(
                     &state,
@@ -255,10 +255,7 @@ pub(crate) async fn handler(
             }
         }
         None if !query.is_empty() => {
-            let limit = params
-                .limit
-                .unwrap_or(GLOBAL_DEFAULT_LIMIT)
-                .clamp(1, MAX_LIMIT);
+            let limit = requested_limit.unwrap_or(GLOBAL_DEFAULT_LIMIT);
             limit_used = limit;
             let started = explain.then(std::time::Instant::now);
             let raw = match state
@@ -362,7 +359,14 @@ pub(crate) async fn handler(
             global_href.push_str(&format!("&{name}={}", encode_segment(value)));
         }
     }
+    if let Some(limit) = requested_limit {
+        global_href.push_str(&format!("&limit={limit}"));
+    }
+    if explain {
+        global_href.push_str("&explain=1");
+    }
     let view = SearchView {
+        requested_limit,
         i18n: i18n.clone(),
         global_href,
         project_href: project_href(&workspace, &project),

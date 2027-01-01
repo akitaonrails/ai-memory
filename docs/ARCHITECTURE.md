@@ -147,8 +147,11 @@ from hook paths.
    transaction.
    If a harness is cut off before `SessionEnd`, the next `SessionStart` also
    looks for the most recently active substantive open session in the same
-   project and ownership boundary. It renders a read-only recovery snapshot
-   from the newest 64 stored observations, capped at 6,000 characters. A
+   project and ownership boundary. An ended session counts as open only for
+   work after its end that its close count (`ended_observation_count`) does
+   not already cover, so a timestamp repair cannot reopen it. It renders a
+   read-only recovery snapshot from the newest 64 stored observations, capped
+   at 6,000 characters. A
    handoff that covers the newest work suppresses the snapshot, and when a
    handoff is delivered, other uncovered work stays a metadata-only pointer.
    The source stays open (parallel agents are valid), no extra handoff row is
@@ -160,7 +163,9 @@ from hook paths.
    that summary into a richer durable page or fans out into a
    multi-page batch under `concepts/`, `decisions/`, `gotchas/`. Consolidation
    prompts preserve the source material's dominant natural language and ask
-   the model to connect related pages with path-based wikilinks. The existing
+   the model to connect related pages with path-based wikilinks. The
+   auto-improve reviewer prompt carries the same guidance and names the
+   existing pages its input lists as link targets. The existing
    titles block pairs each title with its project-relative path. A title
    and path that do not fit the block's budget are omitted together.
    When the model still links a page by its title (`[[Rotate service logs]]`),
@@ -258,7 +263,11 @@ from hook paths.
    the hit shows the page's own snippet. If
    compiled wiki pages miss entirely in default, explicit project, or explicit
    `scopes` mode, bounded raw observation FTS returns fallback `raw_hits`, from
-   sessions the caller may read under that same rule. Hits only the vector
+   sessions the caller may read under that same rule. The primary and CJK
+   indexes search between the project's first and last observation rowids
+   in one read snapshot. Other projects can write inside that range, so
+   both queries still check workspace, project and session owner.
+   Hits only the vector
    streams (or graph neighbours of theirs) found count as a miss here: those
    streams have no similarity floor and answer every query once a page has an
    embedding;
@@ -280,7 +289,10 @@ from hook paths.
    scope, using observation-sized transactions. Calls and `session_usage` are
    retained. Dry-run counts without deleting. Zero disables it.
 7. The forget sweep runs on demand and on the server's `[maintenance]`
-   schedule: pages past their frontmatter `expires_at:` TTL are
+   schedule. It scans current pages in path order, releasing the reader
+   between batches of 1,024. Each batch sees a fresh snapshot. Pages added
+   behind the cursor or beyond the initial last path wait for the next pass.
+   Pages past their frontmatter `expires_at:` TTL are
    hard-deleted through the wiki layer (file + rows, pin or not);
    pages with `retention < cold_threshold` are evicted through the wiki layer,
    which removes the authoritative file and leaves a decay tombstone;
@@ -364,7 +376,8 @@ newest prompt, tool, stop or compaction observation over the last seven days
 (`ReaderPool::recent_session_activity`, owner-filtered on the session row). It
 adds a notice when the newest one is not the receiver's own session, neither
 ended nor wrote a handoff after that work (a per-turn checkpoint baton covers
-the turn it closed), and is newer than both the receiver's own work and any
+the turn it closed; work the session's close count already covers counts as
+ended), and is newer than both the receiver's own work and any
 handoff being delivered. The notice carries only the agent kind, session id, age and
 scope names, never captured text, and points at
 `memory_read_session_observations`. A client that re-fetches on every prompt
@@ -1197,6 +1210,12 @@ once and hands the same embedder and rerank stage to the MCP server and to
 `LlmSlotScheduler` for LLM-backed rerankers) is shared, so the web search cannot
 add provider calls past it. A search with no scope stays the cross-project FTS5
 ranker, as `memory_query(global=true)` is.
+
+For long prompts (an estimated 128 terms or more), the page search orders
+`pages_fts` matches by rank and then rowid. This lets SQLite filter by
+scope, version and expiry before sorting. Shorter queries keep FTS5's
+native rank ordering. Both paths keep repeated terms and their BM25 weight.
+
 `/web/search` takes `kind` and `tier` filters, while `memory_query` and scoped
 `GET`/`POST /api/v1/search` (`#2492`) take `kind`, `tier`, literal `path_prefix`,
 and exact `tag` filters. Every stream applies its `PageFilter` in its own query,
@@ -1681,7 +1700,8 @@ enabled = false                  # true: skip low-information session pages from
                                  # never delete); zero-LLM. false = no filtering.
 # min_chars = 16                 # near-empty floor (non-whitespace chars)
 # min_entropy_bits_per_char = 2.0
-# max_repetition_ratio = 0.7     # 1 - distinct/total tokens above this ⇒ skip
+# max_repetition_ratio = 0.7     # 1 - distinct/total tokens above this ⇒ skip,
+                                 # if the text has fewer than 32 distinct tokens
 # repetition_min_tokens = 6      # repetition check applies only above this
 
 [retrieval]                       # ranking signals; observation_stream and tool_result_weight are on by default
@@ -1732,7 +1752,8 @@ tool_result_weight = 0.85          # bounded authority multiplier (0.0..=1.0; 1.
                                   # this is not a ranking signal). Omit the whole section for
                                   # byte-identical behaviour on every existing install.
 # stopwords = []                  # words dropped from a bare natural-language FTS query
-                                  # before the OR-join. Three states:
+                                  # before the OR-join. The CJK and Arabic index uses the
+                                  # same list before splitting or normalizing terms. Three states:
                                   #   - key absent (the default): the built-in English list
                                   #     (a/an/and/the/…, ~60 entries) — unchanged behaviour.
                                   #   - stopwords = []: disables the filter entirely, English

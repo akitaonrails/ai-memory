@@ -49,10 +49,14 @@ async fn fixture() -> Fixture {
 
 impl Fixture {
     async fn write_page(&self, path: &str, body: &str) {
+        self.write_page_in(self.proj, path, body).await;
+    }
+
+    async fn write_page_in(&self, project_id: ProjectId, path: &str, body: &str) {
         self.wiki
             .write_page(WritePageRequest {
                 workspace_id: self.ws,
-                project_id: self.proj,
+                project_id,
                 path: PagePath::new(path.to_string()).expect("path"),
                 frontmatter: serde_json::json!({"title": path}),
                 body: body.to_string(),
@@ -124,6 +128,28 @@ async fn backfill_embeds_missing_and_skips_current_and_empty_pages() {
         "already-embedded pages and the empty page are skipped"
     );
     assert_eq!(f.embedded_count().await, 2);
+}
+
+#[tokio::test]
+async fn backfill_selects_only_the_latest_page_in_the_requested_project() {
+    let f = fixture().await;
+    let sibling = f
+        .store
+        .writer
+        .get_or_create_project(f.ws, "sibling", None)
+        .await
+        .unwrap();
+    let path = "notes/shared.md";
+    f.write_page(path, "first version").await;
+    f.write_page(path, "current version").await;
+    f.write_page_in(sibling, path, "another project's page")
+        .await;
+
+    assert_eq!(f.backfill(false, true).await.would_embed, 1);
+    let first = f.backfill(false, false).await;
+    assert_eq!((first.embedded, first.skipped, first.failed), (1, 0, 0));
+    let next = f.backfill(false, false).await;
+    assert_eq!((next.embedded, next.skipped, next.failed), (0, 1, 0));
 }
 
 #[tokio::test]

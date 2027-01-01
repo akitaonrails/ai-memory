@@ -288,6 +288,14 @@ pub struct FallbackProfile {
     /// `llm_reasoning_effort`. Unset takes the chain's value: the task's
     /// `reasoning_effort` for a task fallback, else `llm_reasoning_effort`.
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Keys this entry does not recognise, such as a misspelt `api_key_env`.
+    /// They are collected instead of refused: entries have accepted unknown
+    /// keys since fallbacks shipped, so rejecting them now would stop
+    /// existing configs from starting. `Config::load` turns each one into a
+    /// load warning, because an ignored key in a fallback otherwise only
+    /// shows up once the primary is down.
+    #[serde(flatten, skip_serializing)]
+    pub unknown_keys: BTreeMap<String, serde::de::IgnoredAny>,
 }
 
 /// Formats `Name: Value` / `Name=Value` header entries for `Debug` without
@@ -669,6 +677,13 @@ pub struct Config {
     /// server's credentials (#762). Same `pub` rationale as above.
     #[serde(skip)]
     pub llm_fallback_unresolved: Vec<String>,
+    /// Problems `load` accepted but the operator should hear about. `load`
+    /// runs before logging starts, so a `tracing` call there reaches no
+    /// subscriber; the caller logs these with
+    /// [`Self::log_load_warnings`] once it does. Same `pub` rationale as
+    /// above.
+    #[serde(skip)]
+    pub load_warnings: Vec<String>,
     /// Seconds a fallback-chain candidate that reported exhausted credit,
     /// quota or billing is skipped before the next call probes it again.
     /// Only used when `llm_fallbacks` is non-empty. Defaults to 900
@@ -1250,6 +1265,16 @@ impl RuntimeEnv {
         self.server_url.as_deref()
     }
 
+    /// `AI_MEMORY_AUTH_TOKEN` from the process environment, trimmed, or `None`
+    /// when absent or blank.
+    #[must_use]
+    pub(crate) fn auth_token(&self) -> Option<&str> {
+        self.auth_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+    }
+
     /// Install-wide `--project-strategy` default baked into the environment.
     #[must_use]
     pub fn project_strategy(&self) -> Option<&str> {
@@ -1355,13 +1380,26 @@ impl RuntimeEnv {
 
     #[cfg(test)]
     pub fn with_process_env_for_tests(pairs: &[(&str, &str)]) -> Self {
-        // Derive the typed capture-owner flag from the simulated process env
-        // exactly as `from_process` does, so a test that sets
-        // AI_MEMORY_CAPTURE_OWNER gets the same external-capture behavior.
+        // Derive typed fields from the simulated process env exactly as
+        // `from_process` does, so tests setting AI_MEMORY_CAPTURE_OWNER or
+        // AI_MEMORY_AUTH_TOKEN get the same behavior.
         let capture_owner_active = pairs
             .iter()
             .any(|(key, value)| *key == "AI_MEMORY_CAPTURE_OWNER" && !value.trim().is_empty());
+        let auth_token = pairs
+            .iter()
+            .find(|(key, _)| {
+                env_name_matches(
+                    std::ffi::OsStr::new(key),
+                    "AI_MEMORY_AUTH_TOKEN",
+                    cfg!(windows),
+                )
+            })
+            .map(|(_, value)| value.trim())
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
         Self {
+            auth_token,
             process_env: CapturedProcessEnv(
                 pairs
                     .iter()
@@ -1407,6 +1445,18 @@ impl RuntimeEnv {
     #[cfg(test)]
     pub fn with_auth_token_for_tests(mut self, token: impl Into<String>) -> Self {
         self.auth_token = Some(token.into());
+        self
+    }
+
+    /// This environment without `AI_MEMORY_AUTH_TOKEN`, both the typed value
+    /// and the captured variable `run` forwards to the harness.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn without_auth_token_for_tests(mut self) -> Self {
+        self.auth_token = None;
+        self.process_env
+            .0
+            .retain(|(key, _)| !env_name_matches(key, "AI_MEMORY_AUTH_TOKEN", cfg!(windows)));
         self
     }
 
@@ -2006,6 +2056,7 @@ impl Default for Config {
             llm_task_configs: BTreeMap::new(),
             llm_fallback_configs: Vec::new(),
             llm_fallback_unresolved: Vec::new(),
+            load_warnings: Vec::new(),
             llm_quota_cooldown_secs: ai_memory_llm::DEFAULT_QUOTA_COOLDOWN.as_secs(),
             consolidate_on_session_end: false,
             capture_assistant: false,
@@ -2179,26 +2230,52 @@ pub struct RunProfile {
 
 /// A blank `[sanitize] allowlist` entry is a substring of every match, so it
 /// would exempt everything from redaction. The sanitizer ignores such entries
-/// too; dropping them here is where the operator hears about it.
-fn drop_blank_sanitize_allowlist_entries(sanitize: &mut ai_memory_core::SanitizeConfig) {
+/// too; the returned load warning is where the operator hears about it.
+fn drop_blank_sanitize_allowlist_entries(
+    sanitize: &mut ai_memory_core::SanitizeConfig,
+) -> Option<String> {
     let before = sanitize.allowlist.len();
     sanitize.allowlist.retain(|entry| !entry.trim().is_empty());
     let dropped = before - sanitize.allowlist.len();
-    if dropped > 0 {
-        tracing::warn!(
-            dropped,
-            "ignoring blank [sanitize] allowlist entries: an empty entry would \
-             exempt every match from redaction"
-        );
-    }
+    (dropped > 0).then(|| {
+        format!(
+            "ignoring blank [sanitize] allowlist entries ({dropped}): an empty \
+             entry would exempt every match from redaction"
+        )
+    })
 }
+
+/// One load warning per key a fallback entry at `path` did not recognise,
+/// named by its full path (`llm_fallbacks[2].reasoning_efort`).
+fn unknown_fallback_key_warnings(path: &str, profiles: &[FallbackProfile]) -> Vec<String> {
+    profiles
+        .iter()
+        .enumerate()
+        .flat_map(|(index, profile)| {
+            profile.unknown_keys.keys().map(move |key| {
+                format!(
+                    "ignoring unknown key {path}[{index}].{key}: a fallback entry \
+                     accepts provider, model, base_url, api_key_env and headers"
+                )
+            })
+        })
+        .collect()
+}
+
+/// Most environment entries one `[run.profiles.*.env]` table or one
+/// `run --env-file` may set.
+pub(crate) const MAX_RUN_ENV_ENTRIES: usize = 128;
+/// Longest environment key, in bytes, a run profile or `--env-file` may set.
+pub(crate) const MAX_RUN_ENV_KEY: usize = 256;
+/// Longest environment value, in bytes, a run profile or `--env-file` may set.
+pub(crate) const MAX_RUN_ENV_VALUE: usize = 64 * 1024;
 
 fn validate_run_profiles(run: &RunSettings) -> Result<()> {
     const MAX_PROFILES: usize = 128;
     const MAX_PROFILE_NAME: usize = 64;
-    const MAX_ENV_PER_PROFILE: usize = 128;
-    const MAX_ENV_KEY: usize = 256;
-    const MAX_ENV_VALUE: usize = 64 * 1024;
+    const MAX_ENV_PER_PROFILE: usize = MAX_RUN_ENV_ENTRIES;
+    const MAX_ENV_KEY: usize = MAX_RUN_ENV_KEY;
+    const MAX_ENV_VALUE: usize = MAX_RUN_ENV_VALUE;
 
     if run.profiles.len() > MAX_PROFILES {
         anyhow::bail!("run.profiles may contain at most {MAX_PROFILES} profiles");
@@ -3265,12 +3342,22 @@ pub enum RerankerBackend {
 impl Config {
     /// Load the merged configuration: defaults → file → env → CLI.
     ///
+    /// Test-only, and unlike `run()` it never adopts the contributor's
+    /// `AI_MEMORY_AUTH_TOKEN`. A test config can end up in a fixture file
+    /// that a failing assertion prints (an autowired MCP config carries the
+    /// bearer), so the real token must not get in. A test that needs a bearer
+    /// sets one with [`RuntimeEnv::with_auth_token_for_tests`].
+    ///
     /// # Errors
     /// Returns an error if the config file is malformed or any required
     /// field is missing.
     #[cfg(test)]
     pub fn load(config_path: Option<&Path>, cli_data_dir: Option<PathBuf>) -> Result<Self> {
-        Self::load_with_runtime_env(config_path, cli_data_dir, RuntimeEnv::from_process())
+        Self::load_with_runtime_env(
+            config_path,
+            cli_data_dir,
+            RuntimeEnv::from_process().without_auth_token_for_tests(),
+        )
     }
 
     pub(crate) fn load_with_runtime_env(
@@ -3485,7 +3572,9 @@ impl Config {
             .profile
             .do_not_record
             .retain(|entry| !entry.trim().is_empty());
-        drop_blank_sanitize_allowlist_entries(&mut config.sanitize);
+        config
+            .load_warnings
+            .extend(drop_blank_sanitize_allowlist_entries(&mut config.sanitize));
 
         // The idle auto-end tick turns `idle_end_after_hours` into a
         // microsecond cutoff: a value above a year is a configuration
@@ -3922,6 +4011,8 @@ impl Config {
             config.llm_reasoning_effort,
             &mut unresolved,
         )?;
+        let mut fallback_warnings =
+            unknown_fallback_key_warnings("llm_fallbacks", &config.llm_fallbacks);
         let mut tasks = BTreeMap::new();
         for (name, task) in &config.llm {
             if LlmWorkload::from_config_key(name).is_none() {
@@ -3967,18 +4058,32 @@ impl Config {
             // over does not think harder (or less) than the task asked for.
             let task_effort = task.reasoning_effort.or(config.llm_reasoning_effort);
             primary.reasoning_effort = task_effort;
+            let fallbacks_path = format!("{path}.fallbacks");
             let fallbacks = config.resolve_fallbacks(
-                &format!("{path}.fallbacks"),
+                &fallbacks_path,
                 &task.fallbacks,
                 task_effort,
                 &mut unresolved,
             )?;
+            fallback_warnings.extend(unknown_fallback_key_warnings(
+                &fallbacks_path,
+                &task.fallbacks,
+            ));
             tasks.insert(name.clone(), ResolvedTaskLlm { primary, fallbacks });
         }
         config.llm_task_configs = tasks;
         config.llm_fallback_unresolved = unresolved;
+        config.load_warnings.extend(fallback_warnings);
 
         Ok(config)
+    }
+
+    /// Log every [`Self::load_warnings`] entry. Call once, after logging
+    /// starts.
+    pub fn log_load_warnings(&self) {
+        for warning in &self.load_warnings {
+            tracing::warn!("{warning}");
+        }
     }
 
     /// Whether the server URL came from config/env instead of being derived
@@ -5427,7 +5532,10 @@ pub fn hook_auth_header_path_in(data_dir: &Path) -> PathBuf {
 /// # Errors
 /// Propagates IO failures from creating the data dir or writing either file.
 pub fn store_hook_auth_token(data_dir: &Path, token: &str) -> std::io::Result<()> {
-    std::fs::create_dir_all(data_dir)?;
+    // Owner-only (0700 on Unix, an owner-only ACL on Windows) from creation:
+    // a missing data dir used to be created with `create_dir_all`, i.e. the
+    // umask (0755). The token files inside are 0600 either way.
+    crate::commands::path_util::create_private_dir(data_dir)?;
     let token_path = hook_auth_token_path_in(data_dir);
     let header_path = hook_auth_header_path_in(data_dir);
     let previous_token = read_optional_secret_bytes(&token_path)?;
@@ -5665,6 +5773,10 @@ mod tests {
                     path.display()
                 );
             }
+            // A data dir this call had to create is owner-only too, not the
+            // umask's 0755.
+            let dir_mode = std::fs::metadata(&dd).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "{} must be 0700", dd.display());
         }
     }
 
@@ -5776,8 +5888,8 @@ mod tests {
     /// adopt it, or `serve` on the same data dir would start requiring that
     /// key and accepting it as its bearer. Control: a key named by
     /// `[auth].bearer_token_file` is adopted.
-    /// A blank allowlist entry would turn redaction off; loading drops it and
-    /// keeps the real entries.
+    /// A blank allowlist entry would turn redaction off; loading drops it,
+    /// keeps the real entries and reports a load warning.
     #[test]
     fn config_load_drops_blank_sanitize_allowlist_entries() {
         let tmp = TempDir::new().unwrap();
@@ -5796,6 +5908,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.sanitize.allowlist, vec!["KEEP_ME".to_string()]);
+        // `load` runs before logging starts, so the warning is carried out
+        // for the caller to log rather than emitted into no subscriber.
+        assert_eq!(cfg.load_warnings.len(), 1, "{:?}", cfg.load_warnings);
+        assert!(
+            cfg.load_warnings[0].contains("ignoring blank [sanitize] allowlist entries (2)"),
+            "{:?}",
+            cfg.load_warnings
+        );
     }
 
     #[test]
@@ -5878,7 +5998,7 @@ mod tests {
                 "X-Tenant=tenant_eq_secret".into(),
                 "bare-pasted-token-secret".into(),
             ],
-            reasoning_effort: None,
+            ..FallbackProfile::default()
         };
         let task = TaskLlmSettings {
             provider: "anthropic".into(),
@@ -6042,6 +6162,67 @@ mod tests {
                 .to_string();
             assert!(err.contains("messaging.environment"), "{bad}: {err}");
         }
+    }
+
+    /// The test loader drops the contributor's bearer from both places it
+    /// would otherwise reach: the typed token and the captured environment.
+    /// Runs itself again in a child with the variable set, because setting it
+    /// in this process is `unsafe` and would leak into parallel tests.
+    #[test]
+    fn test_config_load_never_adopts_the_process_auth_token() {
+        const CHILD: &str = "TEST_CONFIG_LOAD_TOKEN_CHILD";
+        const CANARY: &str = "contributor-bearer-canary";
+        if std::env::var_os(CHILD).is_some() {
+            let tmp = TempDir::new().unwrap();
+            let cfg = Config::load(None, Some(tmp.path().to_path_buf())).unwrap();
+            assert_eq!(cfg.auth.bearer_token, None);
+            assert_eq!(cfg.runtime_env.var_os("AI_MEMORY_AUTH_TOKEN"), None);
+            // Control: the rest of the captured environment is still there.
+            assert_eq!(
+                cfg.runtime_env.var_os(CHILD).as_deref(),
+                Some(std::ffi::OsStr::new("1"))
+            );
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "config::tests::test_config_load_never_adopts_the_process_auth_token",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("AI_MEMORY_AUTH_TOKEN", CANARY)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "child failed:\nstdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// The production loader still adopts the variable: only the test
+    /// loader drops it.
+    #[test]
+    fn runtime_env_keeps_the_auth_token_until_a_test_drops_it() {
+        let env = RuntimeEnv::with_process_env_for_tests(&[
+            ("AI_MEMORY_AUTH_TOKEN", "operator-token"),
+            ("CODEX_HOME", "/codex"),
+        ])
+        .with_auth_token_for_tests("operator-token");
+        let tmp = TempDir::new().unwrap();
+        let cfg = Config::load_with_runtime_env(None, Some(tmp.path().to_path_buf()), env.clone())
+            .unwrap();
+        assert_eq!(cfg.auth.bearer_token.as_deref(), Some("operator-token"));
+
+        let dropped = env.without_auth_token_for_tests();
+        assert_eq!(dropped.auth_token, None);
+        assert_eq!(dropped.var_os("AI_MEMORY_AUTH_TOKEN"), None);
+        assert_eq!(
+            dropped.var_os("CODEX_HOME").as_deref(),
+            Some(std::ffi::OsStr::new("/codex"))
+        );
     }
 
     #[test]
@@ -12133,6 +12314,44 @@ headers = [{ name = "Authorization", value_file = "secrets/wake" }]
         assert_eq!(fallbacks[0].model, "m");
         assert_eq!(fallbacks[0].base_url.as_deref(), Some("http://127.0.0.1:9"));
         assert!(cfg.llm_provider_chain().unwrap().is_none());
+    }
+
+    #[test]
+    fn unknown_fallback_keys_become_load_warnings_naming_their_path() {
+        let cfg = load_with_toml(
+            "[[llm_fallbacks]]\nprovider = 'openai-compat'\nmodel = 'm'\n\
+             base_url = 'http://127.0.0.1:9'\n\
+             [[llm_fallbacks]]\nprovider = 'openai-compat'\nmodel = 'm'\n\
+             base_url = 'http://127.0.0.1:9'\napi_key_evn = 'KEY'\n\
+             [llm.consolidation]\nprovider = 'openai-compat'\nmodel = 'm'\n\
+             base_url = 'http://127.0.0.1:9'\n\
+             [[llm.consolidation.fallbacks]]\nprovider = 'openai-compat'\nmodel = 'm'\n\
+             base_url = 'http://127.0.0.1:9'\nreasoning_efort = 'high'\n",
+        )
+        .unwrap();
+        // The misspelt keys are still ignored: both fallbacks resolve.
+        assert_eq!(cfg.llm_fallback_configs.len(), 2);
+        assert_eq!(cfg.llm_task_configs["consolidation"].fallbacks.len(), 1);
+        let warnings = cfg.load_warnings.join("\n");
+        assert_eq!(cfg.load_warnings.len(), 2, "{warnings}");
+        assert!(
+            warnings.contains("llm_fallbacks[1].api_key_evn"),
+            "{warnings}"
+        );
+        assert!(
+            warnings.contains("llm.consolidation.fallbacks[0].reasoning_efort"),
+            "{warnings}"
+        );
+    }
+
+    #[test]
+    fn known_fallback_keys_leave_no_load_warning() {
+        let cfg = load_with_toml(
+            "[[llm_fallbacks]]\nprovider = 'openai-compat'\nmodel = 'm'\n\
+             base_url = 'http://127.0.0.1:9'\nheaders = ['X-Tenant: t']\n",
+        )
+        .unwrap();
+        assert!(cfg.load_warnings.is_empty(), "{:?}", cfg.load_warnings);
     }
 
     /// `fallback_provider_config` takes the resolved credential as a plain

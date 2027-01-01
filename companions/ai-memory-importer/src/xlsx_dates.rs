@@ -188,31 +188,56 @@ fn built_in_date_format(id: &str) -> Option<DateFormat> {
 /// Quoted, escaped and bracketed text is not a date part: `0.00 "days"` and
 /// `[Red]0` are numbers.
 fn date_format(code: &str) -> Option<DateFormat> {
-    let mut chars = code.chars();
-    let (mut date, mut time, mut month_or_minute) = (false, false, false);
+    let mut chars = code.chars().map(|ch| ch.to_ascii_lowercase()).peekable();
+    let (mut date, mut time) = (false, false);
+    let (mut after_hour, mut pending_month) = (false, false);
     while let Some(ch) = chars.next() {
-        match ch.to_ascii_lowercase() {
+        match ch {
             ';' => break,
             '"' => {
                 chars.by_ref().find(|ch| *ch == '"');
+                continue;
             }
             '\\' | '_' | '*' => {
                 chars.next();
+                continue;
             }
             '[' => {
                 let inner: String = chars.by_ref().take_while(|ch| *ch != ']').collect();
-                let is_unit = |ch: char| matches!(ch.to_ascii_lowercase(), 'h' | 'm' | 's');
+                let is_unit = |ch: char| matches!(ch, 'h' | 'm' | 's');
                 if !inner.is_empty() && inner.chars().all(is_unit) {
                     return Some(DateFormat::Duration);
                 }
+                continue;
             }
             'y' | 'd' => date = true,
             'h' | 's' => time = true,
-            'm' => month_or_minute = true,
-            _ => {}
+            // Consume the time markers as units so AM/PM contributes no month.
+            'a' if chars.clone().take(4).eq("m/pm".chars()) => {
+                chars.nth(3);
+                time = true;
+            }
+            'a' if chars.clone().take(2).eq("/p".chars()) => {
+                chars.nth(1);
+                time = true;
+            }
+            'm' => {
+                let mut width = 1;
+                while chars.next_if_eq(&'m').is_some() {
+                    width += 1;
+                }
+                date |= width >= 3;
+            }
+            _ => continue,
         }
+        // Only m and mm can mean minutes, after hours or before seconds.
+        // Separators and literals do not count as intervening fields.
+        // https://support.microsoft.com/en-gb/excel/review-guidelines-for-customizing-a-number-format
+        date |= pending_month && ch != 's';
+        pending_month = ch == 'm' && !after_hour;
+        after_hour = ch == 'h';
     }
-    match (date || (month_or_minute && !time), time) {
+    match (date || pending_month, time) {
         (true, true) => Some(DateFormat::DateTime),
         (true, false) => Some(DateFormat::Date),
         (false, true) => Some(DateFormat::Time),
@@ -241,6 +266,14 @@ mod tests {
             ("dd/mm/yyyy hh:mm", Some(DateFormat::DateTime)),
             ("[$-F400]h:mm:ss\\ AM/PM", Some(DateFormat::Time)),
             ("mm:ss.0", Some(DateFormat::Time)),
+            ("h:mm am/pm", Some(DateFormat::Time)),
+            ("h:mm A/P", Some(DateFormat::Time)),
+            ("AM/PM", Some(DateFormat::Time)),
+            ("a/p", Some(DateFormat::Time)),
+            ("h:mm \"mmm\"", Some(DateFormat::Time)),
+            ("hh\\:mm \\m", Some(DateFormat::Time)),
+            ("mm \"min\" ss", Some(DateFormat::Time)),
+            ("hh:mm;mmm", Some(DateFormat::Time)),
             ("[h]:mm", Some(DateFormat::Duration)),
             ("[mm]:ss", Some(DateFormat::Duration)),
             ("General", None),
@@ -254,6 +287,32 @@ mod tests {
             ("@", None),
         ] {
             assert_eq!(date_format(code), expected, "{code}");
+        }
+    }
+
+    #[test]
+    fn month_and_time_formats_keep_different_months_distinct() {
+        for code in [
+            "mmmm hh:mm",
+            "MMM h:mm AM/PM",
+            "mm hh:mm",
+            "m h:mm A/P",
+            "hh:mm:ss m",
+            "hh:mm mmm",
+            "hh \"in\" mmmm",
+            "mmmmm hh:mm",
+        ] {
+            let dates = dates(&[code], false);
+            for (serial, expected) in [
+                ("46065.60416666666", "2026-02-12 14:30:00"),
+                ("46093.60416666666", "2026-03-12 14:30:00"),
+            ] {
+                assert_eq!(
+                    dates.text(Some(0), serial).as_deref(),
+                    Some(expected),
+                    "{code}"
+                );
+            }
         }
     }
 

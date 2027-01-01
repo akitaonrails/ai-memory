@@ -12,6 +12,7 @@ public struct LaunchdController: Sendable {
 
     public var home: URL
     public var runner: any CommandRunning
+    var unloadTimeout: TimeInterval = 30
 
     public init(home: URL, runner: any CommandRunning = ProcessRunner()) {
         self.home = home
@@ -101,6 +102,17 @@ public struct LaunchdController: Sendable {
         try runLaunchctl(["bootout", domainService])
     }
 
+    // bootout succeeds while the old process is still shutting down. Until
+    // that is over, bootstrap fails with "5: Input/output error", so a reload
+    // waits for the label to go. After the limit, bootstrap reports the error.
+    private func unload() throws {
+        try bootout()
+        let deadline = Date().addingTimeInterval(unloadTimeout)
+        while loadedState() != nil, Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+    }
+
     public func kickstart() throws {
         try runLaunchctl(["kickstart", "-k", domainService])
     }
@@ -135,7 +147,7 @@ public struct LaunchdController: Sendable {
                 // A failed KeepAlive job still owns its label. Bootstrapping
                 // after bootout starts it immediately even when launchd is
                 // throttling its automatic retry. Keep its installed plist.
-                try bootout()
+                try unload()
                 try bootstrap()
             default:
                 try bootstrap()
@@ -144,7 +156,7 @@ public struct LaunchdController: Sendable {
             // Write the replacement atomically while the old job is still registered.
             try writePlist(template: template, binary: binary, dataDir: dataDir)
             do {
-                if loaded != nil { try? bootout() }
+                if loaded != nil { try? unload() }
                 try bootstrap()
             } catch {
                 let failure = error

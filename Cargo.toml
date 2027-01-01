@@ -198,6 +198,8 @@ shlex = "1.3"
 # CommonMark parser: the web renderer and the wiki's link scanner read code
 # the same way; the web crate adds the `html` feature.
 pulldown-cmark = { version = "0.13", default-features = false }
+# Match the parser's footnote labels. Already in the tree via pulldown-cmark.
+unicase = "2"
 # Server-side Mermaid renderer for /web wiki pages. `default-features = false`
 # drops its CLI and the PNG backend (resvg), which loads system fonts.
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
@@ -222,6 +224,7 @@ candle-core = "0.11.1"
 candle-nn = "0.11.1"
 candle-transformers = "0.11.1"
 tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
+rayon = "1.12"
 futures-util = "0.3"
 async-trait = "0.1"
 

@@ -31,7 +31,7 @@ pub async fn run(config: &Config, args: BackupArgs) -> Result<()> {
         .context(i18n.text("cli-backup-requesting-backup-from-server"))?;
 
     info!(path = %dest.display(), bytes = size, "backup written");
-    println!(
+    crate::terminal::outln!(
         "{}",
         i18n.format(
             "cli-backup-wrote-backup-to",
@@ -40,7 +40,7 @@ pub async fn run(config: &Config, args: BackupArgs) -> Result<()> {
                 ("value1", human_bytes(size).to_string())
             ]
         )
-    );
+    )?;
     Ok(())
 }
 

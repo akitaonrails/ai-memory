@@ -283,6 +283,13 @@ export class ApiNamespace {
       scope = this.#core.scope(a.scope as Scope | undefined, where);
     }
 
+    // A variable passed to query() can also satisfy ApiSearchArgs. Neither
+    // HTTP endpoint can honor its historical cutoff.
+    const asOf = a["asOf"];
+    if (typeof asOf === "string" && asOf.trim() !== "") {
+      throw new ArgumentError(`${where}: use query with a single project for asOf`);
+    }
+
     const transport = this.#core.transport;
     if (scopes === undefined && a.query.length <= MAX_SEARCH_URL_LENGTH) {
       const query = {
@@ -317,12 +324,20 @@ export class ApiNamespace {
 
   /**
    * Handoff history (every state unless `state` is set), owner-filtered.
+   * Use `handoffs.list` or `handoffs.history` for `after` or `acceptedBySession`.
    * `GET /api/v1/workspaces/{w}/projects/{p}/handoffs`.
    */
   async handoffs(args?: ApiHandoffsArgs, options?: CallOptions): Promise<ApiHandoff[]> {
     const where = "api.handoffs";
-    const a = argsObject(args, where);
+    const a = argsObject(args, where) as ApiHandoffsArgs & Record<string, unknown>;
     const scope = this.#core.scope(a.scope, where);
+    // An object reused from handoffs.list can satisfy both types, but HTTP
+    // cannot resume an MCP cursor or filter by the accepting session.
+    for (const name of ["after", "acceptedBySession"]) {
+      if (a[name] !== undefined && a[name] !== null) {
+        throw new ArgumentError(`${where}: use handoffs.list or handoffs.history for ${name}`);
+      }
+    }
     const path = `${projectPath(scope, where)}/handoffs`;
     const body = await this.#get(
       path,
@@ -365,15 +380,16 @@ export class ApiNamespace {
     const scope = this.#core.scope(a.scope, where);
     requireText(sessionId, "sessionId", where);
     const path = `${projectPath(scope, where)}/sessions/${segment(sessionId, "sessionId", where)}/observations`;
+    // The MCP tool treats null as omitted. URLSearchParams would send "null".
     const body = await this.#get(
       path,
       {
-        limit: numberParam(a.limit),
-        offset: numberParam(a.offset),
-        order: a.order,
-        kinds: a.kinds === undefined ? undefined : a.kinds.join(","),
-        q: a.query,
-        body_max_chars: numberParam(a.bodyMaxChars),
+        limit: numberParam(a.limit ?? undefined),
+        offset: numberParam(a.offset ?? undefined),
+        order: a.order ?? undefined,
+        kinds: a.kinds?.join(","),
+        q: a.query ?? undefined,
+        body_max_chars: numberParam(a.bodyMaxChars ?? undefined),
       },
       options,
     );
@@ -450,17 +466,18 @@ export class ApiNamespace {
 }
 
 function usageQuery(a: ApiUsageArgs): Record<string, string | undefined> {
+  // Filters loaded from JSON can be null. URLSearchParams would send the word "null".
   return {
-    calls_q: a.search,
-    calls_sort: a.sort,
+    calls_q: a.search ?? undefined,
+    calls_sort: a.sort ?? undefined,
     calls_signal: a.signalsOnly === true ? "signals" : undefined,
-    calls_offset: numberParam(a.offset),
-    calls_model: a.model,
-    calls_agent: a.agent,
-    calls_session: a.session,
-    calls_from: a.from,
-    calls_until: a.until,
-    calls_turn: a.turn,
-    calls_tool: a.tool,
+    calls_offset: numberParam(a.offset ?? undefined),
+    calls_model: a.model ?? undefined,
+    calls_agent: a.agent ?? undefined,
+    calls_session: a.session ?? undefined,
+    calls_from: a.from ?? undefined,
+    calls_until: a.until ?? undefined,
+    calls_turn: a.turn ?? undefined,
+    calls_tool: a.tool ?? undefined,
   };
 }

@@ -21,3 +21,10 @@ When the server reports file path indexing outcomes, `status --json` keeps
 all twelve `ingest.file_path_*` counters, including zeros. Compare snapshots
 with the same `ingest.started_ms` value to measure changes within one server
 process. Older servers can omit these fields.
+
+In `status --json`, `counts.evidence_rows` counts records in `page_evidence`
+across the server. Each entry in `derived.embedding_triples` groups vectors
+by provider, model and dimension. Its `count` includes all page versions,
+while `latest_count` counts only vectors on the latest versions. If an older
+server omits `evidence_rows` or `latest_count`, that field stays absent.
+A zero means the server reported zero.

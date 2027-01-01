@@ -7981,7 +7981,7 @@ mod tests {
 
     #[test]
     fn swival_project_root_matches_git_toml_and_fallback_rules() {
-        let tmp = tempfile::TempDir::new().unwrap();
+        let tmp = ai_memory_test_support::tempdir_outside_any_checkout();
         let git_root = tmp.path().join("git-project");
         let git_nested = git_root.join("a").join("b");
         fs::create_dir_all(git_root.join(".git")).unwrap();

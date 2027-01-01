@@ -10493,7 +10493,7 @@ mod tests {
     /// search for `subrendering`, and `somebody: help` lost the word
     /// `somebody`.
     #[tokio::test]
-    async fn search_events_keeps_words_that_end_in_a_column_name() {
+    async fn search_events_only_strips_unquoted_column_prefixes_at_word_starts() {
         let tmp = TempDir::new().unwrap();
         let store = Store::open(tmp.path()).unwrap();
         let (ws, proj) = open_managed_scope(&store, "managed-search-words").await;
@@ -10523,6 +10523,8 @@ mod tests {
                         ),
                         managed_event("ev-2", AgentKind::Codex, "native-x", "somebody asked"),
                         managed_event("ev-3", AgentKind::Codex, "native-x", "unrelated"),
+                        managed_event("ev-4", AgentKind::Codex, "native-x", "title: release notes"),
+                        managed_event("ev-5", AgentKind::Codex, "native-x", "release notes"),
                     ],
                 ),
             )
@@ -10552,6 +10554,9 @@ mod tests {
         assert_eq!(search("somebody:").await, ["ev-2"]);
         // A real column prefix is still stripped, including inside a group.
         assert_eq!(search("(title:somebody)").await, ["ev-2"]);
+        // Inside a phrase, "title" is part of the event text.
+        assert_eq!(search(r#""title: release notes""#).await, ["ev-4"]);
+        assert_eq!(search(r#"body:"title: release notes""#).await, ["ev-4"]);
     }
 
     #[tokio::test]

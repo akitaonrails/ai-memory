@@ -5374,11 +5374,23 @@ fn unknown_run_profile(run: &crate::config::RunSettings, name: &str) -> anyhow::
 /// list applied to the spawned harness, preserving file order but letting a
 /// `--env` entry override a same-key `--env-file` line. Values are taken
 /// literally; neither source is expanded or interpreted.
+///
+/// A `--env-file` is read with the same bounds a `[run.profiles.*.env]`
+/// table gets at config load: at most 128 entries, a key of at most 256
+/// bytes, a value of at most 64 KiB, and no NUL byte in either. A file that
+/// exceeds them is refused with the same wording, so a hand-edited or runaway
+/// file fails like a broken profile instead of reaching the child environment
+/// unbounded.
 fn resolve_run_env(
     profile: Option<&crate::config::RunProfile>,
     env_file: Option<&Path>,
     env_args: &[(String, String)],
 ) -> Result<Vec<(String, String)>> {
+    use crate::config::{
+        MAX_RUN_ENV_ENTRIES as MAX_ENV_FILE_ENTRIES, MAX_RUN_ENV_KEY as MAX_ENV_KEY,
+        MAX_RUN_ENV_VALUE as MAX_ENV_VALUE,
+    };
+
     let mut merged: Vec<(String, String)> = Vec::new();
     if let Some(profile) = profile {
         for (key, value) in &profile.env {
@@ -5391,6 +5403,7 @@ fn resolve_run_env(
         // A BOM is not whitespace to `trim`, and would become part of the
         // first line's key.
         let contents = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
+        let mut entries = 0_usize;
         for (line_number, line) in contents.lines().enumerate() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -5398,6 +5411,34 @@ fn resolve_run_env(
             }
             let (key, value) = crate::cli::parse_env_kv(trimmed)
                 .map_err(|error| anyhow!("{}:{}: {error}", path.display(), line_number + 1))?;
+            if key.is_empty() || key.len() > MAX_ENV_KEY || key.contains(['=', '\0']) {
+                let message = format!(
+                    "{}:{}: invalid environment key {key:?}",
+                    path.display(),
+                    line_number + 1
+                );
+                anyhow::bail!("{message}");
+            }
+            if value.len() > MAX_ENV_VALUE || value.contains('\0') {
+                let message = format!(
+                    "{}:{}: environment value for {key:?} is invalid or exceeds {MAX_ENV_VALUE} bytes",
+                    path.display(),
+                    line_number + 1
+                );
+                anyhow::bail!("{message}");
+            }
+            if !merged.iter().any(|(existing, _)| {
+                environment_keys_equal(OsStr::new(existing), OsStr::new(&key), cfg!(windows))
+            }) {
+                entries += 1;
+                if entries > MAX_ENV_FILE_ENTRIES {
+                    let message = format!(
+                        "{}: at most {MAX_ENV_FILE_ENTRIES} environment entries",
+                        path.display()
+                    );
+                    anyhow::bail!("{message}");
+                }
+            }
             upsert_env(&mut merged, key, value);
         }
     }
@@ -11586,6 +11627,43 @@ mod tests {
         );
     }
 
+    /// `--env-file` gets the same bounds as a `[run.profiles.*.env]` table:
+    /// 128 entries, 64 KiB per value. Controls: a 128-entry file with a value
+    /// exactly at the cap still loads.
+    #[test]
+    fn resolve_run_env_bounds_the_env_file_like_a_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+
+        let mut at_cap = String::new();
+        for i in 0..127 {
+            at_cap.push_str(&format!("K{i}=v\n"));
+        }
+        at_cap.push_str(&format!("BIG={}\n", "x".repeat(64 * 1024)));
+        let loaded = resolve_run_env(None, Some(&write("at-cap.env", &at_cap)), &[]).unwrap();
+        assert_eq!(loaded.len(), 128);
+        assert_eq!(loaded[127].1.len(), 64 * 1024);
+
+        let mut over = at_cap.clone();
+        over.push_str("ONE_MORE=1\n");
+        let error = resolve_run_env(None, Some(&write("over.env", &over)), &[]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("at most 128 environment entries"),
+            "{error}"
+        );
+
+        let oversize = format!("BIG={}\n", "x".repeat(64 * 1024 + 1));
+        let error =
+            resolve_run_env(None, Some(&write("oversize.env", &oversize)), &[]).unwrap_err();
+        assert!(error.to_string().contains("exceeds 65536 bytes"), "{error}");
+    }
+
     #[test]
     fn build_launch_plan_with_env_overrides_reach_native_session_resolution() {
         // The same override list is what `run.rs` also applies to the spawned
@@ -11644,7 +11722,12 @@ mod tests {
 
         let mut config = Config::load(None, Some(temp.path().join("data"))).unwrap();
         config.home_dir = Some(home.to_string_lossy().into_owned());
-        let env = EffectiveChildEnv::from_runtime(&config.runtime_env);
+        // Pinned so a contributor's own CLAUDE_CONFIG_DIR cannot leak in.
+        let env =
+            EffectiveChildEnv::from_runtime(&config.runtime_env).with_additional_overrides(&[(
+                "CLAUDE_CONFIG_DIR".to_string(),
+                home.join(".claude").to_string_lossy().into_owned(),
+            )]);
         let endpoint = ServerEndpoint::from_pair(Some("http://memory.example".into()), None);
         let previous = ManagedNativeSessionReference {
             agent: AgentKind::ClaudeCode,
@@ -13339,19 +13422,25 @@ mod tests {
         assert!(fresh.args.iter().any(|arg| arg == "--session-id"));
         assert!(!fresh.args.iter().any(|arg| arg == "--resume"));
 
-        let error = build_preflighted_launch_plan(
-            &ai_memory_core::i18n::Localizer::default(),
-            ManagedHarness::Claude,
-            None,
-            [OsString::from("--resume"), OsString::from("chosen")].to_vec(),
-            Some("linked"),
-            true,
-            temp.path(),
-            &cwd,
-            &env,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("--fresh cannot be combined"));
+        for (harness, args) in [
+            (ManagedHarness::Claude, &["--resume", "chosen"][..]),
+            (ManagedHarness::Codex, &["exec", "fork", "chosen"][..]),
+            (ManagedHarness::Codex, &["e", "fork", "chosen"][..]),
+        ] {
+            let error = build_preflighted_launch_plan(
+                &ai_memory_core::i18n::Localizer::default(),
+                harness,
+                None,
+                args.iter().map(OsString::from).collect(),
+                Some("linked"),
+                true,
+                temp.path(),
+                &cwd,
+                &env,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("--fresh cannot be combined"));
+        }
     }
 
     #[test]
@@ -14233,6 +14322,11 @@ mod tests {
                 vec![
                     ("FAKE_CALLS".into(), calls.display().to_string()),
                     ("FAKE_AGENTS".into(), listing.display().to_string()),
+                    // Pinned so a contributor's own CLAUDE_CONFIG_DIR cannot leak in.
+                    (
+                        "CLAUDE_CONFIG_DIR".into(),
+                        home.path().join(".claude").display().to_string(),
+                    ),
                 ],
                 &["--model", "test-model"],
             );
@@ -17207,11 +17301,18 @@ mod tests {
             std::fs::write(&transcript_path, &raw).unwrap();
 
             let config = launch_config(home.path(), data.path(), address);
+            // Pinned so a contributor's own CLAUDE_CONFIG_DIR cannot leak in.
+            let pinned_claude_env = || {
+                vec![(
+                    "CLAUDE_CONFIG_DIR".to_string(),
+                    home.path().join(".claude").display().to_string(),
+                )]
+            };
             let make_args = |native: &[&str]| {
                 let mut args = run_args(
                     RunHarnessChoice::Claude,
                     fake_claude.clone(),
-                    Vec::new(),
+                    pinned_claude_env(),
                     native,
                 );
                 args.no_jail = true;
@@ -17362,8 +17463,12 @@ mod tests {
             std::fs::set_permissions(&fake_claude_clear, std::fs::Permissions::from_mode(0o755))
                 .unwrap();
 
-            let mut clear_args =
-                run_args(RunHarnessChoice::Claude, fake_claude_clear, Vec::new(), &[]);
+            let mut clear_args = run_args(
+                RunHarnessChoice::Claude,
+                fake_claude_clear,
+                pinned_claude_env(),
+                &[],
+            );
             clear_args.no_jail = true;
             clear_args.no_autowire = true;
             let exit3 =

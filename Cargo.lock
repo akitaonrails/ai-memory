@@ -221,6 +221,7 @@ dependencies = [
  "candle-nn",
  "candle-transformers",
  "jiff",
+ "rayon",
  "regex",
  "reqwest 0.12.28",
  "ring",
@@ -312,6 +313,7 @@ name = "ai-memory-test-support"
 version = "3.8.5"
 dependencies = [
  "socket2",
+ "tempfile",
 ]
 
 [[package]]
@@ -340,6 +342,7 @@ dependencies = [
  "tower",
  "tower-http 0.7.1",
  "tracing",
+ "unicase",
 ]
 
 [[package]]
@@ -380,6 +383,7 @@ name = "ai-memory-workstream"
 version = "3.8.5"
 dependencies = [
  "ai-memory-core",
+ "ai-memory-test-support",
  "anyhow",
  "git2",
  "jiff",

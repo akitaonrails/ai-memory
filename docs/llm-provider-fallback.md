@@ -140,7 +140,9 @@ api_key_env = "GEMINI_API_KEY"
 `api_key_env` is optional when the provider already has a native credential
 source, such as OpenAI OAuth or Copilot. The loader validates every profile and
 resolves all credential material once. An invalid provider or malformed profile
-fails every command at load. A credential whose `api_key_env` variable is absent
+fails every command at load. A key the entry does not recognise, such as a
+misspelt `api_key_env`, is ignored and logged as a warning when a command
+starts. A credential whose `api_key_env` variable is absent
 fails `ai-memory serve` at startup, rather than leaving a latent fallback that
 only fails under an outage, but does not stop other commands: `ai-memory
 status` and the other thin clients never build the chain, so the variable only

@@ -94,7 +94,9 @@ search: the same hybrid ranker and per-project read rule as a scoped
 ranks, raw scores, RRF contributions, fused score, authority, `trust_weight`,
 intent boost, rerank score, plus per-stream timings). `limit` clamps to `1..=100`, default
 `20`; without a scope it is the cross-project FTS5 search (default `50`), whose
-trace is the FTS time alone. Start
+trace is the FTS time alone. The form and the link to search all projects
+keep an explicit `limit` and the **Explain ranking** choice. If you omit
+`limit`, switching scope uses the new scope's default. Start
 with:
 
 ```http
@@ -578,7 +580,7 @@ plus `briefing` and `health` aggregated across all of its projects:
 
 ```json
 {
-  "handoff":  { "agent": "claude-code", "at": "…", "project": "ai-memory", "summary": "…", "open_questions": [ … ], "next_steps": [ … ] },
+  "handoff":  { "agent": "claude-code", "at": "…", "project": "ai-memory", "summary": "…", "open_questions": [ … ], "next_steps": [ … ], "redacted": false },
   "briefing": { "counts": { … }, "activity_7d": { … }, "rules": [ … ], "recent_pages": [ … ] },
   "health":   { "stale": 4, "duplicates": 1, "contradictions": 0, "orphans": 12,
                 "audited_at": null, "stale_pages": [HealthPage, …],
@@ -587,11 +589,14 @@ plus `briefing` and `health` aggregated across all of its projects:
 ```
 
 **Project overview** uses the same response shape, scoped to that project. In
-either response, `handoff` is `null` when no open handoff matches the scope:
+either response, `handoff` is `null` when no open handoff matches the scope.
+The card follows the handoff listing's body gate: a caller that is neither
+named nor root gets `redacted: true` without `summary`, `open_questions` and
+`next_steps`:
 
 ```json
 {
-  "handoff":  { "agent": "claude-code", "at": "…", "project": "ai-memory", "summary": "…", "open_questions": [ … ], "next_steps": [ … ] },
+  "handoff":  { "agent": "claude-code", "at": "…", "project": "ai-memory", "summary": "…", "open_questions": [ … ], "next_steps": [ … ], "redacted": false },
   "briefing": { … },
   "health":   { … }
 }
@@ -735,7 +740,10 @@ there, so a session that changed repositories mid-flight shows up in both.
 `false` (only effectively ended sessions). Substantive observations in the
 requested project after the persisted end make the read view open the session
 again: `ended_at` is `null`, and `include_open=false` excludes it.
-Lifecycle-only observations do not reopen it. The stored end stays the writer's
+Lifecycle-only observations do not reopen it, and neither do rows the
+session's close count (`sessions.ended_observation_count`) already covers, so a
+session whose end `repair-backfill-timestamps` moved before its older
+observations stays closed. The stored end stays the writer's
 finalization watermark, and this read changes neither history nor handoff
 admission. Owner-filtered like handoffs: a
 caller the server can name sees their own sessions plus unattributed ones;
@@ -835,7 +843,8 @@ Every stored version of one page path, newest first, and a unified diff
 between two of them. Superseded versions (`is_latest: false`) are listed: a
 version another write replaced stays readable, so two concurrent writers
 both show up. `limit` clamped `1..=200`, default `50`; `offset` default `0`;
-`total` counts every version at the path. `to` defaults to the newest
+`total` counts all visible versions at the path. Each request reads `total`
+and `versions` from one snapshot. `to` defaults to the newest
 version, `from` to the version `to` replaced (none for a first version, which
 then diffs against empty). Both are version ids from this listing (the `id`
 also returned by §4.4). An id from another project, workspace or path is a
@@ -845,6 +854,11 @@ a version whose `expires_at` has passed is not listed and its id is a `404`,
 and a page whose live version expired has no history at all (`404`), because
 the next forget sweep deletes every row at its path. A `supersedes` link to a
 hidden version is `null`. Never cached (`no-store`).
+
+An `offset` past the last visible version returns an empty `versions` array
+and still computes the requested diff. In the built-in HTML view, **Newer
+versions** and **Compare selected** take a stale bookmark back to the last
+page of visible versions and keep the comparison.
 
 The diff is bounded. A side larger than 512 KiB or 10,000 lines, or a pair
 more than 1,000 changed lines apart, returns `status: "too_large"` with a

@@ -19,6 +19,13 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+/// A text with at least this many different tokens is not boilerplate, however
+/// often they repeat. The repetition ratio alone rises with length: ordinary
+/// prose passes `0.7` after some thousands of words, and a synthesized session
+/// page passes it with fifteen tool calls, because each raw observation line
+/// repeats the same labels. Such a page has more words than this with five.
+const REPETITIVE_MAX_DISTINCT_TOKENS: usize = 32;
+
 /// Why a piece of text was skipped from consolidation. Advisory: a skip means
 /// "not worth a consolidation pass right now", never "delete".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,7 +90,8 @@ pub struct EntropyFilterConfig {
     /// [`SkipReason::LowEntropy`].
     pub min_entropy_bits_per_char: f64,
     /// A repetition ratio (`1 - distinct_tokens / total_tokens`) above this is
-    /// [`SkipReason::Repetitive`]. Only applied once a body has at least
+    /// [`SkipReason::Repetitive`], if the body has fewer than 32 different
+    /// tokens. Only applied once a body has at least
     /// [`Self::repetition_min_tokens`] tokens, so a legitimately terse note is
     /// never judged repetitive.
     pub max_repetition_ratio: f64,
@@ -154,16 +162,14 @@ pub fn classify(text: &str, cfg: &EntropyFilterConfig) -> FilterVerdict {
     // are enough tokens to distinguish repetition from a naturally short note.
     let tokens: Vec<&str> = text.split_whitespace().collect();
     if tokens.len() >= cfg.repetition_min_tokens {
-        #[allow(clippy::cast_precision_loss)]
         let distinct = tokens
             .iter()
             .map(|t| t.to_ascii_lowercase())
             .collect::<std::collections::HashSet<_>>()
-            .len() as f64;
+            .len();
         #[allow(clippy::cast_precision_loss)]
-        let total = tokens.len() as f64;
-        let repetition = 1.0 - distinct / total;
-        if repetition > cfg.max_repetition_ratio {
+        let repetition = 1.0 - distinct as f64 / tokens.len() as f64;
+        if distinct < REPETITIVE_MAX_DISTINCT_TOKENS && repetition > cfg.max_repetition_ratio {
             return FilterVerdict::Skip(SkipReason::Repetitive);
         }
     }
@@ -255,6 +261,23 @@ mod tests {
             FilterVerdict::Skip(SkipReason::Repetitive),
             "{verdict:?}"
         );
+    }
+
+    #[test]
+    fn repetition_needs_a_small_vocabulary() {
+        // Both texts repeat ten times, so they have the same ratio of 0.9.
+        // Only the number of different words tells a banner from a long text.
+        let words = |count: usize| {
+            (0..count)
+                .map(|i| format!("word{i} "))
+                .collect::<String>()
+                .repeat(10)
+        };
+        assert_eq!(
+            classify(&words(31), &on()),
+            FilterVerdict::Skip(SkipReason::Repetitive)
+        );
+        assert_eq!(classify(&words(32), &on()), FilterVerdict::Keep);
     }
 
     #[test]

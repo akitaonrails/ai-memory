@@ -205,6 +205,12 @@ impl Sender {
         let mut body = Vec::new();
         let mut limited = response.take(MAX_ACK_BYTES as u64 + 1);
         if limited.read_to_end(&mut body).is_err() {
+            // Losing the ack mid-body has the same retry semantics as losing
+            // the whole response. An error status still stands on its own,
+            // especially a 429 telling the caller to back off.
+            if status == 200 {
+                bail!("hook batch transport failure: incomplete HTTP 200 response body");
+            }
             body.clear();
         }
         let body_over_limit = body.len() > MAX_ACK_BYTES;

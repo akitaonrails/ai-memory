@@ -155,6 +155,7 @@ diag-creating-data-root = creando la raíz de datos { $value0 }
 diag-creating-config-dir = creando el directorio de configuración { $value0 }
 diag-could-not-locate-for-claude-settings-json = no se pudo encontrar $HOME para ~/.claude/settings.json
 diag-could-not-resolve-current-dir-for-the = no se pudo resolver el directorio actual para la configuración de Claude Code con alcance de proyecto
+diag-refusing-to-replace-symlinked-claude-settings = no se puede reemplazar la configuración de Claude Code enlazada simbólicamente { $value0 }
 diag-could-not-locate-for-codex-hooks-json = no se pudo encontrar $HOME para ~/.codex/hooks.json
 diag-could-not-locate-for-commandcode-settings-json = no se pudo encontrar $HOME para ~/.commandcode/settings.json
 diag-could-not-locate-for-cursor-hooks-json = no se pudo encontrar $HOME para ~/.cursor/hooks.json

@@ -1011,6 +1011,8 @@ pub(crate) struct SearchView {
     pub reranker: String,
     /// More matches existed than `max_results`; the list is cut.
     pub truncated: bool,
+    /// Explicit limit to preserve on form submission, after clamping.
+    pub requested_limit: Option<usize>,
     /// Most rows the page renders.
     pub max_results: usize,
     /// The same query across every project.
