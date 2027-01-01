@@ -3029,6 +3029,13 @@ The Pi and OMP extensions use distinct filenames (`ai-memory-pi.ts` and
 `ai-memory-omp.ts`) so installing one never overwrites the other. They are
 not interchangeable: only Pi's bridges MCP tools.
 
+T3 Code runs Pi on a copy of the thread to suggest the next prompt. When T3
+sets `T3_PI_CACHE_SESSION_ID` to the live session ID, the extension stays
+inactive in that copy. The prediction creates no session and leaves pending
+handoffs for the live conversation. If T3 omits the ID, the extension treats
+the copy as a regular Pi session. After upgrading, regenerate the extension
+with `ai-memory install-hooks --agent pi --apply` and reload Pi.
+
 If ai-memory tools are missing, check the extension's startup warning. Discovery
 runs when the extension loads; a failed `initialize` or `tools/list` request does
 not stop lifecycle capture, but leaves the tools unavailable. Start or restore

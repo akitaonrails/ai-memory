@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the Pi extension recording T3 Code's next-prompt suggestions as real
+  sessions. The extension now skips copies marked with
+  `T3_PI_CACHE_SESSION_ID`. (#3534)
+
 ## [3.8.6] - 2027-01-01
 
 ### Fixed

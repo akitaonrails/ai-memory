@@ -7584,8 +7584,16 @@ fn build_pi_extension_with_options(
     } else {
         String::new()
     };
+    // T3 sets this only on its next-prompt copy when the live session ID is known.
+    // https://github.com/pingdotgg/t3code/blob/b9620777b0d64ee4356945b5de560090d39aaff3/packages/provider-pi/src/server/adapter.ts#L3658-L3674
     let export_injection = format!(
-        "{}\n{}{}\nexport default function AiMemoryExtension(pi: any): void {{\n  const mcpDiscovery = bootstrapMcpBridge(pi);\n  let mcpStartupGate: Promise<void> | undefined;",
+        r#"{}
+{}{}
+export default function AiMemoryExtension(pi: any): void {{
+  // A T3 prediction must not open a session or claim the next handoff.
+  if (process.env.T3_PI_CACHE_SESSION_ID?.trim()) return;
+  const mcpDiscovery = bootstrapMcpBridge(pi);
+  let mcpStartupGate: Promise<void> | undefined;"#,
         pi_session_usage_source(),
         pi_mcp_bridge_source(tool_options),
         capture_source,
@@ -18849,6 +18857,46 @@ process.stdout.write(JSON.stringify({
                     .as_bytes(),
             )
             .unwrap()
+        }
+
+        #[test]
+        fn pi_skips_t3_prompt_suggestion_copies() {
+            if !node_strips_types() {
+                return;
+            }
+            const HARNESS: &str = r#"
+import extension from "./ext.template.ts";
+let requests = 0;
+globalThis.fetch = async () => {
+  requests++;
+  return new Response(null, { status: 503 });
+};
+const registrations = [];
+for (const id of ["live-session", "  ", undefined]) {
+  if (id === undefined) delete process.env.T3_PI_CACHE_SESSION_ID;
+  else process.env.T3_PI_CACHE_SESSION_ID = id;
+  const hooks: string[] = [];
+  extension({ on: (name: string) => hooks.push(name) });
+  registrations.push([hooks.length > 0, requests]);
+}
+console.log(JSON.stringify(registrations));
+"#;
+            for capture_assistant in [false, true] {
+                let tmp = TempDir::new().unwrap();
+                let extension = build_pi_extension(
+                    PLACEHOLDER_SERVER,
+                    None,
+                    None,
+                    "denylist",
+                    capture_assistant,
+                    PiToolExposure::Direct,
+                    None,
+                );
+                assert_eq!(
+                    run_harness(&tmp, extension, HARNESS, tmp.path()),
+                    serde_json::json!([[false, 0], [true, 1], [true, 2]])
+                );
+            }
         }
 
         #[test]
