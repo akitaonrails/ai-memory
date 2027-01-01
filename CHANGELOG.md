@@ -19,6 +19,10 @@ version in [`docs/changelog/`](docs/changelog/):
   quoted as phrases instead of the group falling back to a plain OR of
   the words. (#3303)
 
+- Fixed `workstream-search` dropping words such as `title:` inside quoted
+  phrases. Searching for `"title: release notes"` used to match events
+  containing only `release notes`. (#3446)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.

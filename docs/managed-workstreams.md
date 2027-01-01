@@ -898,8 +898,13 @@ searchable from inside a managed agent process:
 ```bash
 ai-memory workstream-search "scope resolver decision"
 ai-memory workstream-search --limit 50 --json "failed migration"
+ai-memory workstream-search '"title: release notes"'
 ai-memory workstream-search --before-sequence 42 --limit 20
 ```
+
+The ledger searches event content. It ignores a leading `title:`, `body:` or
+`content:` filter. Inside a double-quoted phrase these words are part of
+the search, so the third example also requires the word `title`.
 
 `AI_MEMORY_WORKSTREAM_ID` supplies the id automatically inside the child. From
 another shell, pass `--workstream-id <uuid>` explicitly. Pass
