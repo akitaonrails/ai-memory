@@ -250,7 +250,11 @@ Safety rules:
 - **The server's version wins after an import.** If the server stores
   something other than the file (the sanitizer redacting a secret), the file
   is rewritten with the server's rendering, unless it was edited after the
-  plan read it.
+  plan read it. If another writer replaces the imported version before the
+  readback, sync reports the race and exits nonzero after syncing the
+  other pages. It keeps the local file and the acknowledged version ID
+  so the next sync can pick up the newer server edit without repeating
+  the import.
 - **Deletes are opt-in.** Without `--propagate-deletes` a delete is only
   reported, and the page keeps its state entry so the next run reports it
   again. With it, a side is deleted only if it is unchanged since the last
