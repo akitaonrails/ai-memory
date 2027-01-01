@@ -5584,6 +5584,19 @@ async fn observation_stream_never_crosses_a_project_or_workspace() {
     session_page(&store, ws, foreign, sid, "foreign copy").await;
     session_page(&store, other_ws, twin, sid, "twin copy").await;
 
+    // The same bounds apply to raw hits, even when there is no session page.
+    for (workspace, project, expected) in [(ws, home, 1), (ws, foreign, 0), (other_ws, twin, 0)] {
+        let raw = store
+            .reader
+            .search_observations_for_project(workspace, project, "lynx".into(), 5)
+            .await
+            .unwrap();
+        assert_eq!(raw.len(), expected);
+        if let Some(hit) = raw.first() {
+            assert_eq!(hit.id, evidence);
+        }
+    }
+
     // Home's observation must not vote for a page outside home...
     assert!(
         search(&store, ws, home, "lynx").await.is_empty(),

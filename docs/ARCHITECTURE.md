@@ -257,7 +257,11 @@ from hook paths.
    the hit shows the page's own snippet. If
    compiled wiki pages miss entirely in default, explicit project, or explicit
    `scopes` mode, bounded raw observation FTS returns fallback `raw_hits`, from
-   sessions the caller may read under that same rule. Hits only the vector
+   sessions the caller may read under that same rule. The primary and CJK
+   indexes search between the project's first and last observation rowids
+   in one read snapshot. Other projects can write inside that range, so
+   both queries still check workspace, project and session owner.
+   Hits only the vector
    streams (or graph neighbours of theirs) found count as a miss here: those
    streams have no similarity floor and answer every query once a page has an
    embedding;
