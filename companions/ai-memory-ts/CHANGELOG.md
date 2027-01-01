@@ -104,6 +104,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Kept the refreshed `capabilities()` result cached when an earlier probe
   finishes after the refresh.
 
+- Fixed pending calls receiving an error from a superseded `initialize` or
+  `tools/list` request after a refresh. They now use the current session.
+
 - Waited for the active MCP handshake during a capability refresh so a
   superseded response cannot send a call without a stateful session ID. (#2047)
 

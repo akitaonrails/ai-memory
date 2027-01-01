@@ -471,6 +471,61 @@ describe("stateful sessions", () => {
     assert.ok(methods.every(({ session }) => session === "live"));
   });
 
+  for (const [held, failure] of [
+    ["initialize", "HTTP 503"],
+    ["initialize", "timeout"],
+    ["tools/list", "HTTP 503"],
+    ["tools/call", "HTTP 503"],
+  ] as const) {
+    it(`uses the refreshed session only for unsent calls after ${held} fails with ${failure}`, async () => {
+      const server = new FakeServer();
+      server.sessionId = "old";
+      server.tools.set("memory_status", () => payloads.status);
+      let release!: () => void;
+      let started!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const waiting = new Promise<void>((resolve) => { started = resolve; });
+      const sent: string[] = [];
+      const memory = client(server, {
+        fetch: async (url: string, init: RequestInit) => {
+          if (init.method === "GET") return server.fetch(url, init);
+          const { method } = JSON.parse(init.body as string) as { method: string };
+          const session = new Headers(init.headers).get("mcp-session-id");
+          if (method === "tools/call") sent.push(session ?? "-");
+          if (method === held && server.sessionId === "old") {
+            started();
+            await gate;
+            if (failure === "timeout") throw new TimeoutError("old handshake timed out", false);
+            return json({ error: "session expired" }, 503);
+          }
+          return server.fetch(url, init);
+        },
+      });
+      const pending = memory.status();
+      await waiting;
+      const raw = held === "initialize" ? memory.callTool("memory_status", SCOPE) : undefined;
+      const timedOut = failure === "timeout"
+        ? assert.rejects(memory.callTool("memory_status", SCOPE, { timeoutMs: 1 }), TimeoutError)
+        : undefined;
+      server.sessionId = "live";
+      await memory.capabilities({ refresh: true });
+      await timedOut;
+      release();
+
+      if (held === "tools/call") {
+        await assert.rejects(pending, HttpError);
+        assert.deepEqual(sent, ["old"]);
+      } else {
+        await Promise.all([pending, raw]);
+        assert.deepEqual(sent, raw === undefined ? ["live"] : ["live", "live"]);
+        const listings = server.requests.filter(
+          (r) => (r.body as { method?: string } | undefined)?.method === "tools/list",
+        );
+        assert.equal(listings.length, 1, "reuse the refreshed tool list");
+      }
+    });
+  }
+
   it("raw and wrapped calls share one handshake and refresh opens a new session", async () => {
     const server = new FakeServer();
     server.sessionId = "session-raw";
