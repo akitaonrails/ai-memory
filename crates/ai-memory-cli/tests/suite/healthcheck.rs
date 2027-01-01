@@ -298,6 +298,25 @@ async fn non_success_and_unreachable_exit_nonzero() {
     assert!(!output.status.success(), "non-2xx must fail the probe");
     failing.abort();
 
+    // The failure names the URL probed, base path included (#3335).
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let prefixed_bind = listener.local_addr().unwrap().to_string();
+    let app = Router::new().route(
+        "/wiki/healthz",
+        get(|| async { (StatusCode::SERVICE_UNAVAILABLE, "down") }),
+    );
+    let prefixed = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let output = healthcheck(&prefixed_bind, &[], &[("AI_MEMORY_BASE_PATH", "/wiki")]).await;
+    prefixed.abort();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "GET http://{prefixed_bind}/wiki/healthz returned 503"
+        )),
+        "{stderr}"
+    );
+
     let output = healthcheck(
         &format!("127.0.0.1:{}", free_port()),
         &["--timeout-ms", "200"],
@@ -334,7 +353,8 @@ async fn hanging_server() -> (
 fn assert_actual_timeout(output: &Output, request_started: &Mutex<Option<Instant>>) {
     assert!(!output.status.success(), "a timed-out probe must fail");
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("healthcheck timed out"),
+        String::from_utf8_lossy(&output.stderr)
+            .contains("healthcheck timed out waiting for http://"),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );

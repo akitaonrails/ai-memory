@@ -260,16 +260,21 @@ fn compare(
     let fts_cutoffs = fts
         .map(|report| measured_cutoffs(report, "FTS"))
         .transpose()?;
-    let by_id = |report: &SavedReport| -> BTreeMap<String, usize> {
-        report
-            .per_question
-            .iter()
-            .enumerate()
-            .map(|(index, question)| (question.question_id.clone(), index))
-            .collect()
+    let by_id = |report: &SavedReport, side: &str| -> Result<BTreeMap<String, usize>> {
+        let mut ids = BTreeMap::new();
+        for (index, question) in report.per_question.iter().enumerate() {
+            if ids.insert(question.question_id.clone(), index).is_some() {
+                bail!(
+                    "{side} contains duplicate question ID {}",
+                    question.question_id
+                );
+            }
+        }
+        Ok(ids)
     };
-    let (base_ids, cand_ids) = (by_id(baseline), by_id(candidate));
-    let fts_ids = fts.map(by_id);
+    let base_ids = by_id(baseline, "baseline")?;
+    let cand_ids = by_id(candidate, "candidate")?;
+    let fts_ids = fts.map(|report| by_id(report, "FTS")).transpose()?;
     let mut ks: Vec<usize> = baseline_cutoffs
         .iter()
         .chain(&candidate_cutoffs)
@@ -732,6 +737,25 @@ mod tests {
             candidate: write("candidate.json", candidate),
             fts: fts.map(|questions| write("fts.json", questions)),
         })
+    }
+
+    #[test]
+    fn duplicate_ids_are_refused_in_each_report_before_pairing() {
+        let q = question("shared", "user", Some(1));
+        let missed = question("shared", "user", None);
+        for (index, side) in ["baseline", "candidate", "FTS"].iter().enumerate() {
+            let mut runs = [vec![q.clone()], vec![q.clone()], vec![q.clone()]];
+            runs[index].push(missed.clone());
+            let [baseline, candidate, fts] = runs;
+            let error = compare_files(baseline, candidate, Some(fts))
+                .expect_err("each question ID must identify one row per report");
+            let message = error.to_string();
+            assert!(message.contains(side), "{message}");
+            assert!(
+                message.contains("duplicate question ID shared"),
+                "{message}"
+            );
+        }
     }
 
     #[test]

@@ -183,6 +183,18 @@ def test_briefing_reads_the_folder_project_when_the_server_ignores_the_remote(
         provider.shutdown()
 
 
+def test_briefing_reads_a_project_named_with_a_vowel_sign(server, client, tmp_path, monkeypatch):
+    # #3340: the server keeps U+093E in the name; the plugin must read it there.
+    repo = checkout(tmp_path / "notes", "git@lab.test:org/\u092d\u093e\u0930\u0924.git")
+    provider, _ = start_session(server, monkeypatch, repo)
+    try:
+        eventually(lambda: names(client), lambda found: "org-\u092d\u093e\u0930\u0924" in found)
+        assert provider._client.project == "org-\u092d\u093e\u0930\u0924"
+        eventually(provider._client.briefing, lambda b: b.get("counts", {}).get("sessions") == 1)
+    finally:
+        provider.shutdown()
+
+
 def test_the_server_renames_an_old_folder_project_in_place(server, client, tmp_path, monkeypatch):
     repo = checkout(tmp_path / "inplace", "git@github.com:acme/inplace.git")
     old_build_session(server, repo, "inplace")
@@ -196,6 +208,7 @@ def test_the_server_renames_an_old_folder_project_in_place(server, client, tmp_p
     )
     assert counts["observations"] >= 3
     provider.shutdown()
+    assert notices == []
 
 
 @pytest.mark.parametrize("workspace", ["default", "team", "occupied"])
@@ -280,7 +293,15 @@ def native_scope(directory, home):
     ],
 )
 @pytest.mark.parametrize(
-    "remote", [None, "git@github.com:Acme/API.git", "/srv/git/api.git", "gh:acme/api"]
+    "remote",
+    [
+        None,
+        "git@github.com:Acme/API.git",
+        "/srv/git/api.git",
+        "gh:acme/api",
+        # A vowel sign Rust keeps and str.isalnum drops (#3340).
+        "git@lab.test:org/\u092d\u093e\u0930\u0924.git",
+    ],
 )
 def test_the_plugin_routes_like_the_native_hook(isolated_environment, marker, remote):
     home = isolated_environment

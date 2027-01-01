@@ -104,7 +104,12 @@ All local bookkeeping lives in one state file,
 `.ai-memory-wikisync/state.json` (mode 0600, atomically replaced after
 each successful write batch): per page, the SHA-256 of the bytes last
 written plus the server `ETag` and version id observed at that write.
-Nothing else is stored: no tokens and no server credentials.
+If the server accepts an import but reading it back fails, sync also
+records the hash of the expected export. Before applying another edit or
+propagating a deletion, it checks both the version ID and the exported
+bytes. A conflict leaves both copies intact for review. Older pending
+entries use the submitted file hash, so a formatting difference alone
+may require review. The state holds no page content or credentials.
 
 Mutating `export --apply` and `sync --apply` runs take an exclusive OS lock
 for the destination before loading this state and hold it through planning,
@@ -208,6 +213,11 @@ Safety rules:
   Sync also refuses an import that would replace an explicit OKF `type`
   with the path family's default, such as changing a `Terminology` page
   under `notes/` to `Note`. These pages still export.
+- **Wiki edits can precede indexing.** After a successful export or
+  readback, sync compares the server content with the saved copy even
+  when the index still reports the old page ID. If the wiki file changed,
+  an edit in Git or a deletion with `--propagate-deletes` conflicts with
+  that edit.
 - **Every write is conditional.** Each import carries the page version the
   plan classified (`expected_page_id`), or `create_only` for a new page, and
   each delete carries the version too. An edited repository file triggers a

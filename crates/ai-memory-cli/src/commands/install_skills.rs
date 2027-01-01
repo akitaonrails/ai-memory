@@ -1092,6 +1092,128 @@ mod tests {
         }
     }
 
+    /// Backup and restore keep a third skill-root list. Hermes and WorkBuddy
+    /// skills were installed but never archived (#3334). Every root
+    /// `install-skills` writes on this platform, with and without relocated
+    /// homes, must be archived by `backup-agents`, pass the restore
+    /// allowlist, and restore to the path it came from.
+    #[test]
+    fn every_install_skill_root_round_trips_through_backup_and_restore() {
+        use ai_memory_core::agent_backup::AgentBackupEntry;
+        use clap::ValueEnum;
+
+        use crate::cli::{AgentBackupScope, BackupAgentsArgs};
+        use crate::commands::restore_agents::{
+            AgentHomes, resolve_target, validate_target_relative,
+        };
+        use crate::config::RuntimeEnv;
+
+        for relocated in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let cwd = tmp.path().join("repo");
+            let home = tmp.path().join("home");
+            let appdata = tmp.path().join("appdata");
+            let mut pairs = vec![("APPDATA", appdata.display().to_string())];
+            if relocated {
+                for (var, name) in [
+                    ("CLAUDE_CONFIG_DIR", "claude"),
+                    ("COPILOT_HOME", "copilot"),
+                    ("GROK_HOME", "grok"),
+                    ("HERMES_HOME", "hermes"),
+                    ("JUNIE_HOME", "junie"),
+                ] {
+                    pairs.push((
+                        var,
+                        tmp.path().join("custom").join(name).display().to_string(),
+                    ));
+                }
+            }
+            let pairs: Vec<(&str, &str)> = pairs
+                .iter()
+                .map(|(var, value)| (*var, value.as_str()))
+                .collect();
+            let env = RuntimeEnv::with_process_env_for_tests(&pairs);
+            let env_dir = |var: &str| env.var_os(var).map(PathBuf::from);
+            let claude_config_dir = env_dir("CLAUDE_CONFIG_DIR");
+
+            let mut installed = Vec::new();
+            for &agent in InstallSkillsAgent::value_variants() {
+                // Mirrors `resolve_target_roots_from_env`, with the homes
+                // rooted in the temp dir instead of the process home.
+                let agent_home = match agent {
+                    InstallSkillsAgent::Grok => env_dir("GROK_HOME"),
+                    InstallSkillsAgent::CopilotCli => env_dir("COPILOT_HOME"),
+                    InstallSkillsAgent::Junie => env_dir("JUNIE_HOME"),
+                    InstallSkillsAgent::Hermes => {
+                        crate::commands::path_util::hermes_home(&env, Some(&home))
+                    }
+                    InstallSkillsAgent::ClaudeCode
+                    | InstallSkillsAgent::Agents
+                    | InstallSkillsAgent::Devin
+                    | InstallSkillsAgent::Antigravity
+                    | InstallSkillsAgent::WorkBuddy
+                    | InstallSkillsAgent::Both => None,
+                };
+                for &scope in InstallSkillsScope::value_variants() {
+                    let roots = resolve_target_roots_for_platform(
+                        &args(scope, agent),
+                        &cwd,
+                        Some(&home),
+                        Some(&appdata),
+                        agent_home.as_deref(),
+                        claude_config_dir.as_deref(),
+                        SkillHostPlatform::current(),
+                    )
+                    .unwrap();
+                    for root in roots {
+                        let file = root.path.join("contract-skill").join("SKILL.md");
+                        fs::create_dir_all(file.parent().unwrap()).unwrap();
+                        fs::write(&file, "# Contract").unwrap();
+                        installed
+                            .push((format!("{agent:?} {scope:?} relocated={relocated}"), file));
+                    }
+                }
+            }
+
+            let backup_args = BackupAgentsArgs {
+                to: tmp.path().join("agents.tar.gz"),
+                agents: None,
+                scope: AgentBackupScope::Both,
+                include_secrets: false,
+                dry_run: true,
+            };
+            let assets =
+                crate::commands::backup_agents::discover_assets(&home, &cwd, &backup_args, &env)
+                    .unwrap();
+            let homes = AgentHomes::from_env(&env, &home);
+            for (label, file) in &installed {
+                let asset = assets
+                    .iter()
+                    .find(|asset| &asset.source_path == file)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{label}: {} is not archived by backup-agents",
+                            file.display()
+                        )
+                    });
+                validate_target_relative(asset.scope, &asset.target_relative)
+                    .unwrap_or_else(|error| panic!("{label}: restore refuses it: {error:#}"));
+                let entry = AgentBackupEntry {
+                    agent: asset.agent,
+                    asset_kind: asset.kind,
+                    scope: asset.scope,
+                    archive_path: asset.archive_path.clone(),
+                    target_relative: asset.target_relative.clone(),
+                    sanitized: false,
+                    sha256: None,
+                    mode: None,
+                };
+                let (_, target) = resolve_target(&entry, &home, &cwd, homes.overrides()).unwrap();
+                assert_eq!(&target, file, "{label}: restored somewhere else");
+            }
+        }
+    }
+
     #[test]
     fn explicit_target_dir_overrides_scope_and_agent_roots() {
         let cwd = Path::new("/repo");

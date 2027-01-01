@@ -25,6 +25,7 @@
 //! Databricks, Shopify and Atlassian tokens, Google ya29.…/GOCSPX-…,
 //! webhook signing secrets and Slack/Discord webhook URLs, age identities,
 //! presigned-URL signatures, `curl -u user:pass`, `--password VALUE`,
+//! `.netrc` passwords, npm's `_auth` and Docker's `"auth"`,
 //! dotless base64 JSON tokens (Cloudflare tunnel tokens), Rails' and
 //! Phoenix's `secret_key_base`, and anything
 //! matching the generic `*_(KEY|KEY_ID|TOKEN|SECRET|PASSWORD|CREDENTIAL|
@@ -88,6 +89,33 @@ pub const OBSERVATION_BODY_MAX_BYTES: usize = 16 * 1024;
 /// does not leave `[31m` behind as text.
 const ESCAPE_SEQUENCES: &str =
     r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]";
+
+/// How [`Sanitizer::strip_controls`] treats a terminal escape sequence. The
+/// stored text drops each one whole; [`Sanitizer::scrub`] also matches two
+/// other views, because an escape's last byte can be the first character of
+/// a credential glued after it (`\x1bPASSWORD=…`, `\x1b[AKIA…`, #3346).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EscapeMode {
+    /// Drop the whole sequence (the stored text).
+    Whole,
+    /// Drop only its control characters, keeping the rest as text.
+    ControlsOnly,
+    /// Drop the sequence but keep a CSI or two-character escape's final byte.
+    KeepFinal,
+}
+
+/// The final byte [`EscapeMode::KeepFinal`] keeps from an escape sequence:
+/// the last character of a CSI or two-character escape that is not itself a
+/// control character. An OSC title's terminator is never one.
+fn keep_final_byte(sequence: &str) -> Option<char> {
+    if sequence.starts_with("\x1b]") {
+        return None;
+    }
+    sequence
+        .chars()
+        .next_back()
+        .filter(|c| !is_stripped_control(*c))
+}
 
 /// C0 and C1 controls except tab, newline and carriage return, DEL, and the
 /// bidi overrides that let stored text render as something else.
@@ -229,6 +257,24 @@ impl Shadow {
             _ => from,
         };
         (from, to)
+    }
+
+    /// Map sorted control-strip boundary offsets in `text` onto their
+    /// corresponding UTF-8 char boundaries in `self.text`. Every byte of a
+    /// multi-byte character shares one `origin` value, so `partition_point`
+    /// always lands on a valid char boundary.
+    fn map_boundaries(&self, boundaries: &[usize]) -> Vec<usize> {
+        if boundaries.is_empty() {
+            return Vec::new();
+        }
+        let mut mapped = Vec::with_capacity(boundaries.len());
+        for &b in boundaries {
+            let sb = self.origin.partition_point(|&orig| orig < b);
+            if sb > 0 && sb < self.text.len() && mapped.last() != Some(&sb) {
+                mapped.push(sb);
+            }
+        }
+        mapped
     }
 }
 
@@ -450,7 +496,59 @@ fn whole_escapes(text: &str, (mut start, mut end): (usize, usize)) -> (usize, us
 /// `text` with each labeled span replaced by `[REDACTED:<label>]`. Overlapping
 /// spans (`next.start < cur.end`) are merged into one, keeping the label of
 /// the span with the lowest `pattern_index` in the merged group.
-fn redact_labeled_spans(text: &str, spans: Vec<(usize, usize, usize, &'static str)>) -> String {
+///
+/// Any tracked control-strip `boundaries` outside redacted spans are remapped
+/// to their new byte offsets in the returned string; positions inside or right
+/// against a `[REDACTED:…]` marker are dropped because `[` and `]` already act
+/// as non-word boundaries.
+/// Which bytes of a scrub's starting text each rewrite redacted, and with
+/// which label: lets [`Sanitizer::scrub`] carry the redactions of one view of
+/// the input onto another.
+struct RedactionTracker {
+    /// For each byte of the current text, its offset in the starting text, or
+    /// [`RedactionTracker::MARKER`] for a byte of a redaction marker.
+    origin: Vec<usize>,
+    /// For each byte of the starting text, the label that redacted it.
+    label: Vec<Option<&'static str>>,
+}
+
+impl RedactionTracker {
+    const MARKER: usize = usize::MAX;
+
+    fn new(len: usize) -> Self {
+        Self {
+            origin: (0..len).collect(),
+            label: vec![None; len],
+        }
+    }
+
+    /// Follow a rewrite that replaced each merged `(start, end, marker_len,
+    /// label)` span of the current text.
+    fn rewrite(&mut self, merged: &[(usize, usize, usize, &'static str)]) {
+        let mut next = Vec::with_capacity(self.origin.len());
+        let mut copied = 0;
+        for &(start, end, marker_len, label) in merged {
+            next.extend_from_slice(&self.origin[copied..start]);
+            for &at in &self.origin[start..end] {
+                if let Some(slot) = self.label.get_mut(at) {
+                    slot.get_or_insert(label);
+                }
+            }
+            next.extend(std::iter::repeat_n(Self::MARKER, marker_len));
+            copied = end;
+        }
+        next.extend_from_slice(&self.origin[copied..]);
+        self.origin = next;
+    }
+}
+
+fn redact_labeled_spans(
+    text: &str,
+    spans: Vec<(usize, usize, usize, &'static str)>,
+    boundaries: &mut Vec<usize>,
+    tracker: Option<&mut RedactionTracker>,
+) -> String {
+    let mut merged = Vec::new();
     let mut spans: Vec<_> = spans
         .into_iter()
         .map(|(start, end, pattern_index, label)| {
@@ -460,6 +558,12 @@ fn redact_labeled_spans(text: &str, spans: Vec<(usize, usize, usize, &'static st
         .collect();
     spans.sort_unstable_by_key(|&(start, end, pattern_index, _)| (start, end, pattern_index));
     let mut out = String::with_capacity(text.len());
+    let mut next_boundaries = if boundaries.is_empty() {
+        Vec::new()
+    } else {
+        Vec::with_capacity(boundaries.len())
+    };
+    let mut b_idx = 0;
     let mut copied = 0;
     let mut spans = spans.into_iter().peekable();
     while let Some((start, mut end, mut best_idx, mut label)) = spans.next() {
@@ -475,14 +579,349 @@ fn redact_labeled_spans(text: &str, spans: Vec<(usize, usize, usize, &'static st
             spans.next();
         }
         debug!(label, "sanitize: redacted match");
+        while b_idx < boundaries.len() && boundaries[b_idx] < start {
+            let b = boundaries[b_idx];
+            if b > copied {
+                next_boundaries.push(out.len() + (b - copied));
+            }
+            b_idx += 1;
+        }
+        while b_idx < boundaries.len() && boundaries[b_idx] <= end {
+            b_idx += 1;
+        }
+        out.push_str(&text[copied..start]);
+        let marker_start = out.len();
+        out.push_str("[REDACTED:");
+        out.push_str(label);
+        out.push(']');
+        merged.push((start, end, out.len() - marker_start, label));
+        copied = end;
+    }
+    while b_idx < boundaries.len() {
+        let b = boundaries[b_idx];
+        if b > copied && b < text.len() {
+            next_boundaries.push(out.len() + (b - copied));
+        }
+        b_idx += 1;
+    }
+    out.push_str(&text[copied..]);
+    if !boundaries.is_empty() {
+        *boundaries = next_boundaries;
+    }
+    if let Some(tracker) = tracker {
+        tracker.rewrite(&merged);
+    }
+    out
+}
+
+/// Replace each run of `text` bytes that `missed` labels (one entry per byte)
+/// with a `[REDACTED:<label>]` marker named by the run's first label.
+fn redact_missed_bytes(text: &str, missed: &[Option<&'static str>]) -> String {
+    if missed.iter().all(Option::is_none) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut at = 0;
+    while at < text.len() {
+        let Some(label) = missed.get(at).copied().flatten() else {
+            at += 1;
+            continue;
+        };
+        let mut end = at;
+        while end < text.len() && missed.get(end).copied().flatten().is_some() {
+            end += 1;
+        }
+        // Redacted bytes come in whole characters; widen defensively anyway.
+        let start = text.floor_char_boundary(at);
+        let end = text.ceil_char_boundary(end);
         out.push_str(&text[copied..start]);
         out.push_str("[REDACTED:");
         out.push_str(label);
         out.push(']');
         copied = end;
+        at = end;
     }
     out.push_str(&text[copied..]);
     out
+}
+
+/// Whether `c` could glue with an adjacent token character and suppress a
+/// `\b`, `[^A-Za-z]` or `[^A-Za-z0-9_-]` rule anchor once a stripped control
+/// character between them is removed.
+fn is_boundary_gluing_char(c: char) -> bool {
+    c.is_alphanumeric()
+        || matches!(c, '_' | '-')
+        || (!c.is_ascii() && !c.is_whitespace() && !is_default_ignorable(c))
+}
+
+/// Whether removing a character at `pos` in `text` glued two boundary-sensitive
+/// characters together: word/token characters on both sides, a quote before a
+/// token character (which can hide a quoted `password` closing delimiter), or
+/// a JSON escape (`\uXXXX`) after a token character.
+fn glues_boundary(text: &str, pos: usize) -> bool {
+    let Some(prev) = text[..pos].chars().next_back() else {
+        return false;
+    };
+    let Some(next) = text[pos..].chars().next() else {
+        return false;
+    };
+    (is_boundary_gluing_char(prev) || matches!(prev, '"' | '\''))
+        && (is_boundary_gluing_char(next) || next == '\\')
+}
+
+/// Byte offset immediately after the character starting at `at`, or `s.len()`.
+fn next_char_boundary(s: &str, at: usize) -> usize {
+    s[at..]
+        .chars()
+        .next()
+        .map_or(s.len(), |c| at + c.len_utf8())
+}
+
+/// Byte offset of the character immediately preceding `at`, or `0`.
+fn prev_char_boundary(s: &str, at: usize) -> usize {
+    s[..at].chars().next_back().map_or(0, |c| at - c.len_utf8())
+}
+
+/// How a stripped control character or ANSI escape can break a pattern's
+/// anchors, guiding O(N) boundary-slice matching without injecting synthetic
+/// characters into the text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoundaryMode {
+    /// Unanchored or punctuation-anchored: stripping cannot block matching.
+    None,
+    /// Left-anchored rule with a literal/fixed prefix (`sk-`, `hf_`, `SG.`,
+    /// `hvs.`, `dapi`, `curl`, `--password`, bare `token`, `secret_key_base`,
+    /// `.netrc`'s `machine`, npm's `_auth`, or operator `extra_patterns`).
+    LeftAnchored,
+    /// Case-insensitive `\b[A-Za-z0-9_-]*…` rule (`auth_header`) that only
+    /// loses `\b` when a non-ASCII word character sits right before the ASCII
+    /// identifier run.
+    AsciiRunStart,
+    /// Case-insensitive `\b[A-Z][A-Z0-9_]*_…` rule (generic `env_secret`) that
+    /// loses `\b` whenever a digit, `_` or non-ASCII word character sits
+    /// directly before the key name.
+    AlphaEnvKey,
+    /// Case-sensitive `\b[A-Z][A-Z0-9_]*_…` or `\bSECRET` rule (`*_KEY_ID`,
+    /// `*_PASS`/`*_PWD`, `SECRET`) that loses `\b` after a glued prefix word.
+    UppercaseEnvKey,
+    /// Bounded token with both leading and trailing `\b` (`aws_key`,
+    /// `telegram_token`).
+    WordBounded,
+    /// Quoted `password` rule whose closing delimiter check can be broken by a
+    /// word glued immediately after the closing quote.
+    RightQuoteDelimited,
+    /// Truncated `private_key` block whose right boundary expects line end or
+    /// punctuation.
+    RightLineEnd,
+    /// Operator `extra_patterns` entry split into its leading assertions and
+    /// an assertion-free remainder ([`SplitPattern`]), so one forward search
+    /// answers every boundary up to the next match.
+    SplitLead,
+}
+
+/// An operator pattern taken apart for the control-boundary pass: the leading
+/// look-around assertions (the only part a stripped control character can
+/// change, because they look at the character before the match) and the rest,
+/// which starts with no assertion and so matches at a position exactly when it
+/// matches the text from that position on.
+struct SplitPattern {
+    /// `\A(?:<leading assertions>)`, checked on the slice from a boundary.
+    /// `None` when the pattern starts with no assertion.
+    lead: Option<Regex>,
+    /// The remainder, searched unanchored from a boundary.
+    rest: Regex,
+    /// `\A(?:<remainder>)`, for a boundary inside a match `rest` already found.
+    rest_anchored: Regex,
+}
+
+/// Whether `hir` can evaluate a look-around assertion before it consumes a
+/// character, where the assertion would look at the character before the
+/// match. Conservative: `true` whenever unsure. Not
+/// `Properties::look_set_prefix_any`, which stops at the first child that can
+/// consume anything and so misses the `\b` in `x?\bkey`.
+fn may_assert_before_consuming(hir: &regex_syntax::hir::Hir) -> bool {
+    use regex_syntax::hir::HirKind;
+    match hir.kind() {
+        HirKind::Empty | HirKind::Literal(_) | HirKind::Class(_) => false,
+        HirKind::Look(_) => true,
+        HirKind::Repetition(rep) => may_assert_before_consuming(&rep.sub),
+        HirKind::Capture(cap) => may_assert_before_consuming(&cap.sub),
+        HirKind::Alternation(alts) => alts.iter().any(may_assert_before_consuming),
+        HirKind::Concat(parts) => {
+            for part in parts {
+                if may_assert_before_consuming(part) {
+                    return true;
+                }
+                if part.properties().minimum_len().is_some_and(|len| len > 0) {
+                    return false;
+                }
+            }
+            false
+        }
+    }
+}
+
+/// Split an operator pattern for [`BoundaryMode::SplitLead`]. `None` keeps
+/// [`BoundaryMode::LeftAnchored`]: a pattern that does not parse, or whose
+/// assertions are not all at the very front (`(\bkey)`, `\ba|\bb`, `x?\bkey`).
+fn split_custom_pattern(raw_pattern: &str) -> Option<SplitPattern> {
+    use regex_syntax::hir::{Hir, HirKind};
+    let hir = regex_syntax::parse(raw_pattern).ok()?;
+    let (lead, rest): (Vec<Hir>, Hir) = if !may_assert_before_consuming(&hir) {
+        (Vec::new(), hir)
+    } else {
+        let HirKind::Concat(parts) = hir.kind() else {
+            return None;
+        };
+        let split = parts
+            .iter()
+            .position(|part| !matches!(part.kind(), HirKind::Look(_)))?;
+        let rest = Hir::concat(parts[split..].to_vec());
+        if may_assert_before_consuming(&rest) {
+            return None;
+        }
+        (parts[..split].to_vec(), rest)
+    };
+    let lead = if lead.is_empty() {
+        None
+    } else {
+        Some(Regex::new(&format!(r"\A(?:{})", Hir::concat(lead))).ok()?)
+    };
+    Some(SplitPattern {
+        lead,
+        rest: Regex::new(&rest.to_string()).ok()?,
+        rest_anchored: Regex::new(&format!(r"\A(?:{rest})")).ok()?,
+    })
+}
+
+fn classify_boundary_mode(raw_pattern: &str, label: &str, is_custom: bool) -> BoundaryMode {
+    if is_custom {
+        return BoundaryMode::LeftAnchored;
+    }
+    match label {
+        "private_key" if raw_pattern.contains("(?P<secret>") => BoundaryMode::RightLineEnd,
+        "aws_key" | "telegram_token" => BoundaryMode::WordBounded,
+        "api_key" | "stripe_key" | "huggingface_token" | "sendgrid_key" | "vault_token"
+        | "databricks_token" | "cli_password" => BoundaryMode::LeftAnchored,
+        "password" if raw_pattern.ends_with("|$)") => BoundaryMode::RightQuoteDelimited,
+        // `.netrc` and npm's `_auth=` start at a fixed word, and either can sit
+        // right after a stripped character that joins it to the word before.
+        "password" if raw_pattern.contains(r"\bmachine") => BoundaryMode::LeftAnchored,
+        "auth_header" if raw_pattern.contains("(?i:_auth)") => BoundaryMode::LeftAnchored,
+        "auth_header" if raw_pattern.contains("(?P<secret>token") => BoundaryMode::LeftAnchored,
+        "auth_header" => BoundaryMode::AsciiRunStart,
+        "env_secret" if raw_pattern.starts_with(r"(?i)\bsecret_key_base") => {
+            BoundaryMode::LeftAnchored
+        }
+        "env_secret" if raw_pattern.starts_with(r"(?i)\b[A-Z]") => BoundaryMode::AlphaEnvKey,
+        "env_secret" if raw_pattern.starts_with(r"\b") => BoundaryMode::UppercaseEnvKey,
+        _ => BoundaryMode::None,
+    }
+}
+
+/// Whether `slice` starts with the key/value delimiter accepted by `env_secret`
+/// and `auth_header` rules (optional quote/backslash, whitespace, `=>`, `=` or
+/// `:`).
+fn starts_with_key_delimiter(slice: &str) -> bool {
+    let bytes = slice.as_bytes();
+    let mut i = 0;
+    while matches!(bytes.get(i), Some(b'\\')) {
+        i += 1;
+    }
+    if matches!(bytes.get(i), Some(b'"' | b'\'')) {
+        i += 1;
+    }
+    while matches!(bytes.get(i), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+        i += 1;
+    }
+    matches!(bytes.get(i), Some(b'=' | b':'))
+}
+
+enum SliceMatch {
+    None,
+    Matched {
+        start: usize,
+        end: usize,
+        whole_end: usize,
+    },
+    Exempt {
+        whole_end: usize,
+    },
+}
+
+/// If `slice` begins with `6..=10` ASCII digits followed immediately by `:`,
+/// return the byte offset of `:`. Rejects non-Telegram digit runs in O(1).
+fn telegram_colon_offset(slice: &str) -> Option<usize> {
+    let bytes = slice.as_bytes();
+    let mut digits = 0;
+    while digits < 10 && bytes.get(digits).is_some_and(u8::is_ascii_digit) {
+        digits += 1;
+    }
+    ((6..=10).contains(&digits) && bytes.get(digits) == Some(&b':')).then_some(digits)
+}
+
+/// End of the current shell command starting at `from`, matching the command
+/// separators (`\r`, `\n`, `;`, `|`, `&&`, `&` before whitespace) of the
+/// `curl -u` rule.
+fn curl_command_end(view: &str, from: usize) -> usize {
+    let bytes = view.as_bytes();
+    let mut i = from;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' | b'\n' | b';' | b'|' => return i,
+            b'&' if bytes
+                .get(i + 1)
+                .is_none_or(|&next| next == b'&' || next.is_ascii_whitespace()) =>
+            {
+                return i;
+            }
+            _ => i += 1,
+        }
+    }
+    bytes.len()
+}
+
+/// Whether `view[..end]` ends with a single-line base64 body candidate
+/// (`\n` or `\\n`, optional horizontal whitespace, 16+ base64 chars, optional
+/// horizontal whitespace), matching the truncated `private_key` rule's body
+/// line requirement without rescanning non-PEM lines.
+fn ends_with_pem_body_line(view: &str, end: usize) -> bool {
+    let bytes = view.as_bytes();
+    let mut i = end;
+    while i > 0 && matches!(bytes[i - 1], b' ' | b'\t') {
+        i -= 1;
+    }
+    let b64_end = i;
+    while i > 0
+        && (bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'+' | b'/' | b'='))
+    {
+        i -= 1;
+    }
+    if b64_end - i < 16 {
+        return false;
+    }
+    while i > 0 && matches!(bytes[i - 1], b' ' | b'\t') {
+        i -= 1;
+    }
+    (i > 0 && bytes[i - 1] == b'\n') || (i >= 2 && &bytes[i - 2..i] == b"\\n")
+}
+
+/// Find the bounded slice start on the current line for a closing quote at
+/// `b - 1`: walks back to the preceding `quote` on the same line and includes
+/// up to 48 bytes before it for the `password`/`passphrase` key and separator.
+/// Guarantees O(N) total work even with thousands of quotes on one line.
+fn quoted_password_window_start(view: &str, line_start: usize, b: usize, quote: u8) -> usize {
+    const KEY_WINDOW: usize = 48;
+    let bytes = view.as_bytes();
+    let mut i = b.saturating_sub(1);
+    while i > line_start {
+        i -= 1;
+        if bytes[i] == quote {
+            return view.floor_char_boundary(i.saturating_sub(KEY_WINDOW).max(line_start));
+        }
+    }
+    line_start
 }
 
 /// Exclusive end index of Tier 1 (private key blocks) in [`BUILTIN_PATTERNS`].
@@ -496,6 +935,19 @@ const CREDENTIAL_TIER_END: usize = 42;
 /// The label of the rules that match a credential's filesystem location
 /// rather than a secret; [`Sanitizer::path_carries_credential`] skips them.
 const CREDENTIAL_PATH_LABEL: &str = "credential_path";
+
+/// The label of ai-memory's own key rule (`aim_`/`ams_`/`amk_`), the only
+/// unanchored rule that requires a token boundary in page paths so ordinary
+/// snake_case names such as `claim_handoff_…` or `teams_should_…` stay
+/// admitted.
+const AI_MEMORY_KEY_LABEL: &str = "ai_memory_key";
+
+/// Maximum byte overlap a lowercase word-slug match in Tier 2 can share with
+/// the prefix + left anchor of a following real credential (e.g. `ghp` before
+/// `_`, `-hvs` before `.`, `whsec` before `_`, `bedrock` before `-`). Strictly
+/// smaller than the shortest Tier-2 token match (15 bytes) so rewinding by at
+/// most this window guarantees linear progress.
+const SLUG_OVERLAP_BACKTRACK: usize = 12;
 
 /// Tier 2 rules whose match is a value someone chose (a password, a URL that
 /// embeds one) rather than an issued token, so lowercase words are no sign of
@@ -513,6 +965,65 @@ fn is_word_slug(matched: &str) -> bool {
     matched
         .chars()
         .all(|c| c.is_ascii_lowercase() || matches!(c, '-' | '_' | '.'))
+}
+
+/// The space between two `.netrc` tokens. An entry can span lines, and captured
+/// text puts a diff marker or a line number before each one.
+macro_rules! netrc_gap {
+    () => {
+        r"(?:\s|\n[ \t]*(?:[+-]|[0-9]+(?:\t|→|:))|\n(?:[+-]|[ \t]*[0-9]+(?:\t|→|:))?[ \t]*#[^\r\n]*)+"
+    };
+}
+
+macro_rules! netrc_word {
+    () => {
+        r#"[^\s"\\]+"#
+    };
+}
+
+/// `machine <host>`, where the host has a dot or a port, or is `localhost`.
+macro_rules! netrc_host {
+    () => {
+        concat!(
+            r"\bmachine",
+            netrc_gap!(),
+            r#"(?:localhost|[^\s"\\]*[.:][^\s"\\]*)"#
+        )
+    };
+}
+
+/// `login <user>`, with the optional `account <name>`.
+macro_rules! netrc_login {
+    () => {
+        concat!(
+            netrc_gap!(),
+            "login",
+            netrc_gap!(),
+            netrc_word!(),
+            "(?:",
+            netrc_gap!(),
+            "account",
+            netrc_gap!(),
+            netrc_word!(),
+            ")?"
+        )
+    };
+}
+
+/// A `.netrc` password. A quote or backslash inside it belongs to it, unless it
+/// ends a JSON string or is an escaped line break.
+macro_rules! netrc_password {
+    () => {
+        r#"(?:"(?:[^"\\\r\n]|\\.)+"|\\+"[^"\\\r\n]+\\+"|(?:[^\s"\\]|\\*"[A-Za-z0-9]|\\+[^nrt"\\\s])+)"#
+    };
+}
+
+/// The first three characters of a base64 group that holds ASCII text. A word
+/// such as `userOnly` decodes to other bytes.
+macro_rules! base64_ascii {
+    () => {
+        "[I-Za-f][A-HQ-Xg-nw-z0-3][ABEFIJMNQRUVYZcdghklopstwx014589]"
+    };
 }
 
 /// The value half of the `env_secret` rules.
@@ -702,11 +1213,10 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     //
     // The left anchor also accepts a percent-encoded byte (`?key=%20AKIA…`),
     // like the `sk-`/Stripe rules, so a key glued to an escape survives the
-    // strip. A letter removed from directly before the prefix (a stripped
-    // control character between two words) is still not matched: redacting
-    // `AKIA` mid-word is the irreversible uppercase-text destruction the floor
-    // above guards against, so that one case is left to the own-prefix rule's
-    // distinctive tail, which `AKIA` lacks.
+    // strip. When a stripped control character or ANSI escape sat before or
+    // after `AKIA`, boundary-slice matching preserves that separation while an
+    // ordinary adjacent letter (`FOOAKIA…`) stays unmatched so uppercase text
+    // is never destroyed.
     (
         r"(?:\b|%[0-9A-Fa-f]{2})(?P<secret>(?:AKIA|ASIA)[0-9A-Z]{16})\b",
         "aws_key",
@@ -969,6 +1479,82 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
         r#"(?i);[ \t]*(?:pwd|password)=(?P<secret>(?P<value>[^\s;"'\\][^;"'\\\r\n]*))"#,
         "password",
     ),
+    // <https://www.gnu.org/software/inetutils/manual/html_node/The-_002enetrc-file.html>
+    // A whole `.netrc` entry, on one line or several.
+    (
+        concat!(
+            netrc_host!(),
+            netrc_login!(),
+            netrc_gap!(),
+            "password",
+            netrc_gap!(),
+            "(?P<secret>(?P<value>",
+            netrc_password!(),
+            "))"
+        ),
+        "password",
+    ),
+    // The new password of an edited `.netrc` entry, after the removed line.
+    (
+        concat!(
+            netrc_host!(),
+            netrc_login!(),
+            netrc_gap!(),
+            "password",
+            r"[ \t]+[^\r\n]+\r?\n\+[ \t]*password[ \t]+",
+            "(?P<secret>(?P<value>",
+            netrc_password!(),
+            "))"
+        ),
+        "password",
+    ),
+    // A `.netrc` entry with a bare host name, no `login`, or `default`. Prose reads
+    // the same, so the password needs more than letters.
+    (
+        concat!(
+            "(?:",
+            netrc_host!(),
+            "(?:",
+            netrc_gap!(),
+            "account",
+            netrc_gap!(),
+            netrc_word!(),
+            ")?",
+            r"|\b(?:machine",
+            netrc_gap!(),
+            netrc_word!(),
+            "|default)",
+            netrc_login!(),
+            ")",
+            netrc_gap!(),
+            "password",
+            netrc_gap!(),
+            r#"(?P<secret>(?P<value>[A-Za-z.,;:!?()'`*-]*[^\sA-Za-z.,;:!?()'`*"\\-]"#,
+            netrc_password!(),
+            "?))"
+        ),
+        "password",
+    ),
+    // npm's `_auth=` and the `"auth"` of a Docker `config.json`: the base64 of
+    // `user:password`. The value has to hold an encoded `:` after an ASCII user
+    // name, one alternative for each place it can take in a group of four
+    // characters, so `"auth":"required"` and `_auth = userOptions` stay.
+    // <https://docs.npmjs.com/cli/v11/configuring-npm/npmrc#auth-related-configuration>
+    // <https://docs.docker.com/reference/cli/docker/login/>
+    (
+        concat!(
+            r#"(?:(?:^|[^A-Za-z0-9])(?i:_auth)(?:[ \t]*[=:][ \t]*|[ \t]+)(?:\\*"|')?|(?:\\*"|')_?auth(?:\\*"|')\s*(?:=>|:)\s*(?:\\*"|'))"#,
+            "(?P<secret>(?:",
+            base64_ascii!(),
+            "[A-Za-z0-9+/])*",
+            "(?:[I-Za-f][DTjz][o-r][A-Za-z0-9+/=]|[I-Za-f][A-HQ-Xg-nw-z0-3][AEIMQUYcgkosw048]6|",
+            base64_ascii!(),
+            r"[A-Za-z0-9+/]O[g-v][A-Za-z0-9+/][A-Za-z0-9+/=])",
+            r"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}(?:==)?|[A-Za-z0-9+/]{3}=?)?)",
+            r"(?:[^A-Za-z0-9+/=]|$)",
+        ),
+        "auth_header",
+    ),
     (
         r#"(?i)\b(?P<secret>[A-Za-z0-9_-]*(?:authentication|authorization|credentials?|password|passwd|apikey|accountkey|authtoken|[a-z0-9]*(?:api|auth|access|secret|security|private|session|refresh|client|consumer|subscription|app|bearer)-?(?:key|token|secret))(?:\\*"|')?\s*(?:=>|[=:])\s*\\*"(?:(?:basic|bearer|digest|token|apikey)\s+)?(?:[^\s"\\\[\]{}]+(?-i:\[REDACTED:[a-z_]+\])(?:[^\s"\\\[\]{}]|(?-i:\[REDACTED:[a-z_]+\]))*|(?-i:\[REDACTED:[a-z_]+\])+[^\s"\\\[\]{}](?:[^\s"\\\[\]{}]|(?-i:\[REDACTED:[a-z_]+\]))*|[^\s"\\\[\]{}]{8,}))\\*""#,
         "auth_header",
@@ -1117,11 +1703,34 @@ struct SanitizerInner {
     patterns: Vec<Pattern>,
     allowlist: Vec<String>,
     escapes: Regex,
-    /// Token-boundary variants of the rules without a `secret` group, built
-    /// on the first page-path check ([`Sanitizer::path_carries_credential`]),
-    /// so a sanitizer that never checks a path never compiles them.
-    path_patterns: Arc<OnceLock<Vec<Option<Regex>>>>,
+    /// Token-boundary variant of the `ai_memory_key` rule, built on the first
+    /// page-path check ([`Sanitizer::path_carries_credential`]) so a sanitizer
+    /// that never checks a path never compiles it.
+    ai_memory_key_path_pattern: Arc<OnceLock<Option<Regex>>>,
+    /// Start-anchored (`\A(?:…)`) variants of left-anchored patterns, built
+    /// lazily on the first input that actually drops a gluing control char so
+    /// clean inputs never compile them.
+    anchored_patterns: Arc<OnceLock<Vec<Option<Regex>>>>,
+    /// Case-insensitive variants of the uppercase-prefix key rules
+    /// ([`FOLDED_PREFIX_KEYS`]), built on the first page-path check.
+    folded_prefix_patterns: Arc<OnceLock<Vec<(&'static str, Regex)>>>,
 }
+
+/// Built-in key rules with a fixed uppercase prefix, by label and the prefix
+/// as it appears in the rule. A slugifier that lowercases a page title turns
+/// such a key into one these rules no longer match (`akia…`), so page paths
+/// are also checked against them case-insensitively, after a token boundary.
+/// Left out because, folded, they match ordinary lowercase words or hex: the
+/// short unanchored `AIza` and `EAA` (`enraizados…`, `…feaa0c…`) and the
+/// mostly lowercase `pypi-AgE` (`pypi-agent-…`).
+const FOLDED_PREFIX_KEYS: &[(&str, &str)] = &[
+    ("aws_key", "(?:AKIA|ASIA)"),
+    ("google_api_key", r"AQ\.Ab"),
+    ("google_oauth", "GOCSPX-"),
+    ("atlassian_token", "ATATT3"),
+    ("age_key", "AGE-SECRET-KEY-1"),
+    ("sendgrid_key", r"SG\."),
+];
 
 #[derive(Clone)]
 struct Pattern {
@@ -1131,6 +1740,9 @@ struct Pattern {
     /// secret (a line end) redacts only its `secret` capture group. A `value`
     /// group is checked by [`is_placeholder_value`].
     captures: bool,
+    boundary_mode: BoundaryMode,
+    /// Set exactly when `boundary_mode` is [`BoundaryMode::SplitLead`].
+    split: Option<Arc<SplitPattern>>,
 }
 
 /// The one label the allowlist never exempts: no project codename belongs
@@ -1295,17 +1907,29 @@ impl Sanitizer {
             let captures = re
                 .capture_names()
                 .any(|name| matches!(name, Some("secret" | "value")));
+            let boundary_mode = classify_boundary_mode(p, label, false);
             patterns.push(Pattern {
                 re,
                 label,
                 captures,
+                boundary_mode,
+                split: None,
             });
         }
         for p in &cfg.extra_patterns {
+            let re = Regex::new(p)?;
+            let split = split_custom_pattern(p).map(Arc::new);
+            let boundary_mode = if split.is_some() {
+                BoundaryMode::SplitLead
+            } else {
+                classify_boundary_mode(p, "custom", true)
+            };
             patterns.push(Pattern {
-                re: Regex::new(p)?,
+                re,
                 label: "custom",
                 captures: false,
+                boundary_mode,
+                split,
             });
         }
         Ok(Self {
@@ -1322,7 +1946,9 @@ impl Sanitizer {
                     .filter(|entry| !entry.trim().is_empty())
                     .collect(),
                 escapes: Regex::new(ESCAPE_SEQUENCES)?,
-                path_patterns: Arc::default(),
+                ai_memory_key_path_pattern: Arc::default(),
+                anchored_patterns: Arc::default(),
+                folded_prefix_patterns: Arc::default(),
             }),
         })
     }
@@ -1366,7 +1992,9 @@ impl Sanitizer {
                 patterns: self.inner.patterns.clone(),
                 allowlist,
                 escapes: self.inner.escapes.clone(),
-                path_patterns: Arc::clone(&self.inner.path_patterns),
+                ai_memory_key_path_pattern: Arc::clone(&self.inner.ai_memory_key_path_pattern),
+                anchored_patterns: Arc::clone(&self.inner.anchored_patterns),
+                folded_prefix_patterns: Arc::clone(&self.inner.folded_prefix_patterns),
             }),
         }
     }
@@ -1454,14 +2082,129 @@ impl Sanitizer {
     #[must_use]
     pub fn scrub(&self, input: &str) -> String {
         // Before the redaction passes: an escape inside a secret would
-        // otherwise split it out of reach of every pattern below.
-        let mut out = self.strip_control(input);
+        // otherwise split it out of reach of every pattern below, while
+        // `boundaries` preserves removed-character separation between a word
+        // and a following or preceding anchored key.
+        if !input.contains('\x1b') {
+            let (out, boundaries) = self.strip_control_with_boundaries(input);
+            return self.scrub_stripped(out, boundaries, None);
+        }
+        // An escape sequence's last byte can be the first character of a
+        // credential glued after it (`\x1bPASSWORD=…`, `\x1b[AKIA…`), so two
+        // more views are scrubbed: escapes losing only their control
+        // characters, and escapes keeping their final byte. Every character
+        // either redacts is redacted in the stored text as well (#3346).
+        let mut stored_origin = Vec::new();
+        let (stored, stored_bounds) =
+            self.strip_controls(input, EscapeMode::Whole, Some(&mut stored_origin));
+        let views: Vec<_> = [EscapeMode::ControlsOnly, EscapeMode::KeepFinal]
+            .into_iter()
+            .map(|mode| {
+                let mut origin = Vec::new();
+                let (text, bounds) = self.strip_controls(input, mode, Some(&mut origin));
+                (mode, text, bounds, origin)
+            })
+            .filter(|(_, text, ..)| *text != stored)
+            .collect();
+        if views.is_empty() {
+            return self.scrub_stripped(stored, stored_bounds, None);
+        }
+        let mut stored_track = RedactionTracker::new(stored.len());
+        let out = self.scrub_stripped(stored, stored_bounds, Some(&mut stored_track));
+        let mut in_stored = vec![false; input.len()];
+        for &at in &stored_origin {
+            in_stored[at] = true;
+        }
+        // For each input byte, the label a view redacted it with.
+        let mut view_label: Vec<Option<&'static str>> = vec![None; input.len()];
+        for (mode, text, bounds, origin) in views {
+            let mut track = RedactionTracker::new(text.len());
+            let _ = self.scrub_stripped(text.clone(), bounds, Some(&mut track));
+            let mut start = 0;
+            while start < text.len() {
+                let Some(label) = track.label[start] else {
+                    start += 1;
+                    continue;
+                };
+                let mut end = start;
+                while end < text.len() && track.label[end].is_some() {
+                    end += 1;
+                }
+                let escaped: Vec<bool> = origin[start..end]
+                    .iter()
+                    .map(|&at| !in_stored[at])
+                    .collect();
+                if self.view_redaction_holds(mode, label, &text.as_bytes()[start..end], &escaped) {
+                    for &at in &origin[start..end] {
+                        view_label[at].get_or_insert(label);
+                    }
+                }
+                start = end;
+            }
+        }
+        let missed: Vec<Option<&'static str>> = stored_track
+            .origin
+            .iter()
+            .map(|&at| view_label.get(*stored_origin.get(at)?).copied().flatten())
+            .collect();
+        redact_missed_bytes(&out, &missed)
+    }
+
+    /// Whether a redaction found only in an escape view (`run`, with
+    /// `escaped` marking the bytes an escape sequence supplied) carries over
+    /// to the stored text. Escape bytes inside a value could otherwise turn a
+    /// placeholder or a value under the length floor
+    /// (`password="\x1b[31mtrue\x1b[0m"`) into a secret, so they must all sit
+    /// before the run's first `=` or `:`, in the key (`\x1bPASSWORD=…`). A
+    /// credential/token rule's or an operator pattern's run with no such
+    /// separator may hold them anywhere (`\x1b[AKIA…`, `AKIA\x1bIOSF…`), and
+    /// in the escapes-as-text view, which is what the 3.8.4 client matched,
+    /// it always carries over.
+    fn view_redaction_holds(
+        &self,
+        mode: EscapeMode,
+        label: &str,
+        run: &[u8],
+        escaped: &[bool],
+    ) -> bool {
+        let token = label == "custom"
+            || self.inner.patterns[..CREDENTIAL_TIER_END]
+                .iter()
+                .any(|pattern| pattern.label == label);
+        if token && mode == EscapeMode::ControlsOnly {
+            return true;
+        }
+        let key_end = run
+            .iter()
+            .position(|b| matches!(b, b'=' | b':'))
+            .unwrap_or(if token { run.len() } else { 0 });
+        escaped[key_end..].iter().all(|escaped| !escaped)
+    }
+
+    /// The redaction passes over control-stripped `out`, optionally recording
+    /// in `tracker` which of its bytes they redacted.
+    fn scrub_stripped(
+        &self,
+        mut out: String,
+        mut boundaries: Vec<usize>,
+        mut tracker: Option<&mut RedactionTracker>,
+    ) -> String {
         let mut shadows = Shadows::of(&out);
 
         // Tier 1 — Private keys: run first while their base64 body lines are
         // intact for the credential rules below to leave alone.
-        for pattern in &self.inner.patterns[..PRIVATE_KEY_TIER_END] {
-            self.apply_sequential_pattern(&mut out, &mut shadows, pattern);
+        for (pattern_index, pattern) in self.inner.patterns[..PRIVATE_KEY_TIER_END]
+            .iter()
+            .enumerate()
+        {
+            self.apply_sequential_pattern(
+                &mut out,
+                &mut boundaries,
+                &mut shadows,
+                tracker.as_deref_mut(),
+                pattern_index,
+                pattern,
+            );
         }
 
         // Tier 2 — Credential/token rules (`bearer_token` through
@@ -1479,7 +2222,14 @@ impl Sanitizer {
                 .enumerate()
             {
                 let pattern_index = PRIVATE_KEY_TIER_END + offset;
-                let spans = self.pattern_spans(&out, shadows.as_ref(), &mut json_lines, pattern);
+                let spans = self.pattern_spans(
+                    &out,
+                    &boundaries,
+                    shadows.as_ref(),
+                    &mut json_lines,
+                    pattern_index,
+                    pattern,
+                );
                 tier2_spans.extend(
                     spans
                         .into_iter()
@@ -1488,7 +2238,7 @@ impl Sanitizer {
             }
         }
         if !tier2_spans.is_empty() {
-            out = redact_labeled_spans(&out, tier2_spans);
+            out = redact_labeled_spans(&out, tier2_spans, &mut boundaries, tracker.as_deref_mut());
             // Dropped first, so two views of a large result never coexist.
             drop(shadows.take());
             shadows = Shadows::of(&out);
@@ -1498,8 +2248,19 @@ impl Sanitizer {
         // `password` rule onward) and Tier 4 — Operator `extra_patterns`: run
         // sequentially on the Tier-2 output so a key rule such as
         // `auth_header` does not re-eat `[REDACTED:…]`.
-        for pattern in &self.inner.patterns[CREDENTIAL_TIER_END..] {
-            self.apply_sequential_pattern(&mut out, &mut shadows, pattern);
+        for (offset, pattern) in self.inner.patterns[CREDENTIAL_TIER_END..]
+            .iter()
+            .enumerate()
+        {
+            let pattern_index = CREDENTIAL_TIER_END + offset;
+            self.apply_sequential_pattern(
+                &mut out,
+                &mut boundaries,
+                &mut shadows,
+                tracker.as_deref_mut(),
+                pattern_index,
+                pattern,
+            );
         }
 
         out
@@ -1508,11 +2269,21 @@ impl Sanitizer {
     fn apply_sequential_pattern(
         &self,
         out: &mut String,
+        boundaries: &mut Vec<usize>,
         shadows: &mut Option<Shadows>,
+        tracker: Option<&mut RedactionTracker>,
+        pattern_index: usize,
         pattern: &Pattern,
     ) {
         let mut json_lines = JsonLines::new(out);
-        let spans = self.pattern_spans(out, shadows.as_ref(), &mut json_lines, pattern);
+        let spans = self.pattern_spans(
+            out,
+            boundaries,
+            shadows.as_ref(),
+            &mut json_lines,
+            pattern_index,
+            pattern,
+        );
         if spans.is_empty() {
             return;
         }
@@ -1522,6 +2293,8 @@ impl Sanitizer {
                 .into_iter()
                 .map(|(start, end)| (start, end, 0, pattern.label))
                 .collect(),
+            boundaries,
+            tracker,
         );
         // Dropped first, so two views of a large result never coexist.
         drop(shadows.take());
@@ -1529,21 +2302,36 @@ impl Sanitizer {
     }
 
     /// Collect all non-allowlisted spans of `text` matched by `pattern`,
-    /// combining the transport-decoded view(s) with the plain-text pass while
+    /// combining the transport-decoded views with the plain-text pass (and
+    /// control-strip boundary slices when `boundaries` is non-empty) while
     /// preserving JSON value boundaries on JSON lines.
     fn pattern_spans(
         &self,
         text: &str,
+        boundaries: &[usize],
         shadows: Option<&Shadows>,
         json_lines: &mut JsonLines<'_>,
+        pattern_index: usize,
         pattern: &Pattern,
     ) -> Vec<(usize, usize)> {
-        let mut spans = self.spans(text, shadows.map(|s| &s.fused), pattern);
+        let mut spans = self.spans(
+            text,
+            boundaries,
+            shadows.map(|s| &s.fused),
+            pattern_index,
+            pattern,
+        );
         if let Some(shadows) = shadows {
             if let Some(decoded_only) = shadows.decoded_only.as_ref() {
-                spans.extend(self.spans(text, Some(decoded_only), pattern));
+                spans.extend(self.spans(
+                    text,
+                    boundaries,
+                    Some(decoded_only),
+                    pattern_index,
+                    pattern,
+                ));
             }
-            let plain = self.spans(text, None, pattern);
+            let plain = self.spans(text, boundaries, None, pattern_index, pattern);
             if !plain.is_empty() {
                 let view = SortedSpans::new(&spans);
                 let kept: Vec<_> = plain
@@ -1662,90 +2450,893 @@ impl Sanitizer {
     ///
     /// The rules are the ones [`Self::scrub`] runs, `extra_patterns` and the
     /// allowlist included, but a page path is a name rather than text, so a
-    /// match counts less often:
-    /// - A rule without a `secret` group must match at a token boundary: the
-    ///   start of the path or after a character that is not an ASCII letter
-    ///   or digit. The own-key rule is left-unanchored for text, which in a
+    /// few narrow rules apply:
+    /// - The `ai_memory_key` rule (`aim_`/`ams_`/`amk_`) must match at a token
+    ///   boundary: the start of the path or after a character that is not an
+    ///   ASCII letter or digit. It is left-unanchored for text, which in a
     ///   snake_case name matches `claim_handoff_…` or `teams_should_…`
     ///   mid-word. The boundary is part of the searched pattern, so a real key
-    ///   later in the same word (`teams_aim_…`) is still found. A rule with a
-    ///   `secret` group keeps its own left anchor (`sk-` after a digit or a
-    ///   percent escape, `AKIA` after `%3D`).
+    ///   later in the same word (`teams_aim_…`) is still found. Every other
+    ///   rule keeps its own anchor, so keys glued after a letter or digit
+    ///   (`v2ghp_…`, `xAIza…`) are refused just as text scrub redacts them.
     /// - A token-prefix match (`sk-`, `ghp_`, `aim_`, …) made only of
     ///   lowercase letters, `-`, `_` and `.` is a word slug such as
     ///   `sk-learn-pipeline-tuning`. Issued keys mix in digits or capitals; the
-    ///   rules that match a chosen password or a URL are not exempted.
+    ///   rules that match a chosen password or a URL are not exempted. When a
+    ///   slug-exempt match is skipped, scanning rewinds by a bounded overlap
+    ///   window so a greedy slug cannot swallow the prefix of a following real
+    ///   key (`ghp_aaaa…ghp_0123…`, `hvs.aaaa…-hvs.0123…`).
     /// - The `credential_path` rules are skipped. They mark where credentials
     ///   live on a filesystem (`/.ssh`, `/.aws`), which a page path such as
     ///   `ops/.aws-setup.md` names without carrying any secret.
     ///
-    /// The path is checked as written and with stripped and invisible
-    /// characters removed, so neither a key split by an invisible character
-    /// nor one placed after a character the strip removes gets through.
+    /// The path is checked across its raw, JSON-escape-decoded, control-stripped
+    /// and invisible-free views, so a key hidden behind JSON escapes, split by
+    /// an invisible or stripped character, or placed after a removed character
+    /// is still caught.
     #[must_use]
     pub fn path_carries_credential(&self, path: &str) -> bool {
-        let stripped = self.strip_control(path);
-        let fused: String = stripped
+        let raw_shadows = Shadows::of(path);
+        // A JSON escape such as `\u0000` or `\u001b[31m` decodes to a control
+        // character only after `Shadows::of`; strip that decoded view too so
+        // escaped controls cannot split a key in a raw bootstrap path.
+        let decoded_stripped = raw_shadows
+            .as_ref()
+            .filter(|s| {
+                s.fused
+                    .text
+                    .char_indices()
+                    .any(|(offset, c)| is_stripped_control(c) || is_hidden_text_char(offset, c))
+            })
+            .map(|s| self.strip_control_with_boundaries(&s.fused.text));
+        let (stripped, stripped_boundaries) = self.strip_control_with_boundaries(path);
+        let stripped_shadows = (stripped != path).then(|| Shadows::of(&stripped)).flatten();
+        let stripped_fused_bounds = stripped_shadows
+            .as_ref()
+            .map(|s| s.fused.map_boundaries(&stripped_boundaries))
+            .unwrap_or_default();
+        let stripped_dec_bounds = stripped_shadows
+            .as_ref()
+            .and_then(|s| s.decoded_only.as_ref())
+            .map(|s| s.map_boundaries(&stripped_boundaries))
+            .unwrap_or_default();
+
+        // The invisible-free view without JSON decoding: decoding can glue a
+        // key to the decoded character before it (`\u0041sk-…`), which this
+        // view leaves as a non-letter.
+        let invisible_free: String = stripped
             .chars()
             .filter(|c| !is_default_ignorable(*c))
             .collect();
-        let mut views = vec![path];
-        for view in [stripped.as_str(), fused.as_str()] {
-            if !views.contains(&view) {
-                views.push(view);
+        let candidates: [Option<(&str, &[usize])>; 8] = [
+            Some((path, &[])),
+            Some((invisible_free.as_str(), &[])),
+            raw_shadows
+                .as_ref()
+                .map(|s| (s.fused.text.as_str(), &[][..])),
+            raw_shadows
+                .as_ref()
+                .and_then(|s| s.decoded_only.as_ref())
+                .map(|s| (s.text.as_str(), &[][..])),
+            decoded_stripped
+                .as_ref()
+                .map(|(text, bounds)| (text.as_str(), bounds.as_slice())),
+            Some((stripped.as_str(), stripped_boundaries.as_slice())),
+            stripped_shadows
+                .as_ref()
+                .map(|s| (s.fused.text.as_str(), stripped_fused_bounds.as_slice())),
+            stripped_shadows
+                .as_ref()
+                .and_then(|s| s.decoded_only.as_ref())
+                .map(|s| (s.text.as_str(), stripped_dec_bounds.as_slice())),
+        ];
+        let mut views: Vec<(&str, &[usize])> = Vec::with_capacity(candidates.len());
+        for (text, bounds) in candidates.into_iter().flatten() {
+            if let Some((_, existing_bounds)) = views.iter_mut().find(|(v, _)| *v == text) {
+                if existing_bounds.is_empty() && !bounds.is_empty() {
+                    *existing_bounds = bounds;
+                }
+            } else {
+                views.push((text, bounds));
             }
         }
-        let path_patterns = self.inner.path_patterns.get_or_init(|| {
-            self.inner
-                .patterns
-                .iter()
-                .map(|pattern| {
-                    (!pattern.captures && pattern.label != CREDENTIAL_PATH_LABEL)
-                        .then(|| {
-                            Regex::new(&format!(
-                                "(?:^|[^A-Za-z0-9])(?P<path_match>(?:{}))",
-                                pattern.re.as_str()
-                            ))
-                            .ok()
-                        })
-                        .flatten()
-                })
-                .collect()
-        });
+        if self.folded_prefix_key_in(&views) {
+            return true;
+        }
+        let own_key_path_re = self
+            .inner
+            .ai_memory_key_path_pattern
+            .get_or_init(|| {
+                self.inner
+                    .patterns
+                    .iter()
+                    .find(|pattern| pattern.label == AI_MEMORY_KEY_LABEL)
+                    .and_then(|pattern| {
+                        Regex::new(&format!(
+                            "(?:^|[^A-Za-z0-9])(?P<path_match>(?:{}))",
+                            pattern.re.as_str()
+                        ))
+                        .ok()
+                    })
+            })
+            .as_ref();
         self.inner
             .patterns
             .iter()
-            .zip(path_patterns)
             .enumerate()
-            .filter(|(_, (pattern, _))| pattern.label != CREDENTIAL_PATH_LABEL)
-            .any(|(index, (pattern, path_re))| {
+            .filter(|(_, pattern)| pattern.label != CREDENTIAL_PATH_LABEL)
+            .any(|(index, pattern)| {
+                let path_re = (pattern.label == AI_MEMORY_KEY_LABEL)
+                    .then_some(own_key_path_re)
+                    .flatten();
                 let slug_exempt = (PRIVATE_KEY_TIER_END..CREDENTIAL_TIER_END).contains(&index)
                     && !CHOSEN_SECRET_LABELS.contains(&pattern.label);
-                let counts = |matched: &str| {
-                    let exempt = self.allowlisted(pattern.label, matched)
-                        || (slug_exempt && is_word_slug(matched));
-                    !exempt
-                };
-                views.iter().any(|view| match path_re {
-                    Some(path_re) => path_re
-                        .captures_iter(view)
-                        .filter_map(|caps| caps.name("path_match"))
-                        .any(|m| counts(m.as_str())),
-                    // A rule kept whole (it has a `secret` group, or an
-                    // operator pattern whose boundary form did not compile)
-                    // counts wherever it matches.
-                    None => self
-                        .spans(view, None, pattern)
-                        .into_iter()
-                        .any(|(start, end)| !(slug_exempt && is_word_slug(&view[start..end]))),
+                views.iter().any(|&(view, bounds)| {
+                    self.pattern_matches_path_view(
+                        view,
+                        bounds,
+                        index,
+                        pattern,
+                        path_re,
+                        slug_exempt,
+                    )
                 })
             })
     }
 
+    /// Whether a lowercased uppercase-prefix key (`akia…`, `aiza…`) sits in
+    /// one of the page-path `views`. Matched case-insensitively after a token
+    /// boundary and with the rule's own anchors; a match needs a digit, as
+    /// issued keys almost always have and word slugs do not, and the allowlist
+    /// still exempts it.
+    fn folded_prefix_key_in(&self, views: &[(&str, &[usize])]) -> bool {
+        let patterns = self.inner.folded_prefix_patterns.get_or_init(|| {
+            BUILTIN_PATTERNS
+                .iter()
+                .filter(|(pattern, label)| {
+                    FOLDED_PREFIX_KEYS
+                        .iter()
+                        .any(|(key_label, prefix)| key_label == label && pattern.contains(prefix))
+                })
+                .filter_map(|(pattern, label)| {
+                    // A rule with its own left anchor keeps it; the rest get
+                    // a token boundary.
+                    let anchor = if pattern.starts_with("(?:") {
+                        ""
+                    } else {
+                        "(?:^|[^A-Za-z0-9])"
+                    };
+                    Regex::new(&format!("(?i:{anchor}(?:{pattern}))"))
+                        .ok()
+                        .map(|re| (*label, re))
+                })
+                .collect()
+        });
+        patterns.iter().any(|(label, re)| {
+            views.iter().any(|(view, _)| {
+                re.captures_iter(view).any(|caps| {
+                    caps.name("secret")
+                        .or_else(|| caps.get(0))
+                        .is_some_and(|m| {
+                            let text = m.as_str();
+                            text.bytes().any(|b| b.is_ascii_digit())
+                                && !self.allowlisted(label, text)
+                        })
+                })
+            })
+        })
+    }
+
+    /// Whether `pattern` (or its token-boundary `path_re` variant) finds a
+    /// non-exempt credential anywhere in `view`, honoring stripped control
+    /// `boundaries` when present.
+    fn pattern_matches_path_view(
+        &self,
+        view: &str,
+        boundaries: &[usize],
+        pattern_index: usize,
+        pattern: &Pattern,
+        path_re: Option<&Regex>,
+        slug_exempt: bool,
+    ) -> bool {
+        let re = path_re.unwrap_or(&pattern.re);
+        let use_captures = path_re.is_some() || pattern.captures;
+        let mut pos = 0;
+        while pos < view.len() {
+            let (whole, matched) = if use_captures {
+                let Some(caps) = re.captures_at(view, pos) else {
+                    break;
+                };
+                let Some(whole) = caps.get(0) else {
+                    break;
+                };
+                if path_re.is_none()
+                    && let Some(value) = caps.name("value")
+                    && is_placeholder_value(&view[whole.start()..value.start()], value.as_str())
+                {
+                    pos = whole.end().max(next_char_boundary(view, whole.start()));
+                    continue;
+                }
+                let matched = if path_re.is_some() {
+                    caps.name("path_match").unwrap_or(whole)
+                } else {
+                    caps.name("secret").unwrap_or(whole)
+                };
+                (whole, matched)
+            } else {
+                let Some(m) = re.find_at(view, pos) else {
+                    break;
+                };
+                (m, m)
+            };
+            let text = matched.as_str();
+            let exempt =
+                self.allowlisted(pattern.label, text) || (slug_exempt && is_word_slug(text));
+            if !exempt {
+                return true;
+            }
+            let min_next = next_char_boundary(view, whole.start());
+            pos = if slug_exempt {
+                view.floor_char_boundary(matched.end().saturating_sub(SLUG_OVERLAP_BACKTRACK))
+                    .max(min_next)
+            } else {
+                whole.end().max(min_next)
+            };
+        }
+        if boundaries.is_empty() {
+            return false;
+        }
+        if let Some(path_re) = path_re {
+            return boundaries.iter().any(|&b| {
+                (view[b..].starts_with("aim_")
+                    || view[b..].starts_with("ams_")
+                    || view[b..].starts_with("amk_"))
+                    && path_re
+                        .captures(&view[b..])
+                        .filter(|caps| caps.get(0).is_some_and(|w| w.start() == 0))
+                        .and_then(|caps| caps.name("path_match"))
+                        .is_some_and(|m| {
+                            let text = m.as_str();
+                            !(self.allowlisted(pattern.label, text)
+                                || (slug_exempt && is_word_slug(text)))
+                        })
+            });
+        }
+        self.boundary_view_spans(view, boundaries, pattern_index, pattern)
+            .into_iter()
+            .any(|(start, end)| !(slug_exempt && is_word_slug(&view[start..end])))
+    }
+
+    /// Lazily compile start-anchored (`\A(?:…)`) variants of patterns that can
+    /// start at a stripped control boundary.
+    fn anchored_pattern(&self, pattern_index: usize) -> Option<&Regex> {
+        let anchored = self.inner.anchored_patterns.get_or_init(|| {
+            self.inner
+                .patterns
+                .iter()
+                .map(|pattern| {
+                    matches!(
+                        pattern.boundary_mode,
+                        BoundaryMode::LeftAnchored
+                            | BoundaryMode::AsciiRunStart
+                            | BoundaryMode::AlphaEnvKey
+                            | BoundaryMode::UppercaseEnvKey
+                            | BoundaryMode::WordBounded
+                    )
+                    .then(|| Regex::new(&format!(r"\A(?:{})", pattern.re.as_str())).ok())
+                    .flatten()
+                })
+                .collect()
+        });
+        anchored.get(pattern_index).and_then(Option::as_ref)
+    }
+
+    /// Run `re` on `slice`, distinguishing no match from an allowlisted or
+    /// placeholder match so boundary callers can advance past exempt spans
+    /// without quadratic rescanning.
+    fn match_slice(&self, slice: &str, re: &Regex, pattern: &Pattern) -> SliceMatch {
+        let (whole_end, matched) = if pattern.captures {
+            let Some(caps) = re.captures(slice) else {
+                return SliceMatch::None;
+            };
+            let Some(whole) = caps.get(0) else {
+                return SliceMatch::None;
+            };
+            if let Some(value) = caps.name("value")
+                && is_placeholder_value(&slice[whole.start()..value.start()], value.as_str())
+            {
+                return SliceMatch::Exempt {
+                    whole_end: whole.end(),
+                };
+            }
+            (whole.end(), caps.name("secret").unwrap_or(whole))
+        } else {
+            let Some(m) = re.find(slice) else {
+                return SliceMatch::None;
+            };
+            (m.end(), m)
+        };
+        if self.allowlisted(pattern.label, matched.as_str()) {
+            SliceMatch::Exempt { whole_end }
+        } else {
+            SliceMatch::Matched {
+                start: matched.start(),
+                end: matched.end(),
+                whole_end,
+            }
+        }
+    }
+
+    /// [`BoundaryMode::SplitLead`] boundary matches: the same spans the
+    /// [`BoundaryMode::LeftAnchored`] loop finds by running the whole pattern
+    /// anchored at every boundary, in linear time. One unanchored search of
+    /// the assertion-free remainder from a boundary finds the next position
+    /// where it matches at all, which answers every boundary before that
+    /// position at once; if it finds nothing, no later boundary can match.
+    /// Only a boundary inside a match found that way needs its own anchored
+    /// attempt, and there the old loop made the same one.
+    fn split_boundary_spans(
+        &self,
+        view: &str,
+        boundaries: &[usize],
+        pattern: &Pattern,
+        split: &SplitPattern,
+        out: &mut Vec<(usize, usize)>,
+    ) {
+        // Result of the last unanchored search: the boundary it started from,
+        // and the leftmost match at or after it.
+        let mut next: Option<(usize, Option<(usize, usize)>)> = None;
+        let mut idx = 0;
+        while idx < boundaries.len() {
+            let b = boundaries[idx];
+            if split
+                .lead
+                .as_ref()
+                .is_some_and(|lead| !lead.is_match(&view[b..]))
+            {
+                idx += 1;
+                continue;
+            }
+            let end = match next {
+                Some((from, None)) if from <= b => break,
+                Some((from, Some((start, end)))) if from <= b && b <= start => {
+                    (b == start).then_some(end)
+                }
+                Some((_, Some((_, end)))) if b < end => {
+                    split.rest_anchored.find(&view[b..]).map(|m| b + m.end())
+                }
+                _ => {
+                    let found = split
+                        .rest
+                        .find(&view[b..])
+                        .map(|m| (b + m.start(), b + m.end()));
+                    next = Some((b, found));
+                    match found {
+                        None => break,
+                        Some((start, end)) => (b == start).then_some(end),
+                    }
+                }
+            };
+            idx += 1;
+            let Some(end) = end else {
+                continue;
+            };
+            if !self.allowlisted(pattern.label, &view[b..end]) {
+                out.push((b, end));
+            }
+            let skip_before = end.saturating_sub(SLUG_OVERLAP_BACKTRACK);
+            while idx < boundaries.len() && boundaries[idx] < skip_before {
+                idx += 1;
+            }
+        }
+    }
+
+    /// Matches in `view` that only become visible when stripped control
+    /// `boundaries` act as start-of-string (`^` / `\b`) or end-of-string
+    /// (`$` / `\b`) anchors. Never injects synthetic characters into `view`,
+    /// so interior stripped characters neither split a secret nor inflate value
+    /// lengths past a rule's minimum floor.
+    fn boundary_view_spans(
+        &self,
+        view: &str,
+        boundaries: &[usize],
+        pattern_index: usize,
+        pattern: &Pattern,
+    ) -> Vec<(usize, usize)> {
+        if boundaries.is_empty() || pattern.boundary_mode == BoundaryMode::None {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        match pattern.boundary_mode {
+            BoundaryMode::None => {}
+            BoundaryMode::SplitLead => {
+                if let Some(split) = pattern.split.as_deref() {
+                    self.split_boundary_spans(view, boundaries, pattern, split, &mut out);
+                }
+            }
+            BoundaryMode::LeftAnchored => {
+                let Some(anchored) = self.anchored_pattern(pattern_index) else {
+                    return out;
+                };
+                let is_curl =
+                    pattern.label == "cli_password" && pattern.re.as_str().starts_with(r"\bcurl");
+                let mut idx = 0;
+                while idx < boundaries.len() {
+                    let b = boundaries[idx];
+                    if is_curl {
+                        if !view[b..].starts_with("curl") {
+                            idx += 1;
+                            continue;
+                        }
+                        let cmd_end = curl_command_end(view, b);
+                        let seg = &view[b..cmd_end];
+                        let advance_to = if seg.contains(':') {
+                            match self.match_slice(seg, anchored, pattern) {
+                                SliceMatch::Matched {
+                                    start,
+                                    end,
+                                    whole_end,
+                                } => {
+                                    out.push((b + start, b + end));
+                                    b + whole_end
+                                }
+                                SliceMatch::Exempt { whole_end } => b + whole_end,
+                                SliceMatch::None => cmd_end,
+                            }
+                        } else {
+                            cmd_end
+                        };
+                        idx += 1;
+                        while idx < boundaries.len() && boundaries[idx] < advance_to {
+                            idx += 1;
+                        }
+                        continue;
+                    }
+                    match self.match_slice(&view[b..], anchored, pattern) {
+                        SliceMatch::Matched {
+                            start,
+                            end,
+                            whole_end,
+                        } => {
+                            let abs_end = b + end;
+                            out.push((b + start, abs_end));
+                            // Keep boundaries inside the trailing overlap
+                            // window so a slug-exempt path match cannot skip
+                            // over a following key's boundary.
+                            let skip_before =
+                                (b + whole_end).saturating_sub(SLUG_OVERLAP_BACKTRACK);
+                            idx += 1;
+                            while idx < boundaries.len() && boundaries[idx] < skip_before {
+                                idx += 1;
+                            }
+                        }
+                        SliceMatch::Exempt { whole_end } => {
+                            let skip_before =
+                                (b + whole_end).saturating_sub(SLUG_OVERLAP_BACKTRACK);
+                            idx += 1;
+                            while idx < boundaries.len() && boundaries[idx] < skip_before {
+                                idx += 1;
+                            }
+                        }
+                        SliceMatch::None => idx += 1,
+                    }
+                }
+            }
+            BoundaryMode::AsciiRunStart => {
+                let Some(anchored) = self.anchored_pattern(pattern_index) else {
+                    return out;
+                };
+                let bytes = view.as_bytes();
+                let mut idx = 0;
+                while idx < boundaries.len() {
+                    let b = boundaries[idx];
+                    // Only a non-ASCII `\w` char before an ASCII identifier run
+                    // suppresses `\b` for `(?i)\b[A-Za-z0-9_-]*…` rules; an
+                    // ASCII char either joined the run or was already `\W`.
+                    let prev_non_ascii =
+                        view[..b].chars().next_back().is_some_and(|c| !c.is_ascii());
+                    if prev_non_ascii
+                        && bytes.get(b).is_some_and(|&ch| {
+                            ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'-')
+                        })
+                    {
+                        let mut run_end = b;
+                        while bytes.get(run_end).is_some_and(|&ch| {
+                            ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'-')
+                        }) {
+                            run_end += 1;
+                        }
+                        if starts_with_key_delimiter(&view[run_end..]) {
+                            let advance_to = match self.match_slice(&view[b..], anchored, pattern) {
+                                SliceMatch::Matched {
+                                    start,
+                                    end,
+                                    whole_end,
+                                } => {
+                                    out.push((b + start, b + end));
+                                    b + whole_end
+                                }
+                                SliceMatch::Exempt { whole_end } => b + whole_end,
+                                SliceMatch::None => run_end,
+                            };
+                            idx += 1;
+                            while idx < boundaries.len() && boundaries[idx] < advance_to {
+                                idx += 1;
+                            }
+                            continue;
+                        }
+                    }
+                    idx += 1;
+                }
+            }
+            BoundaryMode::AlphaEnvKey => {
+                let Some(anchored) = self.anchored_pattern(pattern_index) else {
+                    return out;
+                };
+                let bytes = view.as_bytes();
+                let mut idx = 0;
+                while idx < boundaries.len() {
+                    let b = boundaries[idx];
+                    if !bytes.get(b).is_some_and(u8::is_ascii_alphabetic) {
+                        idx += 1;
+                        continue;
+                    }
+                    let mut run_end = b;
+                    while bytes
+                        .get(run_end)
+                        .is_some_and(|&ch| ch.is_ascii_alphanumeric() || ch == b'_')
+                    {
+                        run_end += 1;
+                    }
+                    if !starts_with_key_delimiter(&view[run_end..]) {
+                        while idx < boundaries.len() && boundaries[idx] < run_end {
+                            idx += 1;
+                        }
+                        continue;
+                    }
+                    let advance_to = match self.match_slice(&view[b..], anchored, pattern) {
+                        SliceMatch::Matched {
+                            start,
+                            end,
+                            whole_end,
+                        } => {
+                            out.push((b + start, b + end));
+                            b + whole_end
+                        }
+                        SliceMatch::Exempt { whole_end } => b + whole_end,
+                        SliceMatch::None => run_end,
+                    };
+                    idx += 1;
+                    while idx < boundaries.len() && boundaries[idx] < advance_to {
+                        idx += 1;
+                    }
+                }
+            }
+            BoundaryMode::UppercaseEnvKey => {
+                let Some(anchored) = self.anchored_pattern(pattern_index) else {
+                    return out;
+                };
+                let bytes = view.as_bytes();
+                let mut idx = 0;
+                while idx < boundaries.len() {
+                    let b = boundaries[idx];
+                    if !bytes.get(b).is_some_and(u8::is_ascii_uppercase) {
+                        idx += 1;
+                        continue;
+                    }
+                    let mut run_end = b;
+                    while bytes.get(run_end).is_some_and(|&ch| {
+                        ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == b'_'
+                    }) {
+                        run_end += 1;
+                    }
+                    // Skip the entire maximal uppercase run in O(1) when it is
+                    // not followed by an assignment delimiter (`=`/`:`),
+                    // keeping adversarial `"A\x1b[0m".repeat(N)` strictly O(N).
+                    if !starts_with_key_delimiter(&view[run_end..]) {
+                        while idx < boundaries.len() && boundaries[idx] < run_end {
+                            idx += 1;
+                        }
+                        continue;
+                    }
+                    // Probe at most two positions in this run: the first
+                    // uppercase boundary `b` (covers `*_PASS`/`*_PWD`/`*_KEY_ID`
+                    // and `SECRET` starting here) and `run_end - 6` when the
+                    // run ends with `SECRET` (`FOO\x1b[31mSECRET=…`).
+                    let mut candidates = [Some(b), None];
+                    if view[b..run_end].ends_with("SECRET") {
+                        let secret_start = run_end - "SECRET".len();
+                        if secret_start > b && boundaries.binary_search(&secret_start).is_ok() {
+                            candidates[1] = Some(secret_start);
+                        }
+                    }
+                    let mut matched_end = None;
+                    for start in candidates.into_iter().flatten() {
+                        match self.match_slice(&view[start..], anchored, pattern) {
+                            SliceMatch::Matched {
+                                start: s,
+                                end: e,
+                                whole_end,
+                            } => {
+                                out.push((start + s, start + e));
+                                matched_end = Some(start + whole_end);
+                                break;
+                            }
+                            SliceMatch::Exempt { whole_end } => {
+                                matched_end = Some(start + whole_end);
+                                break;
+                            }
+                            SliceMatch::None => {}
+                        }
+                    }
+                    let advance_to = matched_end.unwrap_or(run_end);
+                    idx += 1;
+                    while idx < boundaries.len() && boundaries[idx] < advance_to {
+                        idx += 1;
+                    }
+                }
+            }
+            BoundaryMode::WordBounded => {
+                let Some(anchored) = self.anchored_pattern(pattern_index) else {
+                    return out;
+                };
+                let bytes = view.as_bytes();
+                let is_aws = pattern.label == "aws_key";
+                let mut tg_non_ascii_from = 0;
+                for &b in boundaries {
+                    // 1. Token starting at boundary `b` (with optional trailing
+                    //    boundary at the exact fixed-length end).
+                    if is_aws {
+                        if view[b..].starts_with("AKIA") || view[b..].starts_with("ASIA") {
+                            match self.match_slice(&view[b..], anchored, pattern) {
+                                SliceMatch::Matched { start, end, .. } => {
+                                    out.push((b + start, b + end));
+                                }
+                                SliceMatch::None => {
+                                    let end = b + 20;
+                                    if end <= view.len()
+                                        && view.is_char_boundary(end)
+                                        && boundaries.binary_search(&end).is_ok()
+                                        && let SliceMatch::Matched { start, end, .. } =
+                                            self.match_slice(&view[b..end], anchored, pattern)
+                                    {
+                                        out.push((b + start, b + end));
+                                    }
+                                }
+                                SliceMatch::Exempt { .. } => {}
+                            }
+                        }
+                    } else if let Some(colon_rel) = telegram_colon_offset(&view[b..]) {
+                        match self.match_slice(&view[b..], anchored, pattern) {
+                            SliceMatch::Matched { start, end, .. } => {
+                                out.push((b + start, b + end));
+                            }
+                            SliceMatch::None => {
+                                // Fixed-length branch is strictly 34 or 35
+                                // token chars after `:` (at most 2 offsets).
+                                for tail_len in [35usize, 34] {
+                                    let end = b + colon_rel + 1 + tail_len;
+                                    if end <= view.len()
+                                        && view.is_char_boundary(end)
+                                        && boundaries.binary_search(&end).is_ok()
+                                        && let SliceMatch::Matched { start, end, .. } =
+                                            self.match_slice(&view[b..end], anchored, pattern)
+                                    {
+                                        out.push((b + start, b + end));
+                                        break;
+                                    }
+                                }
+                            }
+                            SliceMatch::Exempt { .. } => {}
+                        }
+                    }
+                    // 2. Token ending at trailing boundary `b` (started at a
+                    //    normal `\b` or `%XX` before `b`). Keep one preceding
+                    //    char inside the slice so an unseparated word char
+                    //    still blocks `\b`.
+                    if is_aws {
+                        if b >= 20 && view.is_char_boundary(b - 20) {
+                            let key_start = b - 20;
+                            if view[key_start..b].starts_with("AKIA")
+                                || view[key_start..b].starts_with("ASIA")
+                            {
+                                let prefix_start =
+                                    if key_start >= 3 && view.as_bytes()[key_start - 3] == b'%' {
+                                        prev_char_boundary(view, key_start - 3)
+                                    } else {
+                                        prev_char_boundary(view, key_start)
+                                    };
+                                if let SliceMatch::Matched { start, end, .. } =
+                                    self.match_slice(&view[prefix_start..b], &pattern.re, pattern)
+                                    && prefix_start + end == b
+                                {
+                                    out.push((prefix_start + start, b));
+                                }
+                            }
+                        }
+                    } else {
+                        // Fixed-length Telegram branch (`34..=35` chars after
+                        // `:`) can only end at `b` when `:` sits at `b - 36` or
+                        // `b - 35` (O(1) check).
+                        let mut matched_fixed = false;
+                        for tail_len in [35usize, 34] {
+                            let Some(colon) = b.checked_sub(tail_len + 1) else {
+                                continue;
+                            };
+                            if bytes.get(colon) != Some(&b':') {
+                                continue;
+                            }
+                            let mut digit_start = colon;
+                            while digit_start > 0
+                                && colon - digit_start < 10
+                                && bytes[digit_start - 1].is_ascii_digit()
+                            {
+                                digit_start -= 1;
+                            }
+                            if !(6..=10).contains(&(colon - digit_start)) {
+                                continue;
+                            }
+                            let slice_start = prev_char_boundary(view, digit_start);
+                            if let SliceMatch::Matched { start, end, .. } =
+                                self.match_slice(&view[slice_start..b], &pattern.re, pattern)
+                                && slice_start + end == b
+                            {
+                                out.push((slice_start + start, b));
+                                matched_fixed = true;
+                                break;
+                            }
+                        }
+                        // Open-ended `AA…` branch only loses `\b` at `b` when
+                        // a non-ASCII `\w` char follows `b` (ASCII token chars
+                        // are already consumed by the open-ended branch).
+                        if !matched_fixed
+                            && bytes.get(b).is_some_and(|ch| !ch.is_ascii())
+                            && b > tg_non_ascii_from
+                        {
+                            let mut token_start = b;
+                            while token_start > tg_non_ascii_from
+                                && (bytes[token_start - 1].is_ascii_alphanumeric()
+                                    || matches!(bytes[token_start - 1], b'_' | b'-' | b':'))
+                            {
+                                token_start -= 1;
+                            }
+                            if token_start < b && view[token_start..b].contains(':') {
+                                let slice_start = prev_char_boundary(view, token_start);
+                                if let SliceMatch::Matched { start, end, .. } =
+                                    self.match_slice(&view[slice_start..b], &pattern.re, pattern)
+                                    && slice_start + end == b
+                                {
+                                    out.push((slice_start + start, b));
+                                }
+                            }
+                            tg_non_ascii_from = b;
+                        }
+                    }
+                }
+            }
+            BoundaryMode::RightQuoteDelimited => {
+                let mut scan_from = 0;
+                // The current line's start is tracked incrementally: searching
+                // back from `scan_from` at every boundary is quadratic on a
+                // long line full of quote boundaries (`a"\x1b[0m` repeated).
+                let mut nl_cursor = 0;
+                let mut last_line_start = 0;
+                for &b in boundaries {
+                    let Some(&quote) = view.as_bytes()[..b].last() else {
+                        continue;
+                    };
+                    if !matches!(quote, b'"' | b'\'') {
+                        continue;
+                    }
+                    if b > nl_cursor {
+                        if let Some(nl) = view[nl_cursor..b].rfind('\n') {
+                            last_line_start = nl_cursor + nl + 1;
+                        }
+                        nl_cursor = b;
+                    }
+                    let line_start = last_line_start.max(scan_from);
+                    let window_start = quoted_password_window_start(view, line_start, b, quote);
+                    let mut matched_any = false;
+                    for caps in pattern.re.captures_iter(&view[window_start..b]) {
+                        let Some(whole) = caps.get(0) else {
+                            continue;
+                        };
+                        if let Some(value) = caps.name("value")
+                            && is_placeholder_value(
+                                &view[window_start + whole.start()..window_start + value.start()],
+                                value.as_str(),
+                            )
+                        {
+                            continue;
+                        }
+                        let matched = caps.name("secret").unwrap_or(whole);
+                        if !self.allowlisted(pattern.label, matched.as_str()) {
+                            out.push((
+                                window_start + matched.start(),
+                                window_start + matched.end(),
+                            ));
+                            matched_any = true;
+                        }
+                    }
+                    // Only advance `scan_from` on an actual closing-quote
+                    // match so an opening quote (`password="\x1b[31m…`) never
+                    // trims away its `password=` key before the closing quote.
+                    if matched_any {
+                        scan_from = b;
+                    }
+                }
+            }
+            BoundaryMode::RightLineEnd => {
+                if !view.contains("-----BEGIN ") {
+                    return out;
+                }
+                const HEADER: &str = "-----BEGIN ";
+                let bytes = view.as_bytes();
+                let mut scan_from = 0;
+                // The latest header is found incrementally (each byte searched
+                // once, plus a header-length overlap), and a header whose
+                // block failed to match is not retried: a later boundary only
+                // adds lines after the one that already failed, so it fails
+                // too. Re-searching and re-matching from the header at every
+                // boundary is quadratic on one long truncated block.
+                let mut header_cursor: usize = 0;
+                let mut last_header: Option<usize> = None;
+                let mut dead_header: Option<usize> = None;
+                for &b in boundaries {
+                    if b <= scan_from {
+                        continue;
+                    }
+                    // If `view[b]` is a base64 char, the line continues across
+                    // `b` without breaking `(?m:$)`; only a non-base64 char
+                    // glued to the end of a base64 line needs a boundary cut.
+                    if bytes.get(b).is_some_and(|&ch| {
+                        ch.is_ascii_alphanumeric()
+                            || matches!(ch, b'+' | b'/' | b'=' | b' ' | b'\t')
+                    }) {
+                        continue;
+                    }
+                    if !ends_with_pem_body_line(view, b) {
+                        continue;
+                    }
+                    let from =
+                        view.floor_char_boundary(header_cursor.saturating_sub(HEADER.len() - 1));
+                    if let Some(rel) = view[from..b].rfind(HEADER) {
+                        last_header = Some(from + rel);
+                    }
+                    header_cursor = b;
+                    let Some(begin) = last_header.filter(|&begin| begin >= scan_from) else {
+                        continue;
+                    };
+                    if dead_header == Some(begin) {
+                        continue;
+                    }
+                    match self.match_slice(&view[begin..b], &pattern.re, pattern) {
+                        SliceMatch::Matched { start, end, .. } => {
+                            out.push((begin + start, begin + end));
+                            scan_from = b;
+                        }
+                        SliceMatch::Exempt { .. } => scan_from = b,
+                        SliceMatch::None => dead_header = Some(begin),
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// The spans of `text` one pattern matches, allowlisted matches left out:
     /// over `shadow` when there is one, each match mapped back to the span of
-    /// `text` it covers, else over `text` itself.
-    fn spans(&self, text: &str, shadow: Option<&Shadow>, pattern: &Pattern) -> Vec<(usize, usize)> {
+    /// `text` it covers, else over `text` itself. When `boundaries` is
+    /// non-empty, also includes matches unlocked by stripped control
+    /// boundaries on the same view.
+    fn spans(
+        &self,
+        text: &str,
+        boundaries: &[usize],
+        shadow: Option<&Shadow>,
+        pattern_index: usize,
+        pattern: &Pattern,
+    ) -> Vec<(usize, usize)> {
         let view = shadow.map_or(text, |shadow| shadow.text.as_str());
         let matches: Vec<regex::Match<'_>> = if pattern.captures {
             pattern
@@ -1764,14 +3355,30 @@ impl Sanitizer {
         } else {
             pattern.re.find_iter(view).collect()
         };
-        matches
+        let mut out: Vec<(usize, usize)> = matches
             .into_iter()
             .filter(|m| !self.allowlisted(pattern.label, m.as_str()))
             .map(|m| match shadow {
                 Some(shadow) => shadow.original_span(text, m.start(), m.end()),
                 None => (m.start(), m.end()),
             })
-            .collect()
+            .collect();
+        if !boundaries.is_empty() && pattern.boundary_mode != BoundaryMode::None {
+            let mapped: Vec<usize>;
+            let view_bounds = match shadow {
+                Some(shadow) => {
+                    mapped = shadow.map_boundaries(boundaries);
+                    mapped.as_slice()
+                }
+                None => boundaries,
+            };
+            let extra = self.boundary_view_spans(view, view_bounds, pattern_index, pattern);
+            out.extend(extra.into_iter().map(|(start, end)| match shadow {
+                Some(shadow) => shadow.original_span(text, start, end),
+                None => (start, end),
+            }));
+        }
+        out
     }
 
     /// Whether an allowlist entry exempts `matched`. Compared with invisible
@@ -1799,7 +3406,9 @@ impl Sanitizer {
     }
 
     /// Drop terminal escape sequences, the control characters that have no
-    /// place in a page, and characters that hide text.
+    /// place in a page, and characters that hide text, returning the cleaned
+    /// string and the sorted byte offsets in it where a removal glued two
+    /// boundary-sensitive characters together.
     ///
     /// Captured text is replayed to a terminal by `ai-memory read-page` and
     /// `search`, where an escape rewrites the screen or the window title, and
@@ -1807,30 +3416,91 @@ impl Sanitizer {
     /// makes the markdown file binary, which costs it `grep` and git diffs.
     /// Tag characters spell out text no reader sees; the ones that finish an
     /// emoji flag (England, Scotland, Wales) stay.
-    fn strip_control(&self, input: &str) -> String {
-        let stripped = self.inner.escapes.replace_all(input, "");
-        if !stripped
+    fn strip_control_with_boundaries(&self, input: &str) -> (String, Vec<usize>) {
+        self.strip_controls(input, EscapeMode::Whole, None)
+    }
+
+    /// [`Self::strip_control_with_boundaries`] with a choice of how terminal
+    /// escape sequences go ([`EscapeMode`]), optionally recording each output
+    /// byte's input offset in `origin`.
+    fn strip_controls(
+        &self,
+        input: &str,
+        mode: EscapeMode,
+        mut origin: Option<&mut Vec<usize>>,
+    ) -> (String, Vec<usize>) {
+        // Every branch of `ESCAPE_SEQUENCES` begins with `\x1b`, which is also
+        // in `is_stripped_control`, so inputs with no control or hidden chars
+        // skip both the escape regex and boundary tracking.
+        if !input
             .char_indices()
             .any(|(offset, c)| is_stripped_control(c) || is_hidden_text_char(offset, c))
         {
-            return stripped.into_owned();
+            if let Some(origin) = origin {
+                origin.extend(0..input.len());
+            }
+            return (input.to_owned(), Vec::new());
         }
-        let mut out = String::with_capacity(stripped.len());
+        let mut escapes = (mode != EscapeMode::ControlsOnly)
+            .then(|| self.inner.escapes.find_iter(input))
+            .into_iter()
+            .flatten()
+            .peekable();
+        let mut out = String::with_capacity(input.len());
+        let mut raw_boundaries = Vec::new();
         let mut offset = 0;
-        while let Some(c) = stripped[offset..].chars().next() {
-            let next = offset + c.len_utf8();
-            if c == '\u{1f3f4}' {
-                let tags = emoji_tag_run_len(&stripped[next..]);
-                out.push_str(&stripped[offset..next + tags]);
-                offset = next + tags;
+        let mut non_escape_offset = 0;
+        while offset < input.len() {
+            while escapes.peek().is_some_and(|m| m.end() <= offset) {
+                escapes.next();
+            }
+            if let Some(m) = escapes.peek()
+                && m.start() == offset
+            {
+                if !out.is_empty() && raw_boundaries.last() != Some(&out.len()) {
+                    raw_boundaries.push(out.len());
+                }
+                if mode == EscapeMode::KeepFinal
+                    && let Some(last) = keep_final_byte(m.as_str())
+                {
+                    out.push(last);
+                    if let Some(origin) = origin.as_deref_mut() {
+                        origin.push(m.end() - 1);
+                    }
+                }
+                offset = m.end();
+                escapes.next();
                 continue;
             }
-            if !is_stripped_control(c) && !is_hidden_text_char(offset, c) {
+            let Some(c) = input[offset..].chars().next() else {
+                break;
+            };
+            let next = offset + c.len_utf8();
+            if c == '\u{1f3f4}' {
+                let tags = emoji_tag_run_len(&input[next..]);
+                out.push_str(&input[offset..next + tags]);
+                if let Some(origin) = origin.as_deref_mut() {
+                    origin.extend(offset..next + tags);
+                }
+                offset = next + tags;
+                non_escape_offset += c.len_utf8() + tags;
+                continue;
+            }
+            if is_stripped_control(c) || is_hidden_text_char(non_escape_offset, c) {
+                if !out.is_empty() && raw_boundaries.last() != Some(&out.len()) {
+                    raw_boundaries.push(out.len());
+                }
+            } else {
                 out.push(c);
+                if let Some(origin) = origin.as_deref_mut() {
+                    origin.extend(offset..next);
+                }
             }
             offset = next;
+            non_escape_offset += c.len_utf8();
         }
-        out
+        raw_boundaries.retain(|&pos| pos > 0 && pos < out.len() && glues_boundary(&out, pos));
+        (out, raw_boundaries)
     }
 }
 
@@ -4804,6 +6474,64 @@ mod tests {
         }
     }
 
+    /// The `.netrc` rules repeat a multi-line gap between tokens and the
+    /// `_auth` rule scans a base64 run for an encoded `:`, so entries that
+    /// never reach a password and long base64 runs without a `:` are their
+    /// worst case. An 8x larger input may cost at most 32x the time.
+    #[test]
+    fn netrc_and_auth_rules_stay_linear_on_hostile_input() {
+        let sanitizer = s();
+        type Shape = fn(usize) -> String;
+        let shapes: [(&str, Shape); 9] = [
+            ("entries without a password", |n| {
+                "machine a.example login c account d ".repeat(n / 36)
+            }),
+            ("hosts with comment gaps", |n| {
+                "machine a.example\n  # c\n".repeat(n / 23)
+            }),
+            ("numbered gaps", |n| {
+                "machine a.b\n 12\t login ".repeat(n / 24)
+            }),
+            ("letter-only passwords", |n| {
+                "default login c password word ".repeat(n / 30)
+            }),
+            ("edited entries without a new password", |n| {
+                format!(
+                    "machine a.b login c password x\n{}",
+                    "+ password\n".repeat(n / 12)
+                )
+            }),
+            ("unclosed quoted password", |n| {
+                format!("machine a.b login c password \"{}", "a ".repeat(n / 2))
+            }),
+            ("auth keys without a value", |n| {
+                "_auth=\"auth\":".repeat(n / 13)
+            }),
+            ("long base64 without a colon", |n| {
+                format!("\"auth\": \"{}", "QUFB".repeat(n / 4))
+            }),
+            ("repeated short base64", |n| "_auth=QUFB ".repeat(n / 11)),
+        ];
+        let fastest = |input: &str| {
+            (0..3)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    let _ = sanitizer.scrub(input);
+                    started.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        for (name, shape) in shapes {
+            let small_time = fastest(&shape(32 * 1024));
+            let large_time = fastest(&shape(256 * 1024));
+            assert!(
+                large_time < small_time * 32 + std::time::Duration::from_millis(50),
+                "{name}: 32 KiB took {small_time:?}, 256 KiB took {large_time:?}"
+            );
+        }
+    }
+
     /// The quoted rules scan a value up to its closing quote, so input full of
     /// opened quotes that never close, or of keys whose values stop short of
     /// the floor, is the worst case for them. The scrub must stay linear in
@@ -5019,9 +6747,10 @@ mod tests {
                 );
             }
         }
-        // AWS: the percent-encoded byte is newly covered; a boundary case still
-        // works. (A letter removed from directly before `AKIA` stays unmatched
-        // on purpose — redacting it mid-word would destroy uppercase text.)
+        // AWS: the percent-encoded byte and boundary cases still work (an
+        // ordinary adjacent letter without a stripped control character stays
+        // unmatched on purpose — redacting `AKIA` mid-word would destroy
+        // uppercase text).
         for aws in [
             "url?k=%20AKIAFAKEFAKEFAKEFAKE",
             "set AKIAFAKEFAKEFAKEFAKE here",
@@ -5337,5 +7066,899 @@ mod tests {
         .unwrap();
         assert!(custom.path_carries_credential("notes/PROJ-123456.md"));
         assert!(!custom.path_carries_credential(&format!("notes/{github}.md")));
+    }
+
+    /// Issue #3304 item 1: removing a control character or ANSI escape between
+    /// a word and a key must still leave a matching boundary for anchored
+    /// rules, without reopening split-secret bypasses.
+    #[test]
+    fn stripped_control_character_acts_as_a_matching_boundary() {
+        let s = Sanitizer::builtin();
+        let sk = concat!("sk-", "FAKEfake0123456789ab");
+        let aws = concat!("AKIA", "FAKEFAKE01234567");
+        let hf = concat!("hf_", "FAKEfake0123456789abcdef012345");
+        let stripe_live = concat!("sk_live_", "FAKEfake0123456789");
+        let stripe_test = concat!("sk_test_", "FAKEfake0123456789");
+        let sendgrid = concat!(
+            "SG.",
+            "FAKEfake01234567",
+            ".",
+            "FAKEfake0123456789abcdef0123456789"
+        );
+        let vault = concat!("hvs.", "FAKEfake0123456789abcdef0123");
+        let databricks = format!("dapi{}", "01234567".repeat(4));
+        let hex32 = "0123456789abcdef0123456789abcdef";
+        let tg = concat!("123456789:", "AAFAKEfake0123456789abcdef012345678");
+
+        for (input, secret, expected) in [
+            (format!("word\u{202c}{sk}"), sk, "word[REDACTED:api_key]"),
+            (format!("word\x1b[31m{aws}"), aws, "word[REDACTED:aws_key]"),
+            (format!("{aws}\x1b[0mword"), aws, "[REDACTED:aws_key]word"),
+            (
+                "word\u{85}DB_PASS=hunter22".into(),
+                "hunter22",
+                "word[REDACTED:env_secret]",
+            ),
+            (
+                "word\u{202c}SMTP_PWD=hunter22".into(),
+                "hunter22",
+                "word[REDACTED:env_secret]",
+            ),
+            (
+                "word\u{0}SECRET=hunter22".into(),
+                "hunter22",
+                "word[REDACTED:env_secret]",
+            ),
+            (
+                format!("word\u{202c}{hf}"),
+                hf,
+                "word[REDACTED:huggingface_token]",
+            ),
+            (
+                format!("word\u{7}{stripe_live}"),
+                stripe_live,
+                "word[REDACTED:stripe_key]",
+            ),
+            (
+                format!("word\u{7}{stripe_test}"),
+                stripe_test,
+                "word[REDACTED:stripe_key]",
+            ),
+            (
+                format!("word\u{202e}{sendgrid}"),
+                sendgrid,
+                "word[REDACTED:sendgrid_key]",
+            ),
+            (
+                format!("word\u{7}{vault}"),
+                vault,
+                "word[REDACTED:vault_token]",
+            ),
+            (
+                format!("word\u{7}{databricks}"),
+                databricks.as_str(),
+                "word[REDACTED:databricks_token]",
+            ),
+            (
+                format!("word\u{202c}token={hex32}"),
+                hex32,
+                "word[REDACTED:auth_header]",
+            ),
+            (
+                "word\u{202c}MY_KEY_ID=fake0000fake0000".into(),
+                "fake0000fake0000",
+                "word[REDACTED:env_secret]",
+            ),
+            (
+                format!("word\u{202c}{tg}\x1b[0mTAIL"),
+                tg,
+                "word[REDACTED:telegram_token]",
+            ),
+            (
+                "word\u{202c}123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11\x1b[0mword".into(),
+                "ABC-DEF1234ghIkl-zyx57W2v1u123ew11",
+                "word[REDACTED:telegram_token]word",
+            ),
+            // Stripped character before a key AND another stripped character
+            // inside the same key must neither bypass nor leak the tail.
+            (
+                concat!("word\x1b[31msk-", "\x1b[0mFAKEfake0123456789ab").into(),
+                "FAKEfake0123456789ab",
+                "word[REDACTED:api_key]",
+            ),
+            (
+                concat!("word\x1b[31msk-", "FAKEfake0123456789\x1b[0mSECRET_TAIL").into(),
+                "SECRET_TAIL",
+                "word[REDACTED:api_key]",
+            ),
+            (
+                "word\x1b[31mAKIA\x1b[0mFAKEFAKE01234567".into(),
+                "FAKEFAKE01234567",
+                "word[REDACTED:aws_key]",
+            ),
+            (
+                "word\x1b[31mAKIA\x1b[0mFAKEFAKE01234567\x1b[0mword".into(),
+                "FAKEFAKE01234567",
+                "word[REDACTED:aws_key]word",
+            ),
+            (
+                "word\x1b[31mDB_\x1b[0mPASS=hunter22".into(),
+                "hunter22",
+                "word[REDACTED:env_secret]",
+            ),
+            (
+                "word\x1b[31mtoken=0123456789abcdef\x1b[0m0123456789abcdef".into(),
+                "0123456789abcdef",
+                "word[REDACTED:auth_header]",
+            ),
+            (
+                "FOO\x1b[31mSECRET=hunter22".into(),
+                "hunter22",
+                "FOO[REDACTED:env_secret]",
+            ),
+            (
+                "中文\x1b[31mpassword=\"hunter22\"".into(),
+                "hunter22",
+                "中文[REDACTED:auth_header]\"",
+            ),
+            (
+                "中文\x1b[31mMY_KEY=hunter22".into(),
+                "hunter22",
+                "中文[REDACTED:env_secret]",
+            ),
+            (
+                "123\x1b[31mMY_KEY=hunter22".into(),
+                "hunter22",
+                "123[REDACTED:env_secret]",
+            ),
+            (
+                "2026\x1b[31mDB_SECRET=hunter22".into(),
+                "hunter22",
+                "2026[REDACTED:env_secret]",
+            ),
+            (
+                "_foo\x1b[31mMY_TOKEN=hunter22".into(),
+                "hunter22",
+                "_foo[REDACTED:env_secret]",
+            ),
+            (
+                "word\x1b[31m--password hunter22".into(),
+                "hunter22",
+                "word--password [REDACTED:cli_password]",
+            ),
+            (
+                "cmd\u{b}--password hunter22".into(),
+                "hunter22",
+                "cmd--password [REDACTED:cli_password]",
+            ),
+            (
+                "password=\"hunt3r\"\x1b[0mword".into(),
+                "hunt3r",
+                "password=\"[REDACTED:password]\"word",
+            ),
+            (
+                "password=\"\x1b[31mhunt3r\"\x1b[0mword".into(),
+                "hunt3r",
+                "password=\"[REDACTED:password]\"word",
+            ),
+            (
+                "\"password\": \"\x1b[31mhunt3r\"\x1b[0mword".into(),
+                "hunt3r",
+                "\"password\": \"[REDACTED:password]\"word",
+            ),
+            (
+                format!("word\u{202c}{tg}\x1b[0m中文"),
+                tg,
+                "word[REDACTED:telegram_token]中文",
+            ),
+            // Tier-2 rewrite shifts offsets before Tier-3 runs.
+            (
+                format!("first\x1b[31m{sk} second\x1b[31mDB_PASS=hunter22"),
+                "hunter22",
+                "first[REDACTED:api_key] second[REDACTED:env_secret]",
+            ),
+            // Stripped char before key plus surviving invisible char inside it.
+            (
+                concat!("word\x1b[31msk-", "\u{200b}FAKEfake0123456789ab").into(),
+                "FAKEfake0123456789ab",
+                "word[REDACTED:api_key]",
+            ),
+            // Non-ASCII word char before stripped boundary.
+            (format!("中文\u{202c}{aws}"), aws, "中文[REDACTED:aws_key]"),
+            // Stripped boundary paired with a JSON-escaped prefix character.
+            (
+                r#"{"out":"word\u{202c}s\u006b-FAKEfake0123456789ab"}"#
+                    .replace(r"\u{202c}", "\u{202c}"),
+                "FAKEfake0123456789ab",
+                r#"{"out":"word[REDACTED:api_key]"}"#,
+            ),
+        ] {
+            let out = s.scrub(&input);
+            assert!(!out.contains(secret), "{input:?} -> {out:?}");
+            assert_eq!(out, expected, "{input:?}");
+            assert_eq!(s.scrub(&out), out, "idempotent: {input:?}");
+        }
+
+        // Split-secret bypasses across stripped control chars remain redacted whole.
+        for (input, secret) in [
+            (
+                concat!("sk-", "\x1b[31mFAKEfake0123456789ab"),
+                "FAKEfake0123456789ab",
+            ),
+            ("AKIA\u{202c}FAKEFAKE01234567", "FAKEFAKE01234567"),
+            ("DB_\u{0}PASS=hunter22", "hunter22"),
+            (
+                concat!("ghp_", "\u{202c}FAKEfake0123456789FAKEfake01"),
+                "FAKEfake0123456789",
+            ),
+        ] {
+            let out = s.scrub(input);
+            assert!(
+                out.starts_with("[REDACTED:") && !out.contains(secret),
+                "split key must still redact whole: {input:?} -> {out:?}"
+            );
+        }
+
+        // Negative controls: ordinary words without removed chars, placeholders,
+        // function calls, env refs, trailing whitespace, and allowlist entries.
+        for (input, expected) in [
+            ("ASIAPACIFICREGION", "ASIAPACIFICREGION"),
+            ("FOOAKIAFAKEFAKE01234567", "FOOAKIAFAKEFAKE01234567"),
+            (
+                "FOOAKIAFAKEFAKE01234567\x1b[0mword",
+                "FOOAKIAFAKEFAKE01234567word",
+            ),
+            ("task-0123456789abcdef0123", "task-0123456789abcdef0123"),
+            ("disk-0123456789abcdef0123", "disk-0123456789abcdef0123"),
+            ("red \x1b[31mtext\x1b[0m", "red text"),
+            ("password=\"\x1b[31mtrue\x1b[0m\"", "password=\"true\""),
+            (
+                "password=\"f\x1b[0ma\x1b[0ml\x1b[0ms\x1b[0me\"",
+                "password=\"false\"",
+            ),
+            ("password=\"s\x1b[0mt\x1b[0mring\"", "password=\"string\""),
+            ("DB_PASS=tr\x1b[31mue", "DB_PASS=true"),
+            ("DB_PASS=12\x1b[0m345", "DB_PASS=12345"),
+            ("DB_PASS=a\x1b[0mb\x1b[0mcd", "DB_PASS=abcd"),
+            ("api-key=\"123\x1b[0m4567\"", "api-key=\"1234567\""),
+            ("FIRST_PASS = \x1b[31mauto()", "FIRST_PASS = auto()"),
+            ("DB_PASS = \x1b[31m$DB_PASS", "DB_PASS = $DB_PASS"),
+            ("DB_PASS=hunter22\x1b[0m next", "[REDACTED:env_secret] next"),
+        ] {
+            let out = s.scrub(input);
+            assert_eq!(out, expected, "{input:?}");
+        }
+
+        let allowed = Sanitizer::new(&SanitizeConfig {
+            extra_patterns: vec![],
+            allowlist: vec!["my_safe_value".into()],
+        })
+        .unwrap();
+        assert_eq!(
+            allowed.scrub("DB_PASS=my_\x1b[31msafe_value"),
+            "DB_PASS=my_safe_value"
+        );
+
+        // Linear-time adversarial boundary inputs (thousands of stripped
+        // escapes inside repetitive runs) must complete quickly without
+        // quadratic blowup.
+        let allow_sk = Sanitizer::new(&SanitizeConfig {
+            extra_patterns: vec![],
+            allowlist: vec!["xsk".into()],
+        })
+        .unwrap();
+        let start = std::time::Instant::now();
+        for (san, payload) in [
+            (&s, "1\x1b[0m".repeat(2000)),
+            (&s, format!("123456:{}", "a\x1b[0m".repeat(2000))),
+            (&s, "x\x1b[0mcurl ".repeat(2000)),
+            (&s, "A\x1b[0m".repeat(2000)),
+            (
+                &s,
+                format!(
+                    "See {}\n{}",
+                    concat!("-----BEGIN ", "PRIVATE KEY-----"),
+                    "!a\x1b[0m".repeat(2000)
+                ),
+            ),
+            (&s, "a\"\x1b[0m".repeat(2000)),
+            (&allow_sk, "x\x1b[0msk-".repeat(2000)),
+        ] {
+            let _ = san.scrub(&payload);
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "boundary scrub regressed to super-linear time: {:?}",
+            start.elapsed()
+        );
+    }
+
+    /// One long line full of stripped boundaries must not make the quoted
+    /// `password` or truncated `private_key` boundary pass search back to the
+    /// line start or the key header at every boundary. Before the fix both
+    /// were quadratic (about 2.5 s and 4 s per MiB in a release build). Wall
+    /// time is too noisy to bound alone, so this compares growth: sixteen times
+    /// the input may take about sixteen times as long, not 256 (measured
+    /// in a debug build: 16 to 19 after the fix, 46 to 99 before it).
+    #[test]
+    fn boundary_scrub_is_linear_on_one_long_line() {
+        let s = Sanitizer::builtin();
+        // A JSON-escaped line break, a key-body line, then a stripped escape
+        // glued to a non-base64 character: a boundary on every line.
+        let body_line = concat!(r"\nAAAAAAAAAAAAAAAAAAAA", "\x1b[0m_");
+        let shapes: [(&str, &str); 4] = [
+            ("", "a\"\x1b[0m"),
+            // Escapes glued to credentials: every escape view redacts (#3346).
+            ("", "\x1b[AKIAFAKEFAKEFAKEFAKE \x1bPASSWORD=x "),
+            (concat!("-----BEGIN ", "PRIVATE KEY-----"), body_line),
+            ("-----BEGIN CERT----- ", body_line),
+        ];
+        let time = |head: &str, unit: &str, bytes: usize, runs: usize| {
+            let payload = format!("{head}{}", unit.repeat(bytes / unit.len()));
+            (0..runs)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    let _ = s.scrub(&payload);
+                    start.elapsed()
+                })
+                .min()
+                .unwrap_or_default()
+        };
+        for (head, unit) in shapes {
+            let small = time(head, unit, 32 * 1024, 3);
+            let large = time(head, unit, 512 * 1024, 1);
+            assert!(
+                large < small * 32,
+                "boundary scrub grew super-linearly for {unit:?}: {small:?} -> {large:?}"
+            );
+        }
+    }
+
+    /// Issue #3304 item 2: only the ai-memory own-key rule needs the path
+    /// token-boundary requirement; other unanchored rules refuse keys glued
+    /// after a letter or digit just like `scrub()` redacts them.
+    #[test]
+    fn path_boundary_applies_only_to_own_key_rule() {
+        let s = Sanitizer::builtin();
+        let ghp = format!("ghp_{}", "c4n4ry".repeat(6));
+        let gh_pat = format!("github_pat_{}", "FAKEfake01234567890123");
+        let aiza = concat!("AIza", "SyFAKEfake0123456789abcdef012345");
+        let npm = format!("npm_{}", "FAKEfake0123456789".repeat(2));
+        let slack = concat!("xoxb-", "1234567890-abcdef1234");
+        let google_oauth = concat!("1//", "0gFAKEfake0123456789abcdef");
+
+        for leaky in [
+            format!("notes/v2{ghp}.md"),
+            format!("notes/x{ghp}.md"),
+            format!("notes/v2{gh_pat}.md"),
+            format!("notes/x{aiza}.md"),
+            format!("notes/v2{npm}.md"),
+            format!("notes/v2{slack}.md"),
+            format!("notes/x{google_oauth}.md"),
+            "notes/v2OPENAI_API_KEY=FAKEfake0123456789.md".into(),
+        ] {
+            assert!(
+                s.path_carries_credential(&leaky),
+                "glued key must be refused like text scrub redacts it: {leaky}"
+            );
+        }
+
+        let custom = Sanitizer::new(&SanitizeConfig {
+            extra_patterns: vec![r"PROJ-[0-9]{6}".into()],
+            allowlist: vec![],
+        })
+        .unwrap();
+        assert!(custom.path_carries_credential("notes/v2PROJ-123456.md"));
+
+        // Negative controls: own-key mid-word snake_case names stay admitted.
+        for name in [
+            "decisions/claim_handoff_before_starting_work_in_parallel_sessions.md",
+            "gotchas/teams_should_use_separate_workspaces_per_client.md",
+            "notes/streams_merge_order_for_observation_and_vector_rrf.md",
+            "notes/Claim_Handoff_Before_Starting_Work_In_Parallel_Sessions_Now.md",
+            "notes/sk-learn-pipeline-tuning.md",
+            "ops/.aws-setup.md",
+        ] {
+            assert!(!s.path_carries_credential(name), "{name}");
+        }
+    }
+
+    /// Issue #3304 item 3: a greedy lowercase word-slug exemption must not
+    /// swallow the prefix of a following real credential and hide it.
+    #[test]
+    fn greedy_word_slug_exemption_does_not_hide_a_following_key() {
+        let s = Sanitizer::builtin();
+        let ghp_real = concat!("ghp_", "01234567890123456789");
+        let npm_real = concat!("npm_", "012345678901234567890123456789012345");
+        let whsec_real = concat!("whsec_", "012345678901234567890123");
+        let hvs_real = concat!("hvs.", "012345678901234567890123");
+        for leaky in [
+            format!("notes/ghp_{}{ghp_real}.md", "a".repeat(20)),
+            format!("notes/gho_{}{ghp_real}.md", "a".repeat(20)),
+            format!("notes/npm_{}{npm_real}.md", "a".repeat(36)),
+            format!("notes/whsec_{}{whsec_real}.md", "a".repeat(24)),
+            format!("notes/hvs.{}-{hvs_real}.md", "a".repeat(24)),
+            // Two chained word slugs before a real key.
+            format!(
+                "notes/ghp_{}ghp_{}{ghp_real}.md",
+                "a".repeat(20),
+                "b".repeat(20)
+            ),
+        ] {
+            assert!(
+                s.path_carries_credential(&leaky),
+                "word-slug exemption must not hide following key: {leaky}"
+            );
+        }
+
+        // Negative controls: lowercase word slugs with no real key stay admitted.
+        for clean in [
+            format!("notes/ghp_{}.md", "a".repeat(20)),
+            format!("notes/ghp_{}ghp_{}.md", "a".repeat(20), "b".repeat(20)),
+            format!("notes/hvs.{}-hvs.{}.md", "a".repeat(24), "b".repeat(24)),
+            "notes/sk-learn-pipeline-tuning.md".into(),
+        ] {
+            assert!(!s.path_carries_credential(&clean), "{clean}");
+        }
+
+        // An allowlisted token whose match stops before a following key's
+        // prefix must not hide that unallowlisted real key.
+        let allowed = Sanitizer::new(&SanitizeConfig {
+            extra_patterns: vec![],
+            allowlist: vec!["c4n4ry".into()],
+        })
+        .unwrap();
+        assert!(
+            allowed.path_carries_credential(&format!(
+                "notes/ghp_c4n4ry{}{ghp_real}.md",
+                "a".repeat(14)
+            ))
+        );
+        assert!(
+            !allowed.path_carries_credential(&format!("notes/ghp_c4n4ry{}.md", "a".repeat(14)))
+        );
+    }
+
+    /// Issue #3304 item 4: `path_carries_credential` checks the JSON-escape
+    /// view so an escaped key in a raw bootstrap path is caught before durable
+    /// progress is stored.
+    #[test]
+    fn path_carries_credential_checks_json_escaped_paths() {
+        let s = Sanitizer::builtin();
+        let sk_fake = concat!("sk-", "FAKEfake0123456789ab");
+        let hf_real = concat!("hf_", "012345678901234567890123456789");
+        let hvs_real = concat!("hvs.", "012345678901234567890123");
+        for leaky in [
+            format!(
+                r"concepts/a\u0069m_{}.md",
+                "FAKEfake0123456789FAKEfake0123456789FAKEf"
+            ),
+            r"concepts/sk\u002dFAKEfake0123456789ab.md".into(),
+            r"concepts/ghp\u005f01234567890123456789.md".into(),
+            r"concepts/DB_PASS\u003dhunter22.md".into(),
+            format!(
+                r"concepts/x\u200ba\u0069m_{}.md",
+                "FAKEfake0123456789FAKEfake0123456789FAKEf"
+            ),
+            format!(
+                "concepts/a\\u0069\u{202c}m_{}.md",
+                "FAKEfake0123456789FAKEfake0123456789FAKEf"
+            ),
+            // ANSI CSI sequences (ending in letter `m`) and stripped + invisible
+            // combinations must still act as boundaries in page paths.
+            "notes/word\x1b[31mAKIAFAKEFAKE01234567.md".into(),
+            format!("notes/word\x1b[31m{sk_fake}.md"),
+            "notes/word\x1b[31mDB_PASS=hunter22.md".into(),
+            format!(
+                "notes/word\x1b[31maim_{}.md",
+                "FAKEfake0123456789FAKEfake0123456789FAKEf"
+            ),
+            "notes/word\x1b[31ms\\u006b-FAKEfake0123456789ab.md".into(),
+            concat!("notes/word\u{202c}sk-", "\u{200b}FAKEfake0123456789ab.md").into(),
+            // A literal escape before a key split by an invisible character:
+            // decoding glues the key to `A`, so only the undecoded
+            // invisible-free view sees it.
+            concat!(r"notes/\u0041sk", "\u{200b}-FAKEfake0123456789ab.md").into(),
+            // JSON-escaped control characters splitting a key.
+            r"concepts/ghp_\u000001234567890123456789.md".into(),
+            r"concepts/AKIA\u001b[31mFAKEFAKE01234567.md".into(),
+            // Stripped control before a lowercase word slug AND before a
+            // following real key on the same left-anchored rule.
+            format!(
+                "notes/word\x1b[31mhf_{}\x1b[31m{hf_real}.md",
+                "a".repeat(30)
+            ),
+            format!(
+                "notes/word\x1b[31mhvs.{}\x1b[31m{hvs_real}.md",
+                "a".repeat(24)
+            ),
+        ] {
+            assert!(
+                s.path_carries_credential(&leaky),
+                "JSON-escaped credential path must be refused: {leaky}"
+            );
+        }
+
+        // Negative controls: escaped ordinary names stay admitted.
+        for clean in [
+            r"concepts/claim\u005fhandoff_before_starting_work_in_parallel_sessions.md",
+            r"notes/sk\u002dlearn-pipeline-tuning.md",
+            "notes/word\x1b[31msk-learn-pipeline-tuning.md",
+        ] {
+            assert!(!s.path_carries_credential(clean), "{clean}");
+        }
+    }
+
+    /// Issue #3320: the boundary mode is chosen from each built-in rule's
+    /// label and pattern text, so editing a rule could move it to
+    /// `BoundaryMode::None` with nothing but behaviour tests to notice. Every
+    /// built-in rule, in order, with the mode it must keep.
+    #[test]
+    fn builtin_rules_keep_their_boundary_mode() {
+        use BoundaryMode::*;
+        let expected: &[(&str, BoundaryMode)] = &[
+            ("private_key", None),
+            ("private_key", RightLineEnd),
+            ("bearer_token", None),
+            ("api_key", LeftAnchored),
+            ("stripe_key", LeftAnchored),
+            ("github_token", None),
+            ("github_token", None),
+            ("bedrock_key", None),
+            ("gitlab_token", None),
+            ("npm_token", None),
+            ("pypi_token", None),
+            ("ai_memory_key", None),
+            ("aws_key", WordBounded),
+            ("google_api_key", None),
+            ("google_api_key", None),
+            ("google_oauth", None),
+            ("meta_token", None),
+            ("telegram_token", WordBounded),
+            ("ghl_token", None),
+            ("slack_token", None),
+            ("slack_token", None),
+            ("jwt", None),
+            ("base64_json_token", None),
+            ("huggingface_token", LeftAnchored),
+            ("webhook_secret", None),
+            ("stripe_key", LeftAnchored),
+            ("sendgrid_key", LeftAnchored),
+            ("vault_token", LeftAnchored),
+            ("digitalocean_token", None),
+            ("databricks_token", LeftAnchored),
+            ("google_oauth", None),
+            ("google_oauth", None),
+            ("shopify_token", None),
+            ("atlassian_token", None),
+            ("age_key", None),
+            ("webhook_url", None),
+            ("webhook_url", None),
+            ("url_signature", None),
+            ("url_credentials", None),
+            ("cli_password", LeftAnchored),
+            ("cli_password", LeftAnchored),
+            ("url_credentials", None),
+            ("password", RightQuoteDelimited),
+            ("password", RightQuoteDelimited),
+            ("password", None),
+            ("password", LeftAnchored),
+            ("password", LeftAnchored),
+            ("password", LeftAnchored),
+            ("auth_header", LeftAnchored),
+            ("auth_header", AsciiRunStart),
+            ("auth_header", AsciiRunStart),
+            ("auth_header", AsciiRunStart),
+            ("auth_header", LeftAnchored),
+            ("auth_header", LeftAnchored),
+            ("auth_header", LeftAnchored),
+            ("env_secret", None),
+            ("env_secret", AlphaEnvKey),
+            ("env_secret", UppercaseEnvKey),
+            ("env_secret", UppercaseEnvKey),
+            ("password", None),
+            ("env_secret", LeftAnchored),
+            ("credential_path", None),
+            ("credential_path", None),
+            ("credential_path", None),
+            ("credential_path", None),
+            ("credential_path", None),
+        ];
+        let actual: Vec<(&str, BoundaryMode)> = Sanitizer::builtin()
+            .inner
+            .patterns
+            .iter()
+            .map(|p| (p.label, p.boundary_mode))
+            .collect();
+        assert_eq!(
+            actual, expected,
+            "a built-in rule changed its boundary mode"
+        );
+    }
+
+    /// Rebuild `s` with every split operator pattern sent back through the
+    /// per-boundary anchored loop it replaced.
+    fn with_anchored_custom_loop(s: &Sanitizer) -> Sanitizer {
+        let patterns = s
+            .inner
+            .patterns
+            .iter()
+            .cloned()
+            .map(|mut p| {
+                if p.boundary_mode == BoundaryMode::SplitLead {
+                    p.boundary_mode = BoundaryMode::LeftAnchored;
+                    p.split = None;
+                }
+                p
+            })
+            .collect();
+        Sanitizer {
+            inner: Arc::new(SanitizerInner {
+                patterns,
+                allowlist: s.inner.allowlist.clone(),
+                escapes: s.inner.escapes.clone(),
+                ai_memory_key_path_pattern: Arc::new(OnceLock::new()),
+                anchored_patterns: Arc::new(OnceLock::new()),
+                folded_prefix_patterns: Arc::new(OnceLock::new()),
+            }),
+        }
+    }
+
+    fn custom(patterns: &[&str]) -> Sanitizer {
+        Sanitizer::new(&SanitizeConfig {
+            extra_patterns: patterns.iter().map(|p| (*p).to_owned()).collect(),
+            allowlist: vec!["acme_allowed".into()],
+        })
+        .expect("valid extra patterns")
+    }
+
+    /// Issue #3320: operator patterns whose assertions all sit at the front
+    /// take the linear split pass; anything else keeps the anchored loop.
+    #[test]
+    fn custom_patterns_split_only_when_assertions_lead() {
+        for (pattern, mode, has_lead) in [
+            ("[a-z]+_key", BoundaryMode::SplitLead, false),
+            (r"\bacme_[a-z0-9]{16}", BoundaryMode::SplitLead, true),
+            (r"(?m)^\b[A-Za-z0-9]+SECRET", BoundaryMode::SplitLead, true),
+            (r"(\bacme_[a-z0-9]{16})", BoundaryMode::LeftAnchored, false),
+            (r"\bacme_x|\bacme_y", BoundaryMode::SplitLead, true),
+            (r"\bacme_x|zz", BoundaryMode::LeftAnchored, false),
+            (r"x?\bacme_[a-z]+", BoundaryMode::LeftAnchored, false),
+            (r"\b\b", BoundaryMode::LeftAnchored, false),
+            (r"(?:x?)\bacme_[a-z]+", BoundaryMode::LeftAnchored, false),
+            (r"[a-z]*\bacme_", BoundaryMode::LeftAnchored, false),
+            (r"\bacme_[a-z0-9]{16}\b", BoundaryMode::SplitLead, true),
+        ] {
+            let s = custom(&[pattern]);
+            let p = s.inner.patterns.last().expect("custom pattern");
+            assert_eq!(p.boundary_mode, mode, "{pattern}");
+            assert_eq!(
+                p.split.as_ref().is_some_and(|split| split.lead.is_some()),
+                has_lead,
+                "{pattern}"
+            );
+        }
+    }
+
+    /// Issue #3320: the split pass finds exactly the spans the per-boundary
+    /// anchored loop found, over generated text full of stripped escapes and
+    /// control characters glued between word characters.
+    #[test]
+    fn split_boundary_pass_matches_the_anchored_loop() {
+        let patterns = [
+            "[a-z]+_key",
+            r"\bacme_[a-z0-9]{4,}",
+            r"\by[a-z]*",
+            r"(?m)^[a-z]+_?key\b",
+            r"(?i)\bAKY[a-z0-9]*",
+            r"\Bk[ey]+",
+            "y[a-z]*|[a-z]+_key",
+            "[a-z]*",
+            r"\bacme_x|\bacme_y[a-z]*",
+            r"\bacme_[a-z0-9]{4}\b",
+            r"[a-z]_?\bkey",
+        ];
+        let pieces = [
+            "a",
+            "y",
+            "k",
+            "e",
+            "_",
+            "key",
+            "acme_",
+            "acme_allowed",
+            "\x1b[0m",
+            "\u{7}",
+            " ",
+            "-",
+            "\n",
+            "é",
+            "9",
+            "AKY",
+        ];
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for pattern in patterns {
+            let split = custom(&[pattern]);
+            let anchored = with_anchored_custom_loop(&split);
+            let index = split.inner.patterns.len() - 1;
+            assert_eq!(
+                split.inner.patterns[index].boundary_mode,
+                BoundaryMode::SplitLead,
+                "{pattern}"
+            );
+            for _ in 0..400 {
+                let len = 1 + (next() % 40) as usize;
+                let text: String = (0..len)
+                    .map(|_| pieces[(next() % pieces.len() as u64) as usize])
+                    .collect();
+                let (view, bounds) = split.strip_control_with_boundaries(&text);
+                let got =
+                    split.boundary_view_spans(&view, &bounds, index, &split.inner.patterns[index]);
+                let want = anchored.boundary_view_spans(
+                    &view,
+                    &bounds,
+                    index,
+                    &anchored.inner.patterns[index],
+                );
+                assert_eq!(got, want, "{pattern} on {text:?}");
+                assert_eq!(
+                    split.scrub(&text),
+                    anchored.scrub(&text),
+                    "{pattern} on {text:?}"
+                );
+            }
+        }
+    }
+
+    /// Issue #3320: an operator pattern that opens with a greedy class used to
+    /// be retried from every stripped-control boundary on one long line, so
+    /// its cost grew with the square of the line. A 16x longer line must cost
+    /// well under 16x16 the time; the ratio, not wall time, is asserted.
+    #[test]
+    fn custom_boundary_pass_is_linear_on_one_long_line() {
+        let s = custom(&["[a-z]+_key", r"\b[a-z]+_key", r"(?m)^[A-Za-z0-9]+SECRET"]);
+        let time = |bytes: usize, runs: usize| {
+            let unit = "a\x1b[0m";
+            let payload = unit.repeat(bytes / unit.len());
+            (0..runs)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    let _ = s.scrub(&payload);
+                    start.elapsed()
+                })
+                .min()
+                .unwrap_or_default()
+        };
+        // Both sides take the best of three runs, so one slow run on a
+        // loaded CI machine does not decide the ratio.
+        let small = time(16 * 1024, 3);
+        let large = time(256 * 1024, 3);
+        assert!(
+            large < small * 32,
+            "custom boundary scrub grew super-linearly: {small:?} -> {large:?}"
+        );
+
+        // The split pass still redacts a key glued after a stripped escape,
+        // and leaves the same text alone without one.
+        let key = concat!("acme_", "0123456789abcdef");
+        let glued = format!("deploy\x1b[0m{key} done");
+        let out = custom(&[r"\bacme_[a-z0-9]{16}"]).scrub(&glued);
+        assert!(!out.contains(key), "{out}");
+        let plain = format!("deploy{key} done");
+        assert!(
+            custom(&[r"\bacme_[a-z0-9]{16}"])
+                .scrub(&plain)
+                .contains(key)
+        );
+    }
+
+    /// A slugifier that lowercases a page title turns `AKIA…` into `akia…`,
+    /// which the case-sensitive rules no longer see. Page paths are also
+    /// checked against the uppercase-prefix key rules case-insensitively;
+    /// text scrub stays case-sensitive.
+    #[test]
+    fn a_page_path_with_a_lowercased_uppercase_prefix_key_is_refused() {
+        let s = Sanitizer::builtin();
+        for leaky in [
+            concat!("notes/akia", "fake0123fake4567.md"),
+            concat!("notes/deploy-asia", "fake0123fake4567-rotation.md"),
+            concat!("ops/ASIA", "fake0123FAKE4567.md"),
+            concat!("notes/gocspx-", "fake0123456789abcdefgh.md"),
+            concat!("notes/atatt3", "xfake0123456789abcdefgh.md"),
+            concat!(
+                "notes/age-secret-key-1",
+                "qqqqqqqqqqqqqqqqqqqq0123456789qqqqqqqqqq.md"
+            ),
+            concat!("notes/aq.ab", "fake0123456789abcdefghijklmnopq.md"),
+            concat!(
+                "notes/sg.",
+                "fake0123456789abcd.",
+                "fake0123456789abcdefghijklmnopqrstuv.md"
+            ),
+        ] {
+            assert!(s.path_carries_credential(leaky), "{leaky}");
+        }
+        // Every listed rule was found, so renaming one cannot drop it silently.
+        assert_eq!(
+            s.inner.folded_prefix_patterns.get().map(Vec::len),
+            Some(FOLDED_PREFIX_KEYS.len())
+        );
+        for clean in [
+            "notes/asia-pacific-summit-2026.md",
+            "notes/asiapacificsummit2026.md",
+            "notes/akia-onboarding-checklist.md",
+            "notes/akiafakefakefakefake.md",
+            "notes/enraizados-2026.md",
+            "notes/ideaaggregationpipeline2026.md",
+            "notes/sha256-f86d081884c7d659a2feaa0c55ad015a.md",
+            "notes/myakiafake0123fake4567.md",
+        ] {
+            assert!(!s.path_carries_credential(clean), "{clean}");
+        }
+        let text = concat!("see akia", "fake0123fake4567 here");
+        assert_eq!(s.scrub(text), text, "text scrub stays case-sensitive");
+        let allowed = Sanitizer::new(&SanitizeConfig {
+            extra_patterns: vec![],
+            allowlist: vec!["akiafake0123".into()],
+        })
+        .expect("allowlist");
+        assert!(!allowed.path_carries_credential(concat!("notes/akia", "fake0123fake4567.md")));
+    }
+
+    /// #3346: a terminal escape sequence's last byte could be the first
+    /// character of a credential glued after it, so the stored text lost it
+    /// and no rule matched. Every input the 3.8.4 server or client redacted
+    /// (recorded in the shared fixture, which the client's copy of this test
+    /// reads too) must stay redacted: plain and glued credentials, interior
+    /// controls, JSON escapes, and escape-glued shapes (`\x1bPASSWORD=…`,
+    /// `\x1b[AKIA…`, `\x1b[1;2AKIA…`, an escape inside a key).
+    #[test]
+    fn nothing_the_3_8_4_release_redacted_is_left_visible() {
+        let doc: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/sanitizer_baseline_3_8_4.json"
+        ))
+        .unwrap();
+        let join = |value: &serde_json::Value| -> String {
+            value
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|part| part.as_str().unwrap())
+                .collect()
+        };
+        let custom = Sanitizer::new(&SanitizeConfig {
+            extra_patterns: doc["extra_patterns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p.as_str().unwrap().to_owned())
+                .collect(),
+            allowlist: vec![],
+        })
+        .unwrap();
+        let builtin = s();
+        let mut checked = 0;
+        for case in doc["cases"].as_array().unwrap() {
+            if !(case["server"].as_bool().unwrap() || case["client"].as_bool().unwrap()) {
+                continue;
+            }
+            let name = case["case"].as_str().unwrap();
+            let (input, fragment) = (join(&case["input"]), join(&case["fragment"]));
+            let sanitizer = if name.starts_with("custom") {
+                &custom
+            } else {
+                &builtin
+            };
+            let out = sanitizer.scrub(&input);
+            assert!(!out.contains(&fragment), "{name}: {input:?} -> {out:?}");
+            checked += 1;
+        }
+        assert!(checked > 400, "only {checked} recorded cases");
     }
 }

@@ -121,7 +121,8 @@ AFTER INSERT ON main.pages WHEN new.is_latest = 1 BEGIN
     INSERT OR IGNORE INTO ai_memory_page_presence (project_id, path, was_live)
         VALUES (new.project_id, new.path, 0);
     INSERT OR IGNORE INTO ai_memory_relink_sources (page_id)
-        SELECT new.id WHERE instr(new.path, '/') > 0 AND instr(new.body, '](') > 0;
+        SELECT new.id WHERE instr(new.path, '/') > 0
+          AND (instr(new.body, '](') > 0 OR instr(new.body, ']:') > 0);
 END;
 CREATE TEMP TRIGGER IF NOT EXISTS ai_memory_page_presence_ad
 AFTER DELETE ON main.pages WHEN old.is_latest = 1 BEGIN
@@ -834,10 +835,14 @@ mod tests {
         let (_tmp, mut conn, ws, proj) = writer_conn();
         // Extracted while notes/b.md did not exist yet.
         let stale = page(ws, proj, "notes/a.md", "bare:b.md [md](b.md)");
+        let reference = page(ws, proj, "notes/ref.md", "bare:b.md [md]\n\n[md]: b.md");
         assert_eq!(stale.links[0].path.as_str(), "b.md");
+        assert_eq!(reference.links[0].path.as_str(), "b.md");
         upsert_page(&mut conn, &page(ws, proj, "notes/b.md", "sibling"), RELINK).unwrap();
         upsert_page(&mut conn, &stale, RELINK).unwrap();
+        upsert_page(&mut conn, &reference, RELINK).unwrap();
         assert_eq!(stored_targets(&conn, "notes/a.md"), ["notes/b.md"]);
+        assert_eq!(stored_targets(&conn, "notes/ref.md"), ["notes/b.md"]);
     }
 
     /// The contract the worker loop enforces: a page change committed

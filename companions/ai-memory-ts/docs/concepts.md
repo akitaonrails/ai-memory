@@ -71,6 +71,18 @@ as tags. In this case `update` raises `ProtocolError` before writing. Return
 `{ tags: ["rust", "2026"] }` to repair the list, `{ tags: null }` to clear it,
 or use `pages.patch` to edit the body and keep the original tags.
 
+The same applies to `relations` and `sourceFiles`. A write accepts only the
+`causes`, `fixes` and `contradicts` relations, and only `path` and `commit`
+on each source file. If hand-edited YAML adds another relation name or
+another key on a source file, `update` raises `ProtocolError` instead of
+dropping it. Return the field to replace it, `null` to clear it, or use
+`pages.patch` to keep it as written.
+
+If the whole frontmatter block is a scalar or a list, `update` raises
+`ProtocolError` before calling your change function. Inspect
+`page.raw.frontmatter` with `pages.read` and convert the block to a YAML
+mapping before updating. Pages without frontmatter still accept updates.
+
 If the first read is truncated and the reported size is at most 64,000
 characters, `update` reads the page once more with that cap and uses the
 version from the second read. If the body cannot be read in full, `update`

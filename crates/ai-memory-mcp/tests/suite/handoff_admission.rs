@@ -354,6 +354,60 @@ async fn begin_and_accept_notify_both_observer_shapes_once_they_land() {
     );
 }
 
+/// Hold the first cancel in admission, after its read, and let another
+/// operation finish before the conditional write. No sleeps or polling.
+#[tokio::test]
+async fn cancel_reports_the_state_that_won_during_admission() {
+    for (winner, state) in [
+        (None, "expired"),
+        (Some("memory_handoff_accept"), "accepted"),
+        (Some("memory_handoff_cancel"), "expired"),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let guard = deciding_hook(
+            "guard",
+            listener.local_addr().unwrap(),
+            vec![ai_memory_wiki::AdmissionOp::HandoffCancel],
+        );
+        let h = harness(ai_memory_wiki::AdmissionChain::new(vec![guard]).unwrap()).await;
+        let begun = call_tool(
+            &h.router,
+            "memory_handoff_begin",
+            json!({"workspace": "default", "project": "scratch", "summary": "race"}),
+        )
+        .await;
+        let args = json!({
+            "workspace": "default", "project": "scratch", "handoff_id": begun["handoff_id"],
+        });
+
+        // A competing cancel also visits the guard. Only the first visit
+        // should start another call.
+        let pending = Arc::new(Mutex::new(
+            winner.map(|tool| (tool, h.router.clone(), args.clone())),
+        ));
+        let app = Router::new().route(
+            "/guard",
+            axum::routing::post(move || {
+                let next = pending.lock().unwrap().take();
+                async move {
+                    if let Some((tool, router, args)) = next {
+                        call_tool(&router, tool, args).await;
+                    }
+                    StatusCode::NO_CONTENT
+                }
+            }),
+        );
+        let host = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let result = call_tool(&h.router, "memory_handoff_cancel", args.clone()).await;
+        assert_eq!(result["cancelled"], winner.is_none(), "{winner:?}");
+        assert_eq!(result["state"], state, "{winner:?}");
+        let retry = call_tool(&h.router, "memory_handoff_cancel", args).await;
+        assert_eq!(retry["cancelled"], false);
+        assert_eq!(retry["state"], state);
+        host.abort();
+    }
+}
+
 /// A cross-owner `memory_handoff_cancel` from a caller without the capability
 /// for it is not an operation, so the chain must not hear about it — not even
 /// the decider, which sits in front. `memory_handoff_accept` already authorises

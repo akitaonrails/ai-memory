@@ -49,7 +49,7 @@ use crate::cli::{
     InstallSkillsAgent, InstallSkillsArgs, InstallSkillsScope, McpClient, SetupArgs,
 };
 use crate::config::Config;
-use crate::http_client::{ServerEndpoint, ServerProbe, probe_server};
+use crate::http_client::{ServerEndpoint, ServerProbe, probe_server_quietly};
 use crate::install_layout::{homebrew_links, is_homebrew_cellar_path, scoop_current_links};
 
 /// How long `setup` waits for a service it just started to answer.
@@ -1141,7 +1141,7 @@ fn web_sign_in_hint(config: &Config, endpoint: &ServerEndpoint) -> Option<String
 async fn wait_until_reachable(endpoint: &ServerEndpoint, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
-        if matches!(probe_server(endpoint).await, ServerProbe::Reachable) {
+        if matches!(probe_server_quietly(endpoint).await, ServerProbe::Reachable) {
             return true;
         }
         if Instant::now() >= deadline {

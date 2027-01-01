@@ -702,6 +702,10 @@ run directory or the file), pairs questions by id, and prints:
   `0.0` and `1.0` even when their first hit did not move;
 - per question type, how many moved earlier and how many later.
 
+Each report must use each question ID only once. If an ID repeats within
+the baseline, candidate or optional FTS report, the comparison identifies
+the report and ID and stops before pairing questions.
+
 Runs that share questions must use the same `--ks` cutoffs. When both reports
 record a dataset SHA-256, the digests must also match. The original and cleaned
 LongMemEval-S reuse question IDs but have different session histories. If an

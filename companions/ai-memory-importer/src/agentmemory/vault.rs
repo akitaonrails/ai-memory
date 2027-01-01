@@ -241,13 +241,19 @@ pub(crate) fn plan(
                 .unwrap_or(&rel);
             let mut segments: Vec<String> = inner.split('/').map(str::to_owned).collect();
             let file = segments.pop().unwrap_or_default();
+            // Redact before slugging, as document and OMC imports do, so a
+            // credential in a vault directory or file name never reaches the
+            // wiki path or rewritten wikilinks.
             let mut path = format!("{prefix}/{folder}");
             for segment in &segments {
+                let safe = ai_memory_client::sanitize_external_text(segment);
                 path.push('/');
-                path.push_str(&slugify(segment));
+                path.push_str(&slugify(&safe));
             }
+            let file_stem = file.trim_end_matches(".md");
+            let safe_file = ai_memory_client::sanitize_external_text(file_stem);
             path.push('/');
-            path.push_str(&slugify(file.trim_end_matches(".md")));
+            path.push_str(&slugify(&safe_file));
             path.push_str(".md");
             validate_planned_path(&path, prefix)?;
             if let Some(other) = destinations.insert(path.clone(), rel.clone()) {
@@ -959,5 +965,71 @@ pub(crate) mod tests {
                 .len(),
             1
         );
+    }
+
+    /// Credentials in vault file or subdirectory names stay out of destination
+    /// paths and rewritten wikilinks, as in document (#3269) and OMC imports;
+    /// ordinary names keep the same slugs.
+    #[test]
+    fn vault_destination_paths_redact_file_and_directory_credentials() {
+        let td = tempdir().unwrap();
+        let sk_token = concat!("sk-", "1234567890abcdefghijklmnop"); // split for secret scanners
+        let aws_key = concat!("AKIA", "FAKE0123456789AB"); // split for secret scanners
+        put(
+            td.path(),
+            &format!("memories/notes-{sk_token}.md"),
+            "---\nid: \"mem_note\"\n---\n# Secret note\n",
+        );
+        put(
+            td.path(),
+            &format!("memories/team-{aws_key}/deploy.md"),
+            "# Deploy\n\nSee [[mem_note]].\n",
+        );
+        let plain_path = "memories/team-notes/Plain Note.md";
+        let plain_src = format!(
+            "---\nid: \"mem_plain\"\n---\n# Plain\n\nSee [[deploy]] and [[notes-{sk_token}]].\n"
+        );
+        put(td.path(), plain_path, &plain_src);
+
+        let planned = plan(td.path(), &dest(), DEFAULT_DEST_PREFIX, None).unwrap();
+        assert_eq!(planned.pages.len(), 3);
+        for page in &planned.pages {
+            let lower_path = page.path.to_ascii_lowercase();
+            let lower_body = page.versions[0].body.to_ascii_lowercase();
+            for leak in ["sk-123", "1234567890", "akiafake", "0123456789ab"] {
+                assert!(!lower_path.contains(leak), "{lower_path}");
+                assert!(!lower_body.contains(leak), "{lower_body}");
+            }
+        }
+
+        let by_id = |id: &str| {
+            planned
+                .pages
+                .iter()
+                .find(|p| p.versions[0].source_id == id)
+                .unwrap()
+        };
+        let secret_note = by_id("mem_note");
+        let p = &secret_note.path;
+        assert!(p.contains("redacted"), "{p}");
+        assert!(p.ends_with(".md"), "{p}");
+
+        let deploy = by_id("deploy");
+        let p = &deploy.path;
+        assert!(p.contains("redacted"), "{p}");
+        assert!(p.ends_with("/deploy.md"), "{p}");
+        let note_link = format!("[[{}]]", link_target(&secret_note.path));
+        let body = &deploy.versions[0].body;
+        assert!(body.contains(&note_link), "{body}");
+
+        // Control: ordinary directory and file names keep their exact slugs,
+        // and wikilinks (by id and by raw stem) resolve to the redacted paths.
+        let plain = by_id("mem_plain");
+        let want = "imported/agentmemory/memories/team-notes/plain-note.md";
+        assert_eq!(plain.path, want);
+        let deploy_link = format!("[[{}]]", link_target(&deploy.path));
+        let body = &plain.versions[0].body;
+        assert!(body.contains(&deploy_link), "{body}");
+        assert!(body.contains(&note_link), "{body}");
     }
 }

@@ -68,7 +68,8 @@
     {{ body_html|safe }}
   </div>
   {# Headings own fragment IDs. A textarea would also strip the first newline. #}
-  <div data-page-markdown hidden>{{ markdown }}</div>
+  {# HTML normalizes raw carriage returns to LF before resolving character references. #}
+  <div data-page-markdown hidden>{% for part in markdown.split('\r') %}{% if !loop.first %}&#13;{% endif %}{{ part }}{% endfor %}</div>
 </article>
 
 <aside aria-label="{{ i18n.text("web-page-navigation") }}" class="mt-8 space-y-6 text-sm lg:mt-0 lg:w-64 lg:shrink-0 lg:sticky lg:top-20 lg:max-h-[calc(100vh-6rem)] lg:overflow-y-auto">

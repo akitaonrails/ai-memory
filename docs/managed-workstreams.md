@@ -512,9 +512,9 @@ its new name even while the old project exists on the server. A successful
 `run` saves the new link.
 
 If the server is temporarily unavailable, saved links and scan results
-remain selectable and a launch from the picker degrades exactly like any other
-`run` (see [Degraded offline launches](#degraded-offline-launches)) rather
-than failing closed; pass `--require-server` to refuse the launch instead.
+remain selectable. A name-based launch from the picker can continue offline.
+A launch selected by project ID requires a reachable server. See
+[Degraded offline launches](#degraded-offline-launches).
 
 After `rename-project`, a checkout's marker can still name the old project. The
 picker lists the saved link under the new name and launches it by the project
@@ -982,11 +982,17 @@ active run.
 
 ## Degraded offline launches
 
-When the ai-memory server is unreachable (a remote homelab down for
-maintenance, a VPN that is not up), `ai-memory run` does not abort. It probes
-the server first (any HTTP answer counts as reachable, so an older build
-without `/healthz` still passes), prints one loud warning naming the server
-URL and what the degraded run means, and launches the harness anyway:
+An explicit `--project-id` or a cached checkout binding selected for the
+launch requires a reachable server for both resumed and new workstreams.
+The server authorizes and confirms the selected project ID. The degraded
+launch journal and spooled hook events recover by workspace and project name.
+If you intend to use name-based routing, pass `--project NAME` to
+`ai-memory run`. This selects the name in place of the cached binding.
+
+The managed launcher first sends `GET /healthz`. Any HTTP answer counts as
+reachable, including a 404 from an older server. If the probe fails, a
+name-based launch can continue offline unless the server is explicitly
+required. The launcher prints the URL it tried and starts the harness.
 
 - **Unavailable during the run**: no workstream lease or cross-harness context
   packet, immediate transcript import, or handoff delivery. Nothing that needs
@@ -1075,10 +1081,17 @@ When the server is reachable but the journal is unreadable, `recover` still
 drains the hook spool. It preserves the journal for repair, reports its error
 alongside the spool counts, and exits with status 1.
 
-To restore the strict behavior (fail with the usual "could not reach …"
-diagnosis and never start the agent), pass `--require-server`, set
-`run.require_server = true` in `config.toml`, or export
-`AI_MEMORY_RUN_REQUIRE_SERVER=true`.
+To require a reachable server for a name-based launch, pass `--require-server`,
+set `run.require_server = true` in `config.toml`, or export
+`AI_MEMORY_RUN_REQUIRE_SERVER=true`. The error gives the probe URL and the
+agent never starts.
+
+Both the offline warning and the error when the server is required name the
+URL the probe requested, `<server>[<base path>]/healthz`. The client log records each probe
+with its URL, result and elapsed time: a failed probe at `warn`, so the default
+log level shows it, and an answered one at `debug`. A refused connection fails
+in milliseconds; a host that never answers takes the 2-second probe timeout
+and logs `timed_out=true`.
 
 ## Native identity privacy
 

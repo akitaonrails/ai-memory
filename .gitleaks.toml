@@ -62,6 +62,13 @@ regexes = [
     # inside the value rather than in the key.
     '''FAKEfake0123456789[A-Za-z0-9]*={0,2}''',
     '''xoxb-1234567890-abcdefghij''',
+    # npm `_auth=` and Docker `"auth"` fixtures: the base64 of `fakeuser:`, `ci:`,
+    # `fake:` and `abc:` with a FAKE password, so the encoded `:` falls on every
+    # position the sanitizer rule looks at.
+    '''ZmFrZXVzZXI6RkFLRWZha2UwMTIz''',
+    '''Y2k6RkFLRWZha2UwMTIz''',
+    '''ZmFrZTpGQUtFZmFrZTAx''',
+    '''YWJjOkZBS0UwMTIz''',
 
     # ---- Throwaway RSA key for the Vertex service-account tests ----
     # crates/ai-memory-llm/tests/support/vertex_test_service_account_key.pem
