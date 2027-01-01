@@ -279,7 +279,10 @@ from hook paths.
    scope, using observation-sized transactions. Calls and `session_usage` are
    retained. Dry-run counts without deleting. Zero disables it.
 7. The forget sweep runs on demand and on the server's `[maintenance]`
-   schedule: pages past their frontmatter `expires_at:` TTL are
+   schedule. It scans current pages in path order, releasing the reader
+   between batches of 1,024. Each batch sees a fresh snapshot. Pages added
+   behind the cursor or beyond the initial last path wait for the next pass.
+   Pages past their frontmatter `expires_at:` TTL are
    hard-deleted through the wiki layer (file + rows, pin or not);
    pages with `retention < cold_threshold` are evicted through the wiki layer,
    which removes the authoritative file and leaves a decay tombstone;

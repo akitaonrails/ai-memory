@@ -34,6 +34,10 @@ version in [`docs/changelog/`](docs/changelog/):
   older versions. The search can skip ranking pages the filters exclude
   without dropping repeated terms from the prompt. (#3368)
 
+- Changed the forget sweep and dream pass to read 1,024 pages at a time.
+  Other reads can run between batches, and the planner no longer holds
+  the entire project's frontmatter in memory. (#3412)
+
 - Refused Vertex AI credentials files whose `token_uri` points at a plain
   `http` host off loopback. The token exchange used to POST the refresh
   token, client secret or signed assertion to whatever endpoint the file named,
