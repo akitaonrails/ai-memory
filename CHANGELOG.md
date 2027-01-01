@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed FTS5 searches such as `TITLE:alpha` and `Body : 東京` that returned
   matches outside the requested column. Both filters now accept any
-  capitalization, including in CJK and Arabic searches.
+  capitalization, including in CJK and Arabic searches. (#3540)
 
 ## [3.8.6] - 2027-01-01
 
