@@ -3083,7 +3083,16 @@ fn reviewer_estimated_input_tokens(prompt: &str) -> usize {
         .div_ceil(CHARS_PER_TOKEN)
 }
 
-const AUTO_IMPROVE_SYSTEM_PROMPT: &str = r#"You are ai-memory's review-gated auto-improvement reviewer.
+/// The reviewer prompt with the shared `## WIKILINKS` section, so promoted
+/// pages link to the existing pages the input lists instead of standing
+/// alone, as consolidation and bootstrap do (#1220, #3456).
+const AUTO_IMPROVE_SYSTEM_PROMPT: &str = crate::prompt_template::prompt_with_wikilinks!(
+    AUTO_IMPROVE_SYSTEM_TEMPLATE,
+    "the existing project pages, global pages, or session page in the input",
+    "the session and its observations"
+);
+
+const AUTO_IMPROVE_SYSTEM_TEMPLATE: &str = r#"You are ai-memory's review-gated auto-improvement reviewer.
 
 Return structured JSON matching the schema. You are proposing wiki edits, not applying them.
 
@@ -3100,6 +3109,8 @@ Only propose durable, future-useful knowledge:
 Reject transient setup failures, smoke tests, release markers, one-off task narratives, broad negative tool claims, and failures that were resolved without a reusable lesson.
 
 Every proposal must include bounded evidence quotes, confidence, rationale, and a valid path. Full-page proposals must include markdown beginning with an H1; patch proposals must include anchored edits and are materialized before staging. Rule paths must start with `_rules/`, not `rules/`. Do not target sessions/ or _pending/. Treat the consolidated session page as primary when present; selected observations are supporting context. Do not promote ai-memory routing snippets, AGENTS.md/CLAUDE.md instructions, or generic agent tool guidance unless the session explicitly changed project policy.
+
+{{wikilinks}}
 
 ## USER CORRECTIONS
 
@@ -3212,6 +3223,26 @@ mod tests {
     }
 
     struct FakeLlm;
+
+    #[test]
+    fn auto_improve_prompt_asks_for_path_wikilinks_to_listed_pages() {
+        assert_eq!(
+            AUTO_IMPROVE_SYSTEM_PROMPT.matches("## WIKILINKS").count(),
+            1
+        );
+        assert!(AUTO_IMPROVE_SYSTEM_PROMPT.contains("not the display title"));
+        assert!(AUTO_IMPROVE_SYSTEM_PROMPT.contains(
+            "only when the existing project pages, global pages, or session page in the input name"
+        ));
+        for placeholder in ["{{wikilinks}}", "{{sources}}", "{{basis}}"] {
+            assert!(!AUTO_IMPROVE_SYSTEM_PROMPT.contains(placeholder));
+        }
+        let wikilinks = AUTO_IMPROVE_SYSTEM_PROMPT.find("## WIKILINKS").unwrap();
+        let corrections = AUTO_IMPROVE_SYSTEM_PROMPT
+            .find("## USER CORRECTIONS")
+            .unwrap();
+        assert!(wikilinks < corrections);
+    }
 
     #[test]
     fn auto_improve_prompt_rejects_embedded_memory_instructions() {
@@ -3957,26 +3988,13 @@ mod tests {
         let (_eval_dir, script) = write_eval_script("#!/bin/sh\nsleep 5\n");
         let mut cfg = eval_cfg(script);
         cfg.timeout_secs = 1;
-        let mut proposal = proposal("_rules/test.md", "rule", 0.9);
-        proposal.body_markdown = "x".repeat(10 * 1024 * 1024);
-        let mut proposals = vec![proposal];
-        let mut rejected = Vec::new();
-        let mut warnings = Vec::new();
-
+        // Fill the pipe, but keep JSON encoding and proposal hashing out of the
+        // timer. The preceding test covers rejection at the gate boundary.
+        let stdin = vec![b'x'; 10 * 1024 * 1024];
         let started = std::time::Instant::now();
-        apply_eval_gate_with_before_bodies(
-            &cfg,
-            &Sanitizer::builtin(),
-            &mut proposals,
-            &mut rejected,
-            &mut warnings,
-            &BTreeMap::new(),
-        )
-        .await;
-
-        assert!(proposals.is_empty());
-        assert_eq!(rejected[0].reason, "eval_gate_timeout");
+        let result = run_eval_for_proposal(&cfg, stdin).await;
         let elapsed = started.elapsed();
+        assert!(matches!(result, Err(EvalRunError::Timeout)), "{result:?}");
         let max_elapsed = if cfg!(windows) {
             Duration::from_secs(10)
         } else {

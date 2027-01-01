@@ -521,14 +521,26 @@ server to skip automation sessions when it harvests:
 harvest_prompts = "interactive"   # default "all"
 ```
 
-With both in place, the harvester reads no `user-prompt` from a session marked
-automation, while everything else about those sessions is unchanged: capture,
-handoff, recall, and the projects' curated pages and stack signals still feed
+The generated OpenCode plugins mark child sessions as automation when they
+identify the parent. The parent's own prompts still count as interactive.
+Leave `AI_MEMORY_SESSION_ORIGIN` unset on a shared OpenCode process to keep
+that distinction. Refresh an existing plugin with
+`ai-memory install-hooks --agent open-code --apply` and restart OpenCode.
+
+With `harvest_prompts = "interactive"`, the harvester skips `user-prompt`
+observations from sessions marked as automation. This leaves capture,
+handoff, and recall unchanged. Curated pages and stack signals still feed
 the profile. `all` (the default) harvests every session's prompts as before, so
 an install that sets neither sees no change. The signal is per session, so an
 interactive session you start by hand in the same project still contributes.
 That is unlike `contribute = false`, which takes the whole project out for
 everyone.
+
+The OMP extension marks a subagent session as automation on its own, since
+the brief the parent agent writes arrives there as the session's prompt.
+`AI_MEMORY_SESSION_ORIGIN` cannot do that for OMP: one OMP process hosts
+your session and its subagents alike. Sessions stored before the extension
+was regenerated keep no origin and stay in the harvest.
 
 ## Privacy and isolation
 

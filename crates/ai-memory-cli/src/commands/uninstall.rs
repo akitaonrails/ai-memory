@@ -242,11 +242,21 @@ fn build_plan(
         .collect();
         // A `--scope project` install lives in the checkout's gitignored
         // `.claude/settings.local.json`; sweep the one for the current
-        // directory, as the Kiro project configs below are.
+        // directory, as the Kiro project configs below are. A repo-controlled
+        // symlink is skipped: rewriting it would edit whatever file it names.
         let cwd = std::env::current_dir()
             .context(i18n.text("cli-uninstall-getting-cwd-for-hook-removal"))?;
         let project_local = install_hooks::project_claude_settings_local(&cwd);
-        if !hook_files.iter().any(|(path, _)| *path == project_local) {
+        if install_hooks::project_claude_settings_is_symlink(&project_local) {
+            eprintln!(
+                "{}",
+                crate::localization::format(
+                    i18n,
+                    "cli-uninstall-warning-skipping-symlinked-claude-settings",
+                    &[("value0", project_local.display().to_string())]
+                )
+            );
+        } else if !hook_files.iter().any(|(path, _)| *path == project_local) {
             hook_files.push((project_local, HookConfigShape::NestedHooksKey));
         }
         hook_files.extend([

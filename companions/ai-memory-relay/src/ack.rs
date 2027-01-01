@@ -37,6 +37,19 @@ pub fn outcome_counts() -> BTreeMap<String, i64> {
         .collect()
 }
 
+// Serde also reads structs from positional arrays. Without this wrapper,
+// [2] would release two events without an `accepted` field. Flattening
+// requires a map and preserves duplicate-field checks.
+#[derive(Deserialize)]
+struct Object<T> {
+    #[serde(flatten)]
+    fields: T,
+}
+
+pub(crate) fn parse(body: &[u8]) -> serde_json::Result<BatchAck> {
+    serde_json::from_slice::<Object<BatchAck>>(body).map(|ack| ack.fields)
+}
+
 /// One acknowledged event's disposition.
 #[derive(Debug, Clone, Deserialize)]
 pub struct EventResult {
@@ -45,7 +58,10 @@ pub struct EventResult {
 }
 
 fn present_results<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<EventResult>>, D::Error> {
-    Vec::<EventResult>::deserialize(d).map(Some)
+    let results = Vec::<Object<EventResult>>::deserialize(d)?;
+    Ok(Some(
+        results.into_iter().map(|result| result.fields).collect(),
+    ))
 }
 
 /// The server's ack. Unknown fields are accepted (the server may add some);

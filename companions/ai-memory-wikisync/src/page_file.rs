@@ -95,6 +95,16 @@ fn json_string(value: &str) -> String {
 /// Plain (unquoted) scalars are accepted for `title` and `tier`, the shape a
 /// person editing YAML by hand most often writes.
 pub fn parse(bytes: &[u8]) -> Result<(PageMeta, String)> {
+    parse_with_existing_tags(bytes, None)
+}
+
+/// Like [`parse`], except blank string tags are accepted when the parsed tag
+/// list matches an existing server page's string tag list verbatim (order and
+/// whitespace included), so a body-only edit can preserve exported tags.
+pub(crate) fn parse_with_existing_tags(
+    bytes: &[u8],
+    server_tags: Option<&[String]>,
+) -> Result<(PageMeta, String)> {
     let Ok(text) = std::str::from_utf8(bytes) else {
         bail!("file is not valid UTF-8");
     };
@@ -132,7 +142,18 @@ pub fn parse(bytes: &[u8]) -> Result<(PageMeta, String)> {
         }
         match key {
             "title" => meta.title = Some(scalar(key, value)?),
-            "tier" => meta.tier = Some(scalar(key, value)?).filter(|tier| tier != DEFAULT_TIER),
+            "tier" => {
+                // Match ai_memory_core::Tier before a later invalid page can
+                // interrupt a batch of MCP writes.
+                let tier = scalar(key, value)?;
+                meta.tier = match tier.as_str() {
+                    DEFAULT_TIER => None,
+                    "working" | "episodic" | "procedural" => Some(tier),
+                    _ => bail!(
+                        "unknown tier {tier:?}. Use working, episodic, semantic, or procedural"
+                    ),
+                };
+            }
             "pinned" => {
                 meta.pinned = match value {
                     "true" => true,
@@ -140,7 +161,7 @@ pub fn parse(bytes: &[u8]) -> Result<(PageMeta, String)> {
                     _ => bail!("frontmatter `pinned` must be true or false, not {value:?}"),
                 }
             }
-            "tags" => meta.tags = tags(value)?,
+            "tags" => meta.tags = tags(value, server_tags)?,
             _ => bail!(
                 "frontmatter key {key:?} is not one wikisync round-trips \
                  (title, tags, pinned, tier); remove it before importing"
@@ -183,17 +204,29 @@ fn scalar(key: &str, value: &str) -> Result<String> {
     Ok(parsed)
 }
 
-fn tags(value: &str) -> Result<Vec<String>> {
+fn tags(value: &str, server_tags: Option<&[String]>) -> Result<Vec<String>> {
     let Ok(Value::Array(items)) = serde_json::from_str::<Value>(value) else {
         bail!("frontmatter `tags` must be a list of double-quoted strings, like [\"db\", \"ops\"]");
     };
-    items
-        .into_iter()
-        .map(|item| match item {
-            Value::String(tag) if !tag.trim().is_empty() => Ok(tag),
+    let mut parsed = Vec::with_capacity(items.len());
+    let mut first_blank: Option<Value> = None;
+    for item in items {
+        match item {
+            Value::String(tag) => {
+                if tag.trim().is_empty() && first_blank.is_none() {
+                    first_blank = Some(Value::String(tag.clone()));
+                }
+                parsed.push(tag);
+            }
             other => bail!("frontmatter tag {other} is not a non-empty string"),
-        })
-        .collect()
+        }
+    }
+    if let Some(blank) = first_blank
+        && server_tags != Some(parsed.as_slice())
+    {
+        bail!("frontmatter tag {blank} is not a non-empty string");
+    }
+    Ok(parsed)
 }
 
 #[cfg(test)]
@@ -283,6 +316,7 @@ mod tests {
             ("---\ntitle: \"\\n\"\n---\n", "non-empty"),
             ("---\ntitle: a\rb\n---\n", "one line"),
             ("---\ntier: \"a\\nb\"\n---\n", "one line"),
+            ("---\ntier: \"Working\"\n---\n", "unknown tier"),
         ] {
             let err = parse(file.as_bytes()).unwrap_err().to_string();
             assert!(err.contains(needle), "{file:?}: {err}");
@@ -293,5 +327,39 @@ mod tests {
                 .to_string()
                 .contains("UTF-8")
         );
+    }
+
+    #[test]
+    fn blank_tags_are_accepted_only_when_matching_server_tags_verbatim() {
+        let server = vec!["db".to_string(), String::new(), "ops".to_string()];
+        let unchanged = "---\ntags: [\"db\", \"\", \"ops\"]\n---\n# Edited\n";
+        let (meta, body) = parse_with_existing_tags(unchanged.as_bytes(), Some(&server)).unwrap();
+        assert_eq!(meta.tags, server);
+        assert_eq!(body, "# Edited\n");
+
+        // Removing the blank tag succeeds even though the list changed.
+        let cleaned = "---\ntags: [\"db\", \"ops\"]\n---\n# Edited\n";
+        let (meta, _) = parse_with_existing_tags(cleaned.as_bytes(), Some(&server)).unwrap();
+        assert_eq!(meta.tags, vec!["db".to_string(), "ops".to_string()]);
+
+        // Any change in order, whitespace, or membership while keeping a blank tag is refused.
+        for file in [
+            "---\ntags: [\"\", \"db\", \"ops\"]\n---\n",
+            "---\ntags: [\"db\", \" \", \"ops\"]\n---\n",
+            "---\ntags: [\"db\", \"\", \"ops\", \"extra\"]\n---\n",
+            "---\ntags: [\"db\", \"\"]\n---\n",
+            "---\ntags: [\" db \", \"\", \"ops\"]\n---\n",
+        ] {
+            let err = parse_with_existing_tags(file.as_bytes(), Some(&server))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("non-empty string"), "{file:?}: {err}");
+        }
+
+        // Without an existing server tag list (new file), blank tags stay refused.
+        let err = parse_with_existing_tags(unchanged.as_bytes(), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("non-empty string"), "{err}");
     }
 }

@@ -556,6 +556,65 @@ fn commit_blob_entries(
         .to_string()
 }
 
+#[test]
+fn code_stale_checks_present_sources_even_when_the_index_skips_them() {
+    let dir = TempDir::new().unwrap();
+    let repo = git2::Repository::init(dir.path()).unwrap();
+    let commit = commit_blob_entries(
+        &repo,
+        &[
+            (".gitattributes", b"*.txt text eol=crlf\n"),
+            ("src/a.txt", b"base\n"),
+        ],
+        "record LF source",
+    );
+    let pages = [PageWithSourceFiles {
+        path: "decisions/eol.md".into(),
+        title: "EOL normalization".into(),
+        tier: Tier::Semantic,
+        kind: None,
+        source_files: vec![PageSource {
+            path: "src/a.txt".into(),
+            commit,
+        }],
+    }];
+
+    let path = Path::new("src/a.txt");
+    let file = dir.path().join(path);
+    let index_path = repo.path().join("index");
+    let mut index = repo.index().unwrap();
+    let check_copy = || {
+        let before = fs::read(&index_path).unwrap();
+        fs::write(&file, b"base\r\n").unwrap();
+        assert!(inspect_source_files_in_repo(dir.path(), &pages).is_empty());
+
+        fs::write(&file, b"edited\r\n").unwrap();
+        let drifts = inspect_source_files_in_repo(dir.path(), &pages);
+        assert_eq!(drifts.len(), 1);
+        assert_eq!(drifts[0].status, CodeStaleStatus::Modified);
+        assert_eq!(fs::read(&index_path).unwrap(), before);
+    };
+
+    let mut entry = index.get_path(path, 0).unwrap();
+    entry.flags |= git2::IndexEntryFlag::VALID.bits();
+    index.add(&entry).unwrap();
+    index.write().unwrap();
+    check_copy();
+
+    entry.flags &= !git2::IndexEntryFlag::VALID.bits();
+    entry.flags_extended |= git2::IndexEntryExtendedFlag::SKIP_WORKTREE.bits();
+    index.add(&entry).unwrap();
+    index.write().unwrap();
+    check_copy();
+
+    // A copy left behind by `git rm --cached` can also be ignored.
+    index.remove_path(path).unwrap();
+    index.write().unwrap();
+    check_copy();
+    fs::write(dir.path().join(".gitignore"), "src/a.txt\n").unwrap();
+    check_copy();
+}
+
 #[tokio::test]
 async fn code_stale_normalizes_crlf_working_tree_via_gitattributes_and_autocrlf() {
     // Part 1: `.gitattributes` `eol=crlf` + glob-character path + binary file + `run_lint`.

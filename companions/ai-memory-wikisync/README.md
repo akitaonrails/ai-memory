@@ -63,7 +63,9 @@ ai-memory-wikisync sync ... --apply --propagate-deletes
   The tool never runs git, never commits, and never pushes. The printed
   commands are quoted for a POSIX shell (`/bin/sh`, or Git Bash on Windows),
   so a `--dest` containing spaces or an apostrophe stays a single argument
-  when copied.
+  when copied. The suggested `git add` and `git rm` commands use
+  `--literal-pathspecs` so Git treats a directory like `wiki[1]` literally
+  and leaves a neighboring `wiki1` alone.
 - `--include FAMILY` is a strict, explicit allowlist of top-level wiki
   families: a directory (`_rules`, `decisions`, …) or the exact filename of a
   top-level Markdown page (`--include roadmap.md` selects `roadmap.md`;
@@ -92,6 +94,7 @@ Only the fields `memory_write_page` accepts and this tool round-trips appear:
 any), `pinned` (when true), and `tier` (when it is not the default
 `semantic`). A title the server derives from the body's first `# ` heading
 or the path is left out, so after an import it still follows the heading.
+This includes pages whose server frontmatter has a null or blank `title`.
 A `title:` line an earlier version exported for such a title is dropped on
 the next import or, in a clone without sync state, rewritten away; one you
 add in Git is sent as the page's title. The values are JSON strings and
@@ -102,8 +105,10 @@ import, because the tool clears whatever a write omits. Server-generated keys
 
 All local bookkeeping lives in one state file,
 `.ai-memory-wikisync/state.json` (mode 0600, atomically replaced after
-each successful write batch): per page, the SHA-256 of the bytes last
-written plus the server `ETag` and version id observed at that write.
+each successful write batch). For each page it stores SHA-256 hashes of
+the bytes last written and the server's parsed frontmatter, plus the
+server `ETag` and version ID. Older entries still load. The next export
+or sync with `--apply` reads the full page to fill in the missing hash.
 If the server accepts an import but reading it back fails, sync also
 records the hash of the expected export. Before applying another edit or
 propagating a deletion, it checks both the version ID and the exported
@@ -134,7 +139,9 @@ This section describes `plan` and `export`; `sync` adds the rules under
 - **API-only.** Documented read-only `/api/v1` endpoints (incremental
   `recent` listing with cursor paging, single-page reads with
   `ETag`/`If-None-Match` revalidation; when a legacy server returns a limited
-  `recent` array, the full `pages` listing is fetched instead). No admin routes,
+  `recent` array, the full `pages` listing is fetched instead). If a full
+  page response arrives without an `ETag`, the next run fetches the page
+  again instead of reusing an earlier version's `ETag`. No admin routes,
   and `plan` and `export` never write to the server. `401`/`403`/`404` become
   clear errors; page count
   and body size are bounded per run.
@@ -195,6 +202,9 @@ Safety rules:
   (a conflict, an invalid file) blocks the whole batch.
 - **Frontmatter is required to import.** A file without it would clear the
   page's title, tags and pin on the server, so it is refused.
+  If you set `tier`, use `working`, `episodic`, `semantic` (the default),
+  or `procedural`. An unknown tier blocks the batch during planning and
+  makes `sync --check` exit with code 4.
 - **Metadata the write cannot carry is protected.** A server page with any
   frontmatter key other than `title`, `tier`, `pinned`, `tags`, `type`,
   `generated` and `last_modified_by` (a consolidated page's `summary` or
@@ -246,8 +256,10 @@ Safety rules:
   again. With it, a side is deleted only if it is unchanged since the last
   sync; a delete against an edit is a conflict like any other. When both
   server version IDs are available, a newer version conflicts with a
-  repository delete even if only unexported metadata changed. Pages gone
-  from both sides drop out of the state.
+  repository delete even if only unexported metadata changed. With a saved
+  frontmatter hash, sync also detects changes to fields such as `abstract`
+  before the index assigns a new ID. A backlink change alone does not
+  block deletion. Pages gone from both sides drop out of the state.
 - **Delete safety.** More than `--max-deletes` deletes (default 10) refuses
   the whole run. A pin in the server's wiki file or index blocks deletion
   unless you pass `--prefer repo`. A file is deleted only through the
@@ -328,6 +340,9 @@ ai-memory-wikisync uninstall-hook --dest docs/wiki [--hooks-dir DIR]
   `core.hooksPath` is set in the repository's config, the install is refused:
   pass `--hooks-dir` with that directory, or `--print` the block for your hook
   manager.
+- Workspace, project, destination and family names starting with a dash
+  stay attached to their option in the generated command (for example,
+  `--dest='-wiki'`). Run `install-hook` again to update an existing hook.
 - No token is ever written (`--token` is refused; the hook reads
   `AI_MEMORY_AUTH_TOKEN` when it runs), every argument is single-quoted, and
   newlines or NUL are refused. The file is replaced atomically, with mode
