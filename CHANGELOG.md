@@ -42,6 +42,12 @@ version in [`docs/changelog/`](docs/changelog/):
   built from the `id` of a query hit in place of its `path`. The not-found
   error now says which path to read. (#3516)
 
+- Fixed `repair-backfill-timestamps` reopening a finished session. Once the
+  repair moved the end before the imported observations, the project session
+  list, recent session activity and the interrupted-session lookup read those
+  observations as new work. Work already covered by the session's close count
+  now leaves it closed, and a real later prompt still reopens it. (#3485)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
