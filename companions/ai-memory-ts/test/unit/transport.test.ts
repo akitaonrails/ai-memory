@@ -254,6 +254,20 @@ describe("timeouts and aborts", () => {
     assert.equal(server.requests.length, 0);
   });
 
+  for (const method of ["status", "callTool"] as const) {
+    it(`rejects an invalid ${method} timeout before starting a handshake`, async () => {
+      const server = new FakeServer();
+      const memory = client(server);
+      for (const timeoutMs of [0, -1, 1.5, NaN, 2_147_483_648]) {
+        const call = method === "status"
+          ? memory.status({}, { timeoutMs })
+          : memory.callTool("memory_status", {}, { timeoutMs });
+        await assert.rejects(call, ConfigError);
+      }
+      assert.equal(server.requests.length, 0);
+    });
+  }
+
   it("honours a per-call timeout override", async () => {
     const server = new FakeServer();
     server.tools.set("memory_status", (_args, request) => hang(request));

@@ -13,9 +13,9 @@ import {
   type SessionInfo,
   type ToolIndex,
 } from "./capabilities.js";
-import { AbortError, ArgumentError, ConfigError, ProtocolError, TimeoutError, ToolError } from "./errors.js";
+import { AbortError, ArgumentError, ProtocolError, TimeoutError, ToolError } from "./errors.js";
 import { resolveScope, type Scope } from "./scope.js";
-import type { CallOptions, Transport } from "./transport.js";
+import { validateCallOptions, type CallOptions, type Transport } from "./transport.js";
 
 /** Drop `undefined` entries so they never reach the wire. */
 export function wire(entries: Record<string, unknown>): Record<string, unknown> {
@@ -43,8 +43,6 @@ export function argsObject<T extends object>(value: T | undefined, where: string
   return value;
 }
 
-const MAX_TIMEOUT_MS = 2_147_483_647;
-
 /** Wait for client-owned initialization without lending it a caller's cancellation. */
 function waitForShared<T>(shared: Promise<T>, options?: CallOptions): Promise<T> {
   const signal = options?.signal;
@@ -52,14 +50,6 @@ function waitForShared<T>(shared: Promise<T>, options?: CallOptions): Promise<T>
     return Promise.reject(new AbortError("aborted by the caller while waiting for initialization", false));
   }
   const timeoutMs = options?.timeoutMs;
-  if (
-    timeoutMs !== undefined &&
-    (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_TIMEOUT_MS)
-  ) {
-    return Promise.reject(
-      new ConfigError(`timeoutMs must be an integer between 1 and ${MAX_TIMEOUT_MS}`),
-    );
-  }
   if (signal === undefined && timeoutMs === undefined) return shared;
 
   return new Promise<T>((resolve, reject) => {
@@ -138,9 +128,7 @@ export class Core {
     send: (info: T) => Promise<R>,
     options?: CallOptions,
   ): Promise<R> {
-    if (options?.signal?.aborted === true) {
-      throw new AbortError("aborted by the caller before initialization", false);
-    }
+    validateCallOptions(options ?? {});
     const deadline = options?.timeoutMs === undefined ? undefined : performance.now() + options.timeoutMs;
     for (;;) {
       const pending = current();
@@ -158,10 +146,8 @@ export class Core {
   }
 
   /** `initialize` + `tools/list`, probed once per client and cached. */
-  toolIndex(options?: CallOptions): Promise<ToolIndex> {
-    if (options?.signal?.aborted === true) {
-      return Promise.reject(new AbortError("aborted by the caller before initialization", false));
-    }
+  async toolIndex(options: CallOptions = {}): Promise<ToolIndex> {
+    validateCallOptions(options);
     return waitForShared(this.#probe(), options);
   }
 
