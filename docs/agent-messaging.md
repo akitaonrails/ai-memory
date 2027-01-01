@@ -716,6 +716,11 @@ CLI senders keep `to_agent: null` and claim as before. The harness selector
 routes a request inside an authorized project. It is not a per-person
 confidentiality boundary.
 
+Expand a message in Received or Sent to see the sender's classification
+and any supporting evidence alongside the message. The classification is
+`unknown` when the sender supplied none. The inline editor keeps evidence
+separate from the message body.
+
 A queued message can be edited from the Received view. Edit takes it out of the
 queue, so no harness can collect it, and opens its subject and text in an inline
 editor. "Save and requeue" sends the new text through the same sanitizer, size
