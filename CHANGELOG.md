@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserved the exit codes of `ai-memory-wikisync sync --check` when a
+  pipe reader closes early. The command used to panic instead of reporting
+  whether the checkout was in sync, had drifted or was blocked. (#986)
+
 ## [3.8.6] - 2027-01-01
 
 ### Fixed
