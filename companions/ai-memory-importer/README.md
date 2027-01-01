@@ -111,10 +111,13 @@ reserved family.
 Obsidian export writes: `memories/`, `lessons/`, `crystals/` and `sessions/`,
 each page with YAML frontmatter and `[[id]]` wikilinks. The generated `MOC.md`
 index is skipped. In prose, a wikilink to another imported page is rewritten to
-its new path and a link to anything else becomes plain text. In a table,
-`[[beta\|Beta]]` keeps the escaped pipe so the link stays in one cell. Rerunning
-the import repairs links an earlier importer reduced to labels if the stored
-body still matches that earlier output. Code blocks and inline code spans
+its new path and a link to anything else becomes plain text. A full vault
+path takes precedence over a shortcut. For example, `[[memories/team]]`
+links to `memories/team.md` even when `memories/archive/team.md` also exists.
+In a table, `[[beta\|Beta]]` keeps the escaped pipe so the link stays in one
+cell. Rerunning the import repairs misdirected links and links reduced to
+labels if the stored body still matches the earlier output.
+Code blocks and inline code spans
 stay literal, including examples inside lists and block quotes
 and spans that cross line breaks. `--workspace` and `--project` name the one
 destination.

@@ -274,6 +274,7 @@ pub(crate) fn plan(
     // Every way the export spells a link to a page: its id, its file stem,
     // and the MOC's `<folder>/<stem>` form.
     let mut links: HashMap<String, String> = HashMap::new();
+    let mut shadowed_paths = HashMap::new();
     for page in &pages {
         let target = link_target(&page.path);
         let stem = page
@@ -300,12 +301,25 @@ pub(crate) fn plan(
         ] {
             links.entry(alias).or_insert_with(|| target.clone());
         }
+        // An earlier subfolder can claim a real path as a shortcut, e.g.
+        // memories/archive/team.md claims memories/team before team.md.
+        // Keep the old lookup intact to recognize unedited imports on rerun.
+        let source = page.rel.trim_end_matches(".md");
+        if links.get(source) != Some(&target) {
+            shadowed_paths.insert(source.to_owned(), target);
+        }
     }
 
+    let old_resolve = |target: &str| links.get(target.trim_end_matches(".md")).cloned();
     let mut planned = Vec::with_capacity(pages.len());
     for page in pages {
-        let resolve = |target: &str| links.get(target.trim_end_matches(".md")).cloned();
-        let linked = rewrite_wikilinks(&page.body, resolve);
+        let linked = rewrite_wikilinks(&page.body, |target| {
+            let name = target.trim_end_matches(".md");
+            shadowed_paths
+                .get(name)
+                .or_else(|| links.get(name))
+                .cloned()
+        });
         let body = ai_memory_client::sanitize_external_text(&linked);
         let title = first_h1_line(&body)
             .map(|title| one_line(title, MAX_EXPLICIT_TITLE_CHARS))
@@ -334,13 +348,16 @@ pub(crate) fn plan(
         let previous = page
             .body
             .contains(r"\|")
-            .then(|| super::rewrite_wikilinks_outside_code(&page.body, resolve, false));
+            .then(|| super::rewrite_wikilinks_outside_code(&page.body, old_resolve, false));
+        let previous_paths =
+            (!shadowed_paths.is_empty()).then(|| rewrite_wikilinks(&page.body, old_resolve));
         for legacy_linked in [
-            rewrite_wikilinks_legacy(&page.body, resolve),
-            rewrite_wikilinks_by_line(&page.body, resolve),
+            rewrite_wikilinks_legacy(&page.body, old_resolve),
+            rewrite_wikilinks_by_line(&page.body, old_resolve),
         ]
         .into_iter()
         .chain(previous)
+        .chain(previous_paths)
         {
             if legacy_linked == linked {
                 continue;
@@ -834,6 +851,49 @@ pub(crate) mod tests {
                 .iter()
                 .all(|page| page["versions"][0]["status"] == "planned")
         );
+    }
+
+    #[test]
+    fn explicit_vault_paths_win_over_shortcuts_from_earlier_subfolders() {
+        let td = tempdir().unwrap();
+        put(
+            td.path(),
+            "memories/archive/team.md",
+            "---\nid: old-team\n---\n# Old",
+        );
+        put(
+            td.path(),
+            "memories/team.md",
+            "---\nid: live-team\n---\n# New",
+        );
+        put(
+            td.path(),
+            "memories/roster.md",
+            concat!(
+                "See [[memories/team.md|Current]], [[memories/archive/team]] and [[old-team]].\n",
+                "\n| Team |\n| --- |\n| [[memories/team\\|Today]] |\n",
+            ),
+        );
+        let plan = plan(td.path(), &dest(), "notes", None).unwrap();
+        let roster = plan
+            .pages
+            .iter()
+            .find(|p| p.path == "notes/memories/roster.md")
+            .unwrap();
+        let version = &roster.versions[0];
+        assert!(
+            version.body.starts_with(concat!(
+                "See [[notes/memories/team|Current]], [[notes/memories/archive/team]] ",
+                "and [[notes/memories/archive/team]].\n",
+                "\n| Team |\n| --- |\n| [[notes/memories/team\\|Today]] |\n",
+            )),
+            "{}",
+            version.body
+        );
+        let previous = version
+            .body
+            .replace("notes/memories/team", "notes/memories/archive/team");
+        assert!(version.previous_bodies.contains(&previous));
     }
 
     #[test]

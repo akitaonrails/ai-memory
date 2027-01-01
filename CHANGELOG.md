@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `ai-memory-importer agentmemory-vault` redirecting a full vault path
+  to a file with the same name in a subfolder. Rerunning the import repairs
+  affected links on unedited pages. (#3451)
+
 ## [3.8.6] - 2027-01-01
 
 ### Fixed
