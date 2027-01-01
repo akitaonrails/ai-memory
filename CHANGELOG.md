@@ -34,6 +34,10 @@ version in [`docs/changelog/`](docs/changelog/):
   sessions keep the FTS-first join so a rare term stays proportional to the
   matches. (#3462)
 
+- Fixed search results for groups with spaces inside the parentheses.
+  `alpha NOT ( beta OR gamma )` now excludes the same pages as
+  `alpha NOT (beta OR gamma)`. (#3477)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
