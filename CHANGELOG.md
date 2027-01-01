@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `ai-memory-importer document` leaving Excel escapes in cached
+  text results of XLSX formulas. Carriage returns now become spaces and
+  literal strings such as `_x000D_` retain their spelling.
+
 ## [3.8.6] - 2027-01-01
 
 ### Fixed
