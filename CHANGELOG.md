@@ -224,23 +224,13 @@ version in [`docs/changelog/`](docs/changelog/):
   them in the first checkout's or the root's project. Against a server without
   `GET /scope` the plugin keeps the project it resolved itself. (#3144)
 
-- Fixed three credential formats that were stored in clear: the password of a
-  `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
-  `config.json`. The server and the client companions now redact them.
-  An edited or line-numbered `.netrc` entry and `npm config set _auth VALUE`
-  are covered too. `"auth": true`, `"auth": "userOnly"` and `_auth=${NPM_AUTH}`
-  stay as written. (#3279, #3351)
+- Sped up raw observation searches when no wiki page matches. Both the
+  primary and CJK indexes now skip matches before the project's first
+  observation and after its last. (#3368)
 
-- Refused Vertex AI credentials files whose `token_uri` points at a plain
-  `http` host off loopback. The token exchange used to POST the refresh
-  token, client secret or signed assertion to whatever endpoint the file named,
-  in clear text. `https` endpoints and loopback `http` endpoints still work,
-  and a file without `token_uri` still uses Google's default. (#3354)
+## [3.8.6] - 2027-01-01
 
-- Clarified failed launch probes for projects selected by ID. The error now
-  names the project ID, says whether it came from `--project-id` or the
-  checkout's saved binding, and explains why that requires a reachable
-  server. (#3349)
+### Fixed
 
 - Fixed `ai-memory-wikisync sync` importing earlier pages before the
   server rejected an unknown `tier` in a later file. Sync now refuses
@@ -461,6 +451,13 @@ version in [`docs/changelog/`](docs/changelog/):
   observations as new work. Work already covered by the session's close count
   now leaves it closed, and a real later prompt still reopens it. (#3485)
 
+- Fixed three credential formats that were stored in clear: the password of a
+  `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
+  `config.json`. The server and the client companions now redact them.
+  An edited or line-numbered `.netrc` entry and `npm config set _auth VALUE`
+  are covered too. `"auth": true`, `"auth": "userOnly"` and `_auth=${NPM_AUTH}`
+  stay as written. (#3279, #3351)
+
 - Fixed the `ai-memory-wikisync` post-merge hook skipping sync when a
   workspace, project, destination or included family started with a dash.
   Run `install-hook` again to update an affected hook. (#3395)
@@ -521,6 +518,12 @@ version in [`docs/changelog/`](docs/changelog/):
   matched only a configured stopword. The auxiliary index now applies
   the same stopword list as the primary search. (#3447)
 
+- Refused Vertex AI credentials files whose `token_uri` points at a plain
+  `http` host off loopback. The token exchange used to POST the refresh
+  token, client secret or signed assertion to whatever endpoint the file named,
+  in clear text. `https` endpoints and loopback `http` endpoints still work,
+  and a file without `token_uri` still uses Google's default. (#3354)
+
 - Fixed `ai-memory-importer document` dropping the date from XLSX cells
   formatted with a month and a time, such as `mmm hh:mm`. Two entries
   at the same time in different months now keep their distinct dates.
@@ -575,6 +578,11 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed `AND`, `OR` and `NOT` next to a quoted phrase in search.
   `alpha NOT"beta"` used to search for the word `NOT` instead of excluding
   pages containing `beta`. (#3479)
+
+- Clarified failed launch probes for projects selected by ID. The error now
+  names the project ID, says whether it came from `--project-id` or the
+  checkout's saved binding, and explains why that requires a reachable
+  server. (#3349)
 
 - Fixed the TypeScript SDK sending `null` filters from JavaScript as the
   word `null` in observation and token usage queries. Unset filters and
@@ -10614,7 +10622,8 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.8.5...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.8.6...HEAD
+[3.8.6]: https://github.com/akitaonrails/ai-memory/compare/v3.8.5...v3.8.6
 [3.8.5]: https://github.com/akitaonrails/ai-memory/compare/v3.8.4...v3.8.5
 [3.8.4]: https://github.com/akitaonrails/ai-memory/compare/v3.8.3...v3.8.4
 [3.8.3]: https://github.com/akitaonrails/ai-memory/compare/v3.8.2...v3.8.3
