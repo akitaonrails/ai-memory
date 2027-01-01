@@ -14,7 +14,7 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Fixed the Received and Sent views in `/web/inbox` omitting the sender's
-  classification and supporting evidence when expanding a message. (#1428)
+  classification and supporting evidence when expanding a message. (#3556)
 
 ## [3.8.6] - 2027-01-01
 
