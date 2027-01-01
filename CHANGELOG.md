@@ -173,7 +173,7 @@ version in [`docs/changelog/`](docs/changelog/):
   sessions as automation and keep capturing their prompts. The default
   `"all"` still harvests them. (#3416)
 
-- The OMP extension now marks a subagent's session as automation, so
+- Marked an OMP subagent's session as automation, so
   `[profile] harvest_prompts = "interactive"` no longer harvests the brief the
   parent agent wrote as your own preference. Setting
   `AI_MEMORY_SESSION_ORIGIN=automation` could not do this, because one OMP
@@ -365,13 +365,6 @@ version in [`docs/changelog/`](docs/changelog/):
   checkout's saved binding, and explains why that requires a reachable
   server. (#3349)
 
-### Security
-
-- `ai-memory restore` no longer brings back a file named `HEAD` outside the
-  wiki's own `.git`, so no restored wiki folder can act as a git repository
-  with its own configuration. The left-out files are listed with the other
-  git files a restore skips. (GHSA-9657-r2vm-25gv)
-
 - Fixed the TypeScript SDK sending `null` filters from JavaScript as the
   word `null` in observation and token usage queries. Unset filters and
   paging options now use server defaults. (#3357)
@@ -468,6 +461,13 @@ version in [`docs/changelog/`](docs/changelog/):
 - Sped up raw observation searches when no wiki page matches. Both the
   primary and CJK indexes now skip matches before the project's first
   observation and after its last. (#3368)
+
+### Security
+
+- `ai-memory restore` no longer brings back a file named `HEAD` outside the
+  wiki's own `.git`, so no restored wiki folder can act as a git repository
+  with its own configuration. The left-out files are listed with the other
+  git files a restore skips. (GHSA-9657-r2vm-25gv)
 
 ## [3.8.5] - 2026-12-27
 
