@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the TypeScript SDK silently dropping `includeExpired: true` and
+  `includeSuperseded: true` in `api.search` and `api.searchExplain`. These
+  methods now direct callers to `memory.query` before making a request. (#773)
+
 ## [3.8.6] - 2027-01-01
 
 ### Fixed

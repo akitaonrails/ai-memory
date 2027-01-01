@@ -273,6 +273,25 @@ describe("api listings and search", () => {
     assert.deepEqual(await memory.api.search(current), []);
   });
 
+  it("refuses version flags before HTTP search can silently omit matches", async () => {
+    const { server, memory } = setup();
+    server.routes.set("GET /api/v1/search", () => json([]));
+    server.routes.set("POST /api/v1/search/explain", () => json({ hits: [], streams_active: [] }));
+    const scopes = [{ workspace: "demo", project: "app" }];
+    for (const flag of ["includeExpired", "includeSuperseded"]) {
+      const args = { query: "retry", [flag]: true };
+      const refused = (err: unknown) =>
+        err instanceof ArgumentError && err.message.includes(flag) && err.message.includes("query");
+      await assert.rejects(memory.api.search(args), refused);
+      await assert.rejects(memory.api.searchExplain({ ...args, scopes }), refused);
+    }
+    assert.equal(server.requests.length, 0);
+
+    const current = { query: "retry", includeExpired: false, includeSuperseded: false };
+    assert.deepEqual(await memory.api.search(current), []);
+    assert.deepEqual((await memory.api.searchExplain({ ...current, scopes })).hits, []);
+  });
+
   it("raises ProtocolError on invalid JSON", async () => {
     const { server, memory } = setup();
     server.routes.set("GET /api/v1/workspaces", () => text("<html>"));

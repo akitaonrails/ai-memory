@@ -60,6 +60,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed `api.search` and `api.searchExplain` silently ignoring
+  `includeExpired: true` or `includeSuperseded: true`. Both methods now
+  raise `ArgumentError` and point to `memory.query`. (#773)
+
 - Fixed `api.observations`, `api.usage`, and `api.sessionUsage` sending
   null filters and paging options from JSON. These could hide all matches,
   trigger an HTTP 400 response, or throw a `TypeError` for `kinds`. (#3357)
