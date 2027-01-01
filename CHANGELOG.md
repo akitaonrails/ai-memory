@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed incomplete handoff listings in the TypeScript SDK when a root
   caller reused the owner option from another method. The SDK now
-  raises `ArgumentError` and names the option the method accepts.
+  raises `ArgumentError` and names the option the method accepts. (#3543)
 
 ## [3.8.6] - 2027-01-01
 
