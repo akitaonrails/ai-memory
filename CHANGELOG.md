@@ -16,7 +16,7 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed the Hermes plugin treating Windows home routes such as
   `C:/Work/Équipe` and `C:/Work/équipe` as duplicates and rejecting the
   entire route map. It now ignores only ASCII case, as the native hooks
-  do for drive and UNC paths. (#3340)
+  do for drive and UNC paths. (#3546)
 
 ## [3.8.6] - 2027-01-01
 
