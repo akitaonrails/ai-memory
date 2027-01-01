@@ -524,16 +524,28 @@ fn fts_terms(query: &str) -> impl Iterator<Item = &str> {
 }
 
 /// A lone ORDER BY rank lets FTS5 score and sort every match before the
-/// join discards old versions and out-of-scope pages. For long prompts
+/// join discards old versions and out-of-scope rows. For long prompts
 /// (#3368), break ties by rowid so SQLite sorts the filtered hits instead.
 /// Keep the native rank order for shorter queries: the outer sort can
 /// build excerpts for rows that later fall out of the top candidates.
-fn page_fts_order(query: &str) -> &'static str {
+fn filter_before_ranking(query: &str) -> bool {
     const MIN_FILTER_FIRST_TERMS: usize = 128;
-    if fts_terms(query).nth(MIN_FILTER_FIRST_TERMS - 1).is_some() {
+    fts_terms(query).nth(MIN_FILTER_FIRST_TERMS - 1).is_some()
+}
+
+fn page_fts_order(query: &str) -> &'static str {
+    if filter_before_ranking(query) {
         "pages_fts.rank, pages_fts.rowid"
     } else {
         "pages_fts.rank"
+    }
+}
+
+fn observation_fts_order(query: &str) -> &'static str {
+    if filter_before_ranking(query) {
+        "observations_fts.rank, observations_fts.rowid"
+    } else {
+        "observations_fts.rank"
     }
 }
 
@@ -5424,6 +5436,7 @@ impl ReaderPool {
             };
             let excerpt = FtsSnippet::new(&fts_query, 24);
             let snippet_sql = excerpt.sql("observations_fts");
+            let order = observation_fts_order(&fts_query);
             let mut stmt = tx.prepare(&format!(
                 "SELECT observations.id, observations.session_id, observations.kind, \
                         observations.title, \
@@ -5435,7 +5448,7 @@ impl ReaderPool {
                    AND observations_fts.rowid BETWEEN ?5 AND ?6 \
                    AND observations.workspace_id = ?2 \
                    AND observations.project_id = ?3{owner_clause} \
-                 ORDER BY observations_fts.rank \
+                 ORDER BY {order} \
                  LIMIT ?4",
             ))?;
             let actor = match &owner_filter {
@@ -21378,6 +21391,54 @@ mod tests {
         let (expected, _) = run(&long, "pages_fts.rank");
         let (actual, sorts) = run(&long, super::page_fts_order(&long));
         assert_eq!(actual.len(), 20);
+        assert_eq!(actual, expected);
+        assert_eq!(sorts, 1);
+    }
+
+    #[test]
+    fn long_raw_prompts_sort_after_filtering_interleaved_projects() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE observations(project_id INTEGER);
+             CREATE VIRTUAL TABLE observations_fts USING fts5(body);
+             WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<61)
+             INSERT INTO observations SELECT n%3 FROM ids;
+             INSERT INTO observations_fts(rowid, body)
+             SELECT rowid, CASE WHEN rowid%2 = 0 THEN 'alpha beta' ELSE 'alpha' END
+             FROM observations;",
+        )
+        .unwrap();
+
+        let run = |query: &str, order: &str| {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT observations.rowid, observations_fts.rank, \
+                            highlight(observations_fts, 0, '[', ']') \
+                     FROM observations_fts \
+                     CROSS JOIN observations ON observations.rowid = observations_fts.rowid \
+                     WHERE observations_fts MATCH ?1 AND observations_fts.rowid BETWEEN 1 AND 61 \
+                       AND observations.project_id = 1 ORDER BY {order} LIMIT 7"
+                ))
+                .unwrap();
+            let rows = stmt
+                .query_map([query], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, f64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            (rows, stmt.get_status(rusqlite::StatementStatus::Sort))
+        };
+        let short = ["alpha"; 127].join(" OR ");
+        assert_eq!(run(&short, super::observation_fts_order(&short)).1, 0);
+        let long = format!("{short} OR beta");
+        let (expected, _) = run(&long, "observations_fts.rank");
+        let (actual, sorts) = run(&long, super::observation_fts_order(&long));
+        assert_eq!(actual.len(), 7);
         assert_eq!(actual, expected);
         assert_eq!(sorts, 1);
     }

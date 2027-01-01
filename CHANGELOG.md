@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Reduced the cost of long `memory_query` prompts when the raw observation
+  fallback scans rows from interleaved projects. SQLite now filters those
+  matches before ranking them, keeping repeated terms and their BM25 weights.
+
 ## [3.8.6] - 2027-01-01
 
 ### Fixed
