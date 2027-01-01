@@ -33,6 +33,10 @@ the `windows` or `full-ci` label, and on nightly or manual runs.
 
 ## Usage
 
+`plan`, `export`, and `sync` read pages through `/api/v1`. Start the server
+with `ai-memory serve --transport http --enable-api`. If you already use
+`--enable-web`, the API is enabled too.
+
 ```bash
 # Always start with a dry-run: lists create/update/unchanged, writes nothing.
 ai-memory-wikisync plan \

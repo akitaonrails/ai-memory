@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `ai-memory-wikisync` suggesting a different workspace or project
+  when the server returned a bare 404. It now points to the server URL
+  and the flags that enable the HTTP API. (#2972)
+
 ## [3.8.6] - 2027-01-01
 
 ### Fixed
