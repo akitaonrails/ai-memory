@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Stopped `ai-memory-eval retrieval --qa` from reporting an A/B accuracy
   change when the two runs graded different questions. Each run still
-  reports its own QA scores and retrieval metrics. (#772)
+  reports its own QA scores and retrieval metrics. (#3550)
 
 ## [3.8.6] - 2027-01-01
 
