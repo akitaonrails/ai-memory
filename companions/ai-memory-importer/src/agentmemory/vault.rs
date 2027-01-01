@@ -321,10 +321,7 @@ pub(crate) fn plan(
                 .cloned()
         });
         let body = ai_memory_client::sanitize_external_text(&linked);
-        let title = first_h1_line(&body)
-            .map(|title| one_line(title, MAX_EXPLICIT_TITLE_CHARS))
-            .filter(|title| !title.is_empty())
-            .unwrap_or_else(|| one_line(&page.id, MAX_EXPLICIT_TITLE_CHARS));
+        let title = vault_title(&body, &page.id);
         let (kind, tier, tags) = match page.record {
             "memory" => {
                 let memory_type = yaml_string(&page.frontmatter, "type").unwrap_or_default();
@@ -376,7 +373,7 @@ pub(crate) fn plan(
                 key,
                 source_id: page.id,
                 version,
-                title: ai_memory_client::sanitize_external_text(&title),
+                title,
                 body,
                 kind: kind.to_owned(),
                 tier,
@@ -418,6 +415,39 @@ fn count_unexported(root: &Path, dropped: &mut BTreeMap<String, usize>) -> Resul
         *dropped.entry(reason.into()).or_default() += 1;
     }
     Ok(())
+}
+
+fn vault_title(body: &str, id: &str) -> String {
+    let title = first_h1_line(body)
+        .map(|title| one_line(title, MAX_EXPLICIT_TITLE_CHARS))
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| one_line(id, MAX_EXPLICIT_TITLE_CHARS));
+    ai_memory_client::sanitize_external_text(&title)
+}
+
+/// A link repair replaces the frontmatter too. Compare against the old body
+/// because a link in the heading can change the title in the new rendering.
+pub(super) fn matches_previous_import(
+    version: &PlannedVersion,
+    page: &crate::mcp::ReadPage,
+) -> bool {
+    if !version.previous_bodies.contains(&page.body) {
+        return false;
+    }
+    let fm = &page.frontmatter;
+    fm["title"] == vault_title(&page.body, &version.source_id)
+        && fm["tags"] == serde_json::json!(version.tags)
+        && fm["kind"] == version.kind
+        && fm["tier"] == version.tier
+        && fm.as_object().is_some_and(|fields| {
+            fields.keys().all(|key| {
+                // The server supplies the OKF type and generation stamp.
+                matches!(
+                    key.as_str(),
+                    "title" | "tags" | "kind" | "tier" | "type" | "generated"
+                )
+            })
+        })
 }
 
 fn string_list(map: &YamlMap, key: &str) -> Vec<String> {
@@ -1016,7 +1046,12 @@ pub(crate) mod tests {
             vec![crate::agentmemory::mock::StoredVersion {
                 page_id: "legacy-v1".into(),
                 body: legacy_body.clone(),
-                arguments: serde_json::Value::Null,
+                arguments: serde_json::json!({
+                    "title": alpha.versions[0].title,
+                    "tags": alpha.versions[0].tags,
+                    "kind": alpha.versions[0].kind,
+                    "tier": alpha.versions[0].tier,
+                }),
             }],
         );
         let manifest = td.path().join("manifest.json");
@@ -1038,6 +1073,25 @@ pub(crate) mod tests {
                 .len(),
             2
         );
+
+        // A title or tag edit alone leaves the previous body byte-identical.
+        for (field, edit) in [
+            ("title", serde_json::json!("Edited title")),
+            ("tags", serde_json::json!(["custom"])),
+        ] {
+            let edited = MockServer::start(&[("w", "p")]);
+            let mut page = chain[0].clone();
+            page.arguments[field] = edit;
+            edited
+                .state()
+                .pages
+                .insert(("w".into(), "p".into(), alpha.path.clone()), vec![page]);
+            let error = run(args(td.path(), &edited.url, &manifest))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("did not write"), "{error:#}");
+            assert_eq!(edited.state().chain("w", "p", &alpha.path).len(), 1);
+        }
 
         // An edited earlier page is still refused.
         let server_edited = MockServer::start(&[("w", "p")]);

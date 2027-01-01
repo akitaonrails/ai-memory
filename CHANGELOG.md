@@ -15,7 +15,8 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed `ai-memory-importer agentmemory-vault` redirecting a full vault path
   to a file with the same name in a subfolder. Rerunning the import repairs
-  affected links on unedited pages. (#3451)
+  affected links only when the old body and imported metadata still match.
+  (#3451)
 
 ## [3.8.6] - 2027-01-01
 

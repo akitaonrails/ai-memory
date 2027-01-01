@@ -116,9 +116,10 @@ path takes precedence over a shortcut. For example, `[[memories/team]]`
 links to `memories/team.md` even when `memories/archive/team.md` also exists.
 In a table, `[[beta\|Beta]]` keeps the escaped pipe so the link stays in one
 cell. Rerunning the import repairs misdirected links and links reduced to
-labels if the stored body still matches the earlier output.
-Code blocks and inline code spans
-stay literal, including examples inside lists and block quotes
+labels if the stored body, title, tags, kind and tier still match the
+earlier output. The repair also stops if the page has extra metadata
+besides the server's type and generation stamp. Code blocks and inline
+code spans stay literal, including examples inside lists and block quotes
 and spans that cross line breaks. `--workspace` and `--project` name the one
 destination.
 
