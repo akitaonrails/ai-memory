@@ -104,9 +104,11 @@ option value.
 
 If the history crosses workspaces and the destination already has a project
 with the old name, the notice suggests a temporary rename before the move.
-This also applies when the old name is a Git alias of the target. For example,
-moving `default/api` to `team/acme-api` can require a rename because the server
-also recognizes `github.com/acme/api` by the name `api`.
+This also applies when the old name is a Git alias. For example, moving
+`default/api` to `team/platform` can require a rename if `team/other-api`
+already answers to `api`. The project list omits aliases, so when the
+destination has projects and the name looks free, the plugin checks it
+with one session-list request limited to one row.
 
 Leave out `--confirm` to preview the merge. It keeps sessions, observations and
 page history, and it moves everything in the old project, so check the preview

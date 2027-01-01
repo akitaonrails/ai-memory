@@ -77,7 +77,8 @@ def split_notice(
         move = f"--project-id {old_id} {_name_arg('--to-workspace', new_workspace)} --confirm"
         # Any project with the source name blocks a lossless move (#1713).
         # The session-start capture may not have registered the target yet.
-        taken = {str(row.get("project_name")) for row in client.projects(new_workspace)}
+        destination = client.projects(new_workspace)
+        taken = {str(row.get("project_name")) for row in destination}
         taken.add(new_project)
         # move-project resolves both Git keys, even though /projects lists
         # only the stored name. Reserve the target's legacy basename too
@@ -85,7 +86,11 @@ def split_notice(
         if params.get("identity_src") == "git_remote" and identity and _accepted_remote(identity):
             taken.add(path_style_name(identity))
             taken.add(path_style_name(identity.rsplit("/", 1)[-1]))
-        if old_project in taken:
+        # A different repository may own the source name as an alias.
+        # Only check it for an actual split into a nonempty workspace.
+        if old_project in taken or (
+            destination and client._resolves_project(new_workspace, old_project)
+        ):
             taken.update(project_ids)
             temporary = f"{old_project}-hermes-old"
             suffix = 2

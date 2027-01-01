@@ -179,31 +179,41 @@ class AiMemoryClient:
             return []
         return [row for row in data if isinstance(row, dict)] if isinstance(data, list) else []
 
+    def _session_page(
+        self, workspace: str, project: str, *, limit: int, offset: int = 0
+    ) -> list[dict[str, Any]] | None:
+        path = (
+            f"/api/v1/workspaces/{quote(workspace, safe='')}"
+            f"/projects/{quote(project, safe='')}/sessions"
+        )
+        try:
+            resp = self._client.get(
+                path, params={"include_open": "true", "limit": limit, "offset": offset}
+            )
+            resp.raise_for_status()
+            sessions = resp.json()["sessions"]
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+            log.debug("ai-memory session list failed: %s", exc)
+            return None
+        return sessions if isinstance(sessions, list) else None
+
+    def _resolves_project(self, workspace: str, project: str) -> bool:
+        """The session route resolves aliases, even for a project with no sessions."""
+        return self._session_page(workspace, project, limit=1) is not None
+
     def has_hermes_sessions(self, workspace: str, project: str, cwd: str | None) -> bool:
         """Whether Hermes stored a session for exactly this ``cwd`` in a project.
 
         Another repository's folder of the same name does not count.
         """
-        path = (
-            f"/api/v1/workspaces/{quote(workspace, safe='')}"
-            f"/projects/{quote(project, safe='')}/sessions"
-        )
         # The API caps each page at 100 and returns no total.
         limit = 100
         offset = 0
         previous = None
         for _ in range(_MAX_SESSION_PAGES):
-            try:
-                resp = self._client.get(
-                    path, params={"include_open": "true", "limit": limit, "offset": offset}
-                )
-                resp.raise_for_status()
-                sessions = resp.json()["sessions"]
-            except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
-                log.debug("ai-memory session list failed: %s", exc)
-                return False
+            sessions = self._session_page(workspace, project, limit=limit, offset=offset)
             # A server that ignores offset must not block session startup forever.
-            if not isinstance(sessions, list) or sessions == previous:
+            if sessions is None or sessions == previous:
                 return False
             if any(
                 isinstance(session, dict)
