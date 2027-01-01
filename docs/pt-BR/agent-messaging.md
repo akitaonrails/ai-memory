@@ -217,6 +217,16 @@ o pop recusa. O filtro vale só para a caixa de entrada. A resposta traz
 `claimable_only: true` quando o filtro rodou; a CLI recusa uma resposta sem
 isso, que é o que um servidor antigo, que ignora o parâmetro, devolve.
 
+### Listar mensagens sem o corpo
+
+Passe `include_body: false` para `memory_message_list`, ou `include_body=false`
+para `GET /messages`, para listar apenas os metadados. Na CLI, use
+`message list --omit-body --json`. Cada entrada omite `body` e `evidence` e
+inclui `body_chars`, o número de caracteres Unicode do corpo. Se a mensagem
+tiver evidências, `evidence_chars` informa o tamanho delas. As mesmas mensagens
+são retornadas na mesma ordem, com qualquer combinação de filtros e paginação.
+O padrão continua retornando o conteúdo completo, assim como `memory_message_pop`.
+
 ### Conferindo o próprio claim depois de perder a resposta
 
 Um pop pode ser confirmado no servidor e perder a resposta no caminho de

@@ -152,6 +152,9 @@ pub(crate) struct ListQuery {
     mailbox: String,
     #[serde(default = "default_limit")]
     limit: usize,
+    /// Return message bodies and evidence; false replaces them with their lengths.
+    #[serde(default = "default_include_body")]
+    include_body: bool,
     /// Inbox only: list just the mail this claimant could pop (#2856).
     #[serde(default)]
     claimable_only: bool,
@@ -173,6 +176,25 @@ fn default_box() -> String {
 
 const fn default_limit() -> usize {
     50
+}
+
+const fn default_include_body() -> bool {
+    true
+}
+
+/// Serialized list entries, optionally without the body and evidence.
+pub(crate) fn listed_messages<T: serde::Serialize>(messages: &[T], include_body: bool) -> Value {
+    let mut value = json!(messages);
+    if !include_body && let Some(entries) = value.as_array_mut() {
+        for obj in entries.iter_mut().filter_map(Value::as_object_mut) {
+            for (field, count) in [("body", "body_chars"), ("evidence", "evidence_chars")] {
+                if let Some(Value::String(text)) = obj.remove(field) {
+                    obj.insert(count.to_owned(), json!(text.chars().count()));
+                }
+            }
+        }
+    }
+    value
 }
 
 /// `GET /messages` and `GET /admin/messages`: pending mail, oldest first.
@@ -216,7 +238,10 @@ pub(crate) async fn list(
             .list_messages(ws, proj, mailbox, limit)
             .await
             .map_err(|e| internal_err(e.to_string()))?;
-        return Ok((StatusCode::OK, Json(json!({ "messages": messages }))));
+        return Ok((
+            StatusCode::OK,
+            Json(json!({ "messages": listed_messages(&messages, query.include_body) })),
+        ));
     }
     if mailbox != ai_memory_core::MessageBox::Inbox {
         return Err(bad_request("claimable_only applies to the inbox only"));
@@ -251,7 +276,10 @@ pub(crate) async fn list(
         .map_err(|e| internal_err(e.to_string()))?;
     Ok((
         StatusCode::OK,
-        Json(json!({ "messages": messages, "claimable_only": true })),
+        Json(json!({
+            "messages": listed_messages(&messages, query.include_body),
+            "claimable_only": true
+        })),
     ))
 }
 

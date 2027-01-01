@@ -247,6 +247,30 @@ mod slow {
         assert_eq!(inbox_b[0]["subject"].as_str(), Some("export endpoint"));
         assert_eq!(inbox_b[0]["state"].as_str(), Some("pending"));
 
+        let summary = run_cli(
+            &[
+                "message",
+                "list",
+                "--workspace",
+                WORKSPACE,
+                "--project",
+                RECIPIENT,
+                "--omit-body",
+                "--json",
+            ],
+            data_dir.path(),
+            home.path(),
+            None,
+            &base,
+        );
+        let summary: Value = serde_json::from_str(&summary).expect("summary list");
+        let mut expected = inbox_b.clone();
+        let entry = expected[0].as_object_mut().unwrap();
+        entry.remove("body");
+        entry.remove("evidence");
+        entry.insert("body_chars".into(), json!(body.chars().count()));
+        assert_eq!(summary, Value::Array(expected));
+
         // Recipient-only visibility: not in A's inbox, not in the bystander's.
         assert!(
             list(data_dir.path(), home.path(), &base, SENDER, false).is_empty(),

@@ -2138,6 +2138,11 @@ struct MessageListArgs {
     /// filter ran.
     #[serde(default)]
     claimable_only: Option<bool>,
+    /// Return each message's body and evidence (default true). Pass false to
+    /// omit them and return `body_chars` and, when present, `evidence_chars`
+    /// instead. Does not change which messages are listed.
+    #[serde(default)]
+    include_body: Option<bool>,
     /// Instead of listing, check whether THIS session claimed the message with
     /// this exact id in this inbox, for a pop whose response was lost.
     /// Returns `{ "receipt": { "result": "claimed_by_caller", "claimed_at" } }`
@@ -9580,7 +9585,7 @@ impl AiMemoryServer {
         the last id from one page to read the next; an unknown or foreign id \
         returns an empty page. Follow the \
         client-aware project-scope instructions (static clients pass `workspace` \
-        + `project`). Expired mail is not listed. Pass `claimable_only=true` (inbox \
+        + `project`). Pass `include_body=false` to omit `body` and `evidence` and get `body_chars` and `evidence_chars` instead (lengths in Unicode characters). Expired mail is not listed. Pass `claimable_only=true` (inbox \
         only) to see just the mail THIS session could pop: shared mail, mail for \
         its harness and mail for its session, decided by the pop's own rule; \
         static clients add `agent` / `session_id` as for memory_message_pop, and any \
@@ -9734,7 +9739,10 @@ impl AiMemoryServer {
         if claimable_only {
             obj.insert("claimable_only".to_owned(), serde_json::Value::Bool(true));
         }
-        obj.insert("messages".to_owned(), serde_json::json!(messages));
+        obj.insert(
+            "messages".to_owned(),
+            crate::messages::listed_messages(&messages, args.include_body.unwrap_or(true)),
+        );
         ok_json(&serde_json::Value::Object(obj))
     }
 
@@ -14608,6 +14616,7 @@ mod tests {
                         project: None,
                         workspace: None,
                         claimable_only: None,
+                        include_body: None,
                         receipt_for: None,
                         agent: None,
                         session_id: None,
@@ -14619,6 +14628,53 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(scratch_inbox["messages"].as_array().unwrap().len(), 0);
+
+        let list_args = |include_body: Option<bool>, after_id: Option<String>| -> MessageListArgs {
+            serde_json::from_value(serde_json::json!({
+                "workspace": "default",
+                "project": "project-b",
+                "include_body": include_body,
+                "after_id": after_id,
+                "limit": 1
+            }))
+            .unwrap()
+        };
+        let full = call_tool_json(
+            server
+                .memory_message_list(Parameters(list_args(None, None)), test_optional_parts())
+                .await
+                .unwrap(),
+        );
+        let summary = call_tool_json(
+            server
+                .memory_message_list(
+                    Parameters(list_args(Some(false), None)),
+                    test_optional_parts(),
+                )
+                .await
+                .unwrap(),
+        );
+        let mut expected = full.clone();
+        let entry = expected["messages"][0].as_object_mut().unwrap();
+        let body = entry.remove("body").unwrap();
+        entry.insert(
+            "body_chars".into(),
+            serde_json::json!(body.as_str().unwrap().chars().count()),
+        );
+        entry.remove("evidence");
+        assert_eq!(summary, expected);
+
+        let after = full["messages"][0]["id"].as_str().unwrap().to_owned();
+        let next = call_tool_json(
+            server
+                .memory_message_list(
+                    Parameters(list_args(Some(false), Some(after))),
+                    test_optional_parts(),
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!(next["messages"], serde_json::json!([]));
 
         // project-b pops it exactly once, fenced with the untrusted notice.
         let popped = call_tool_json(
@@ -14806,6 +14862,7 @@ mod tests {
                         project: Some("project-b".into()),
                         workspace: Some("default".into()),
                         claimable_only: None,
+                        include_body: None,
                         receipt_for: None,
                         agent: None,
                         session_id: None,
@@ -14862,6 +14919,7 @@ mod tests {
                         project: Some("project-b".into()),
                         workspace: Some("default".into()),
                         claimable_only: None,
+                        include_body: None,
                         receipt_for: None,
                         agent: None,
                         session_id: None,
@@ -14916,6 +14974,7 @@ mod tests {
                         project: Some("project-b".into()),
                         workspace: Some("default".into()),
                         claimable_only: None,
+                        include_body: None,
                         receipt_for: None,
                         agent: None,
                         session_id: None,
@@ -14972,6 +15031,7 @@ mod tests {
                         project: Some("project-b".into()),
                         workspace: Some("default".into()),
                         claimable_only: None,
+                        include_body: None,
                         receipt_for: None,
                         agent: None,
                         session_id: None,
@@ -15025,6 +15085,7 @@ mod tests {
                         project: Some("scratch".into()),
                         workspace: Some("default".into()),
                         claimable_only: None,
+                        include_body: None,
                         receipt_for: None,
                         agent: None,
                         session_id: None,
@@ -15101,6 +15162,7 @@ mod tests {
                         project: Some("project-b".into()),
                         workspace: Some("default".into()),
                         claimable_only: None,
+                        include_body: None,
                         receipt_for: None,
                         agent: None,
                         session_id: None,

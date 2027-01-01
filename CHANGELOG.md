@@ -13,6 +13,9 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added `include_body=false` to `memory_message_list` and `GET /messages`, and
+  `ai-memory message list --omit-body`, to omit message bodies and evidence and
+  return their lengths instead (#3551).
 - Added `[run] jail_bearer_token_file` to configure a dedicated
   least-privilege bearer token file (for example an `aim_` API key) that
   `ai-memory run` injects as `AI_MEMORY_AUTH_TOKEN` when re-execing inside
