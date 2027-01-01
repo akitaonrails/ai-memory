@@ -109,6 +109,6 @@ pub async fn run(config: &Config, args: LintArgs) -> Result<()> {
         },
     )
     .await?;
-    println!("{}", serde_json::to_string_pretty(&report)?);
+    crate::terminal::outln!("{}", serde_json::to_string_pretty(&report)?)?;
     Ok(())
 }

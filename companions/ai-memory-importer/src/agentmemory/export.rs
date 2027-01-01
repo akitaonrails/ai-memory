@@ -442,6 +442,7 @@ pub(crate) async fn run(args: ExportArgs) -> Result<()> {
             project: session.destination.project.clone(),
             planned_events: session.events.len(),
             accepted_events: 0,
+            outcomes: BTreeMap::new(),
             status: RunStatus::Planned,
         })
         .collect();
@@ -508,12 +509,13 @@ pub(crate) async fn run(args: ExportArgs) -> Result<()> {
         };
         let entry = &mut manifest.hook_sessions[index];
         entry.accepted_events = delivery.ack.accepted_count();
+        delivery.ack.record_outcomes(&mut entry.outcomes);
         if !delivery.status.is_success() || !delivery.ack.accepted_every_event(session.events.len())
         {
             entry.status = RunStatus::Failed;
             let error = anyhow!(
                 "hook batch for session {} returned HTTP {} and accepted {} of {} events; rerun to resume",
-                session.source_session_id,
+                display_session_id(&session.source_session_id),
                 delivery.status,
                 entry.accepted_events,
                 session.events.len()
@@ -531,6 +533,13 @@ pub(crate) async fn run(args: ExportArgs) -> Result<()> {
             "replayed {} observation session(s) through /hook/batch",
             plan.hook_sessions.len()
         );
+        let mut totals = BTreeMap::new();
+        for session in &manifest.hook_sessions {
+            for (outcome, count) in &session.outcomes {
+                *totals.entry(outcome.clone()).or_default() += count;
+            }
+        }
+        crate::print_hook_outcomes(&totals);
     }
     Ok(())
 }

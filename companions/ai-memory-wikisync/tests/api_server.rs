@@ -38,6 +38,7 @@ struct FixturePage {
     tier: String,
     pinned: bool,
     frontmatter: serde_json::Value,
+    backlinks: Vec<serde_json::Value>,
 }
 
 impl FixturePage {
@@ -51,6 +52,7 @@ impl FixturePage {
             tier: "semantic".to_string(),
             pinned: false,
             frontmatter: json!({}),
+            backlinks: Vec::new(),
         }
     }
 }
@@ -77,6 +79,8 @@ struct Fixture {
     unreachable: Option<&'static str>,
     /// Interrupt a single page read, including the readback after an import.
     fail_on_read: Option<(&'static str, usize)>,
+    /// Omit the validator on one full response, as an intermediary might.
+    omit_etag_on_read: Option<(&'static str, usize)>,
     /// Rewrite this page's body on its Nth read (1-based), to simulate an
     /// edit landing between a sync's classification and its write.
     edit_on_read: Option<(&'static str, usize)>,
@@ -132,6 +136,7 @@ impl Fixture {
             project_exists: true,
             unreachable: None,
             fail_on_read: None,
+            omit_etag_on_read: None,
             edit_on_read: None,
             edit_after_read: None,
             repository_edit_on_read: Mutex::new(None),
@@ -376,7 +381,7 @@ async fn page_handler(
         "frontmatter": frontmatter,
         "body_markdown": page.body,
         "links": [],
-        "backlinks": [],
+        "backlinks": page.backlinks,
     });
     if fixture.old_server {
         document.as_object_mut().unwrap().remove("id");
@@ -404,6 +409,9 @@ async fn page_handler(
             .into_response();
     }
     fixture.page_reads_200.fetch_add(1, Ordering::SeqCst);
+    if fixture.omit_etag_on_read == Some((path.as_str(), read_count)) {
+        return Json(document).into_response();
+    }
     (
         StatusCode::OK,
         [
@@ -847,6 +855,33 @@ async fn forced_export_keeps_the_etag_of_the_bytes_it_wrote() {
     *fixture.pages.lock().unwrap() = vec![original];
     run(&export, Mode::Apply).await.unwrap();
     assert_eq!(fs::read(dest.join(path)).unwrap(), original_bytes);
+}
+
+#[tokio::test]
+async fn an_export_without_an_etag_does_not_hide_a_restored_page() {
+    let path = "decisions/db.md";
+    let original = decision();
+    let mut fixture = Fixture::with_pages(vec![original.clone()]);
+    fixture.omit_etag_on_read = Some((path, 2));
+    let (addr, fixture) = serve(fixture).await;
+    let (_tmp, dest) = temp_dest();
+    let args = sync_args(addr, &dest, None);
+    run(&args.run, Mode::Apply).await.unwrap();
+    assert!(state::load(&dest).unwrap().pages[path].etag.is_some());
+
+    fixture.update(path, |page| page.body.push_str("New version\n"));
+    run(&args.run, Mode::Apply).await.unwrap();
+    let local = fs::read_to_string(dest.join(path)).unwrap();
+    assert!(local.ends_with("New version\n"));
+
+    // A stale If-None-Match would now get a 304 for the wrong local bytes.
+    *fixture.pages.lock().unwrap() = vec![original];
+    let check = bidi::run(&args, SyncMode::Check).await.unwrap();
+    assert_eq!(check.status(), CheckStatus::Drift);
+    assert!(state::load(&dest).unwrap().pages[path].etag.is_none());
+    sync(addr, &dest).await.unwrap();
+    assert_eq!(fs::read_to_string(dest.join(path)).unwrap(), DECISION_FILE);
+    assert!(state::load(&dest).unwrap().pages[path].etag.is_some());
 }
 
 #[tokio::test]
@@ -1651,6 +1686,32 @@ async fn sync_creates_new_repo_pages_only_with_frontmatter() {
 }
 
 #[tokio::test]
+async fn sync_refuses_an_unknown_tier_before_importing_any_page() {
+    let (addr, fixture) = serve(Fixture::with_pages(vec![])).await;
+    let (_tmp, dest) = temp_dest();
+    fs::create_dir_all(dest.join("decisions")).unwrap();
+    fs::write(
+        dest.join("decisions/a.md"),
+        "---\ntier: working\n---\n# A\n",
+    )
+    .unwrap();
+    let second = dest.join("decisions/b.md");
+    fs::write(&second, "---\ntier: procedual\n---\n# B\n").unwrap();
+
+    let args = sync_args(addr, &dest, None);
+    let check = bidi::run(&args, SyncMode::Check).await.unwrap();
+    assert_eq!(check.status(), CheckStatus::Blocked);
+    let err = sync(addr, &dest).await.expect_err("unknown tier");
+    assert!(err.to_string().contains("refused"), "{err}");
+    assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 0);
+
+    fs::write(&second, "---\ntier: \"procedural\"\n---\n# B\n").unwrap();
+    sync(addr, &dest).await.expect("corrected tier");
+    assert_eq!(fixture.page("decisions/a.md").unwrap().tier, "working");
+    assert_eq!(fixture.page("decisions/b.md").unwrap().tier, "procedural");
+}
+
+#[tokio::test]
 async fn sync_protects_wiki_edits_before_the_index_gets_a_new_version_id() {
     for delete in [false, true] {
         let mut page = decision();
@@ -1838,6 +1899,164 @@ async fn sync_refuses_to_drop_server_tags_on_a_body_only_edit() {
         );
         assert_eq!(fs::read_to_string(path).unwrap(), edit);
     }
+}
+
+#[tokio::test]
+async fn sync_preserves_exported_blank_tags_on_body_only_edit() {
+    for tags in [
+        json!(["db", "", "ops"]),
+        json!([""]),
+        json!(["   "]),
+        json!(["\t"]),
+        json!(["\u{00a0}"]),
+        json!([" db "]),
+    ] {
+        let mut page = decision();
+        page.frontmatter["tags"] = tags.clone();
+        page.pinned = false;
+        let unrelated = FixturePage::new("decisions/other.md", "# Other\nOriginal.\n");
+        let (addr, fixture) = serve(Fixture::with_pages(vec![page, unrelated])).await;
+        let (_tmp, dest) = temp_dest();
+        let args = sync_args(addr, &dest, None);
+
+        sync(addr, &dest).await.expect("initial export");
+        assert_eq!(
+            bidi::run(&args, SyncMode::Check).await.unwrap().status(),
+            CheckStatus::InSync,
+            "tags: {tags}"
+        );
+
+        let path = dest.join("decisions/db.md");
+        let edit = fs::read_to_string(&path)
+            .unwrap()
+            .replace("Use Postgres.", "Edited in Git.");
+        fs::write(&path, &edit).unwrap();
+        let other_path = dest.join("decisions/other.md");
+        let other_edit = fs::read_to_string(&other_path)
+            .unwrap()
+            .replace("Original.", "Updated.");
+        fs::write(&other_path, &other_edit).unwrap();
+
+        assert_eq!(
+            bidi::run(&args, SyncMode::Check).await.unwrap().status(),
+            CheckStatus::Drift,
+            "tags: {tags}"
+        );
+        sync(addr, &dest)
+            .await
+            .expect("body-only import should succeed");
+        assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 2);
+        let updated = fixture.page("decisions/db.md").unwrap();
+        assert!(updated.body.contains("Edited in Git."));
+        assert_eq!(updated.frontmatter["tags"], tags);
+        assert!(
+            fixture
+                .page("decisions/other.md")
+                .unwrap()
+                .body
+                .contains("Updated.")
+        );
+        assert_eq!(
+            bidi::run(&args, SyncMode::Check).await.unwrap().status(),
+            CheckStatus::InSync,
+            "tags: {tags}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sync_still_refuses_new_changed_or_non_string_blank_tags() {
+    let mut page = decision();
+    page.frontmatter["tags"] = json!(["db", "", "ops"]);
+    page.pinned = false;
+    let (addr, fixture) = serve(Fixture::with_pages(vec![page])).await;
+    let (_tmp, dest) = temp_dest();
+    let args = sync_args(addr, &dest, None);
+    sync(addr, &dest).await.expect("initial export");
+
+    let path = dest.join("decisions/db.md");
+    let exported = fs::read_to_string(&path).unwrap();
+
+    // Reordering, changing whitespace, adding or dropping another tag while
+    // keeping a blank tag must still be refused.
+    for changed in [
+        "[\"\", \"db\", \"ops\"]",
+        "[\"db\", \" \", \"ops\"]",
+        "[\"db\", \"\", \"ops\", \"extra\"]",
+        "[\"db\", \"\"]",
+        "[\" db \", \"\", \"ops\"]",
+    ] {
+        let edited = exported
+            .replace("[\"db\", \"\", \"ops\"]", changed)
+            .replace("Use Postgres.", "Edited in Git.");
+        fs::write(&path, &edited).unwrap();
+        assert_eq!(
+            bidi::run(&args, SyncMode::Check).await.unwrap().status(),
+            CheckStatus::Blocked,
+            "changed tags: {changed}"
+        );
+        let err = sync(addr, &dest)
+            .await
+            .expect_err("changed blank tags refused");
+        assert!(err.to_string().contains("refused"), "{changed}: {err}");
+        assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 0);
+    }
+
+    // A brand-new local file with a blank tag is still refused.
+    fs::write(&path, &exported).unwrap();
+    let new_file = dest.join("decisions/new.md");
+    fs::write(
+        &new_file,
+        "---\ntitle: \"New\"\ntags: [\"db\", \"\"]\n---\n# New\n",
+    )
+    .unwrap();
+    assert_eq!(
+        bidi::run(&args, SyncMode::Check).await.unwrap().status(),
+        CheckStatus::Blocked
+    );
+    let err = sync(addr, &dest)
+        .await
+        .expect_err("new file blank tag refused");
+    assert!(err.to_string().contains("refused"));
+    assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 0);
+    fs::remove_file(&new_file).unwrap();
+
+    // Removing the blank tag cleans up the list and imports normally.
+    let cleaned = exported
+        .replace("[\"db\", \"\", \"ops\"]", "[\"db\", \"ops\"]")
+        .replace("Use Postgres.", "Cleaned.");
+    fs::write(&path, &cleaned).unwrap();
+    sync(addr, &dest)
+        .await
+        .expect("removing blank tag succeeds");
+    assert_eq!(
+        fixture.page("decisions/db.md").unwrap().frontmatter["tags"],
+        json!(["db", "ops"])
+    );
+
+    // Non-string server tags alongside a blank tag remain refused (#2893).
+    let mut mixed = decision();
+    mixed.frontmatter["tags"] = json!(["db", "", 2026]);
+    mixed.pinned = false;
+    let (addr2, fixture2) = serve(Fixture::with_pages(vec![mixed])).await;
+    let (_tmp2, dest2) = temp_dest();
+    let args2 = sync_args(addr2, &dest2, None);
+    sync(addr2, &dest2).await.expect("initial export");
+    let path2 = dest2.join("decisions/db.md");
+    let edit2 = fs::read_to_string(&path2)
+        .unwrap()
+        .replace("Use Postgres.", "Edited in Git.");
+    fs::write(&path2, &edit2).unwrap();
+    assert_eq!(
+        bidi::run(&args2, SyncMode::Check).await.unwrap().status(),
+        CheckStatus::Blocked
+    );
+    assert!(sync(addr2, &dest2).await.is_err());
+    assert_eq!(fixture2.mcp_writes.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        fixture2.page("decisions/db.md").unwrap().frontmatter["tags"],
+        json!(["db", "", 2026])
+    );
 }
 
 #[tokio::test]
@@ -2610,6 +2829,84 @@ async fn sync_treats_server_only_metadata_edits_as_delete_conflicts() {
 }
 
 #[tokio::test]
+async fn a_legacy_baseline_picks_up_the_frontmatter_hash_on_the_next_apply() {
+    let page = decision();
+    let path = page.path.clone();
+    let (addr, fixture) = serve(Fixture::with_pages(vec![page])).await;
+    let (_tmp, dest) = temp_dest();
+    sync(addr, &dest).await.unwrap();
+    let mut saved = state::load(&dest).unwrap();
+    let entry = saved.pages.get_mut(&path).unwrap();
+    assert!(entry.etag.is_some());
+    entry.frontmatter_hash = None;
+    state::save(&dest, &saved).unwrap();
+
+    sync(addr, &dest).await.unwrap();
+    assert!(
+        state::load(&dest).unwrap().pages[&path]
+            .frontmatter_hash
+            .is_some()
+    );
+    assert!(fixture.mcp_calls.lock().unwrap().is_empty());
+    sync(addr, &dest).await.unwrap();
+    assert_eq!(fixture.page_reads_304.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_repository_delete_conflicts_with_a_frontmatter_edit_before_reindexing() {
+    for from_export in [false, true] {
+        let mut page = decision();
+        page.pinned = false;
+        page.frontmatter["abstract"] = json!("Original abstract");
+        let path = page.path.clone();
+        let (addr, fixture) = serve(Fixture::with_pages(vec![page])).await;
+        let (_tmp, dest) = temp_dest();
+        if from_export {
+            run(&args(addr, &dest, &["decisions"]), Mode::Apply)
+                .await
+                .unwrap();
+        } else {
+            sync(addr, &dest).await.unwrap();
+        }
+        let file = dest.join(&path);
+        let original = fs::read(&file).unwrap();
+        let base = state::load(&dest).unwrap();
+
+        // The watcher has not advanced the ID. An abstract does not appear
+        // in the Git projection, so its bytes still match the baseline.
+        fixture.pages.lock().unwrap()[0].frontmatter["abstract"] = json!("Wiki edit");
+        fs::remove_file(&file).unwrap();
+        let delete = deleting_args(addr, &dest, None);
+        let check = bidi::run(&delete, SyncMode::Check).await.unwrap();
+        assert_eq!(check.status(), CheckStatus::Blocked);
+        bidi::run(&delete, SyncMode::Apply)
+            .await
+            .expect_err("conflict");
+        assert!(fixture.mcp_calls.lock().unwrap().is_empty());
+        assert_eq!(state::load(&dest).unwrap(), base);
+        assert_eq!(
+            fixture.page(&path).unwrap().frontmatter["abstract"],
+            "Wiki edit"
+        );
+
+        bidi::run(
+            &deleting_args(addr, &dest, Some(Prefer::Server)),
+            SyncMode::Apply,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read(&file).unwrap(), original);
+        // A new backlink changes the ETag without editing this page.
+        fixture.pages.lock().unwrap()[0]
+            .backlinks
+            .push(json!({"path": "notes/link.md"}));
+        fs::remove_file(&file).unwrap();
+        bidi::run(&delete, SyncMode::Apply).await.unwrap();
+        assert_eq!(fixture.mcp_deletes.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
 async fn sync_never_deletes_a_pinned_page_without_prefer_repo() {
     let mut file_only = decision();
     file_only.pinned = false;
@@ -2746,6 +3043,7 @@ async fn sync_upgrades_a_slice_one_export_without_importing() {
             etag: None,
             page_id: None,
             pending_readback: false,
+            frontmatter_hash: None,
             pending_export_hash: None,
         },
     );
@@ -2769,9 +3067,19 @@ async fn sync_upgrades_a_slice_one_export_without_importing() {
 /// the next sync rewrites the file without the line.
 #[tokio::test]
 async fn an_old_export_of_a_derived_title_does_not_pin_it_on_the_first_edit() {
+    assert_first_edit_keeps_derived_title(json!({})).await;
+}
+
+#[tokio::test]
+async fn an_old_export_with_a_null_or_blank_server_title_keeps_following_the_heading() {
+    assert_first_edit_keeps_derived_title(json!({"title": null})).await;
+    assert_first_edit_keeps_derived_title(json!({"title": "  "})).await;
+}
+
+async fn assert_first_edit_keeps_derived_title(frontmatter: serde_json::Value) {
     let mut page = decision();
     page.explicit_title = false;
-    page.frontmatter = json!({});
+    page.frontmatter = frontmatter;
     page.pinned = false;
     let version = page.id.clone();
     let (addr, fixture) = serve(Fixture::with_pages(vec![page])).await;
@@ -2787,6 +3095,7 @@ async fn an_old_export_of_a_derived_title_does_not_pin_it_on_the_first_edit() {
             etag: None,
             page_id: Some(version),
             pending_readback: false,
+            frontmatter_hash: None,
             pending_export_hash: None,
         },
     );
@@ -2959,6 +3268,38 @@ fn snapshot(root: &std::path::Path) -> BTreeMap<PathBuf, Vec<u8>> {
         }
     }
     files
+}
+
+#[tokio::test]
+async fn git_hints_keep_the_destination_literal_for_exports_and_deletes() {
+    // Quoting protects the brackets from the shell, but Git itself can
+    // also match wiki[1]/decisions/db.md against wiki1/decisions/db.md.
+    let (addr, fixture) = serve(Fixture::with_pages(vec![decision()])).await;
+    let (_tmp, dest) = temp_dest();
+    let dest = dest.with_file_name("wiki[1]");
+    let mut args = check_args(addr, &dest, &[]);
+    args[0] = "export".into();
+    args[1] = "--apply".into();
+    let (code, export) = wikisync(args.clone(), vec![]).await;
+    assert_eq!(code, 0, "{export}");
+
+    fixture.remove("decisions/db.md");
+    args[0] = "sync".into();
+    args.push("--propagate-deletes".into());
+    let (code, sync) = wikisync(args, vec![]).await;
+    assert_eq!(code, 0, "{sync}");
+
+    let path = dest.to_str().unwrap();
+    let quote = ai_memory_wikisync::paths::posix_shell_quote;
+    let add = format!("git --literal-pathspecs add -- {}", quote(path));
+    let rm = format!(
+        "git --literal-pathspecs rm --quiet --ignore-unmatch -- {}",
+        quote(&format!("{path}/decisions/db.md"))
+    );
+    assert!(
+        export.contains(&add) && sync.contains(&rm),
+        "{export}\n{sync}"
+    );
 }
 
 #[tokio::test]

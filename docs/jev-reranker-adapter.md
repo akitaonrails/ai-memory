@@ -179,6 +179,12 @@ choice probability. Leave `min_relevance` unset when the reranker
 runs through a choice adapter, and read recorded relevance as ordering
 only.
 
+The choice adapter follows the LLM reranker's reply format. By default
+it returns one `{"candidate": n, "relevance": p}` object per candidate.
+With [`rerank_llm_format = "array"`](llm-providers.md) it reads the array
+rule in the system prompt and returns the same probabilities in candidate
+order, for example `{"scores": [0.1, 0.7, 0.2]}`.
+
 Measured on one production deployment (same 102-query golden set, same
 live server and backend, end-to-end through the adapter):
 

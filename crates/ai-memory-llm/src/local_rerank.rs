@@ -32,6 +32,7 @@ use candle_nn::{
 use candle_transformers::models::modernbert::{
     ClassifierPooling, Config as ModernBertConfig, ModernBert,
 };
+use rayon::prelude::*;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokenizers::Tokenizer;
@@ -232,6 +233,7 @@ struct Inner {
     tokenizer: Tokenizer,
     device: Device,
     worker_threads: usize,
+    pool: rayon::ThreadPool,
 }
 
 /// In-process ModernBERT cross-encoder reranker (`hindsight-ai/hs-rerank-1`).
@@ -385,6 +387,14 @@ impl LocalReranker {
             .map(|c| c.get())
             .unwrap_or(4);
         let worker_threads = (cores / 2).clamp(1, 4);
+        // Candle splits each matmul over the rayon pool it runs in. On the
+        // global pool, sized to every core, the workers of one search
+        // contend for all of them (#3386).
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(cores.clamp(1, 4))
+            .thread_name(|i| format!("ai-memory-rerank-{i}"))
+            .build()
+            .map_err(|e| LlmError::UnexpectedShape(format!("building rerank thread pool: {e}")))?;
         let gate_permits = (local_capacity(cores) / 2).max(2);
         Ok(Self {
             inner: Arc::new(Inner {
@@ -398,6 +408,7 @@ impl LocalReranker {
                 tokenizer,
                 device,
                 worker_threads,
+                pool,
             }),
             gate: Arc::new(Semaphore::new(gate_permits)),
             health: None,
@@ -595,24 +606,16 @@ impl Reranker for LocalReranker {
                 let _permit = permit;
                 let workers = inner.worker_threads.min(pairs.len()).max(1);
                 let score = |doc: &str| Self::score_pair_blocking(&inner, &truncated_query, doc);
-                if workers == 1 {
-                    return score_chunk(&pairs, &request, score);
-                }
-                let chunk_size = pairs.len().div_ceil(workers);
-                let request = &request;
-                std::thread::scope(|scope| -> LlmResult<Vec<RerankScore>> {
-                    let handles: Vec<_> = pairs
-                        .chunks(chunk_size)
-                        .map(|chunk| scope.spawn(move || score_chunk(chunk, request, score)))
-                        .collect();
-                    let mut scores = Vec::with_capacity(pairs.len());
-                    for handle in handles {
-                        let chunk_scores = handle.join().map_err(|_| {
-                            LlmError::UnexpectedShape("local reranker worker panicked".into())
-                        })??;
-                        scores.extend(chunk_scores);
+                inner.pool.install(|| {
+                    if workers == 1 {
+                        return score_chunk(&pairs, &request, score);
                     }
-                    Ok(scores)
+                    let chunk_size = pairs.len().div_ceil(workers);
+                    let chunks = pairs
+                        .par_chunks(chunk_size)
+                        .map(|chunk| score_chunk(chunk, &request, score))
+                        .collect::<LlmResult<Vec<_>>>()?;
+                    Ok(chunks.into_iter().flatten().collect())
                 })
             })
             .await
@@ -861,6 +864,51 @@ mod tests {
             assert!(err.contains(target_file), "{err}");
             assert!(err.contains("does not match"), "{err}");
             std::fs::write(&path, &original).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn scores_from_the_rerank_pool_stay_with_their_candidates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = local_rerank_model_dir(tmp.path());
+        write_tiny_modernbert_files(&dir);
+        let reranker = LocalReranker::load_unverified(&dir).unwrap();
+        assert!((1..=4).contains(&reranker.inner.pool.current_num_threads()));
+
+        let candidates: Vec<RerankCandidate> = (0..9)
+            .map(|i| RerankCandidate {
+                id: format!("page-{i}.md"),
+                title: if i % 3 == 0 {
+                    "Budget".into()
+                } else {
+                    "Sunday".into()
+                },
+                snippet: "budget tooltips running sunday"
+                    .split(' ')
+                    .cycle()
+                    .skip(i)
+                    .take(i % 4 + 1)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            })
+            .collect();
+        let scores = reranker.rerank("budget", &candidates).await.unwrap();
+        assert_eq!(
+            scores.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            candidates.iter().map(|c| c.id.as_str()).collect::<Vec<_>>()
+        );
+        for (candidate, score) in candidates.iter().zip(&scores) {
+            let alone = reranker
+                .rerank("budget", std::slice::from_ref(candidate))
+                .await
+                .unwrap();
+            assert!(
+                (alone[0].relevance - score.relevance).abs() < 1e-6,
+                "{}: {} alone, {} in the batch",
+                candidate.id,
+                alone[0].relevance,
+                score.relevance
+            );
         }
     }
 

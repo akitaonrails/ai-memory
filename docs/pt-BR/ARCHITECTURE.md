@@ -150,7 +150,9 @@ a partir dos caminhos de hooks.
    esse resumo em uma página durável mais rica ou faz fan-out para um
    lote de múltiplas páginas sob `concepts/`, `decisions/`, `gotchas/`. Prompts de consolidação
    preservam o idioma natural dominante do material de origem e solicitam
-   ao modelo que conecte páginas relacionadas com wikilinks baseados em caminhos. Os prompts padrão
+   ao modelo que conecte páginas relacionadas com wikilinks baseados em caminhos. O prompt
+   do revisor do auto-improve traz a mesma orientação e aponta como destino dos links
+   as páginas existentes listadas na entrada. Os prompts padrão
    de página única e de lote iniciam o conteúdo do usuário com seus blocos
    estáveis (o texto fixo de lote, ou seja, cabeçalho + esquema de campos, e as
    instruções do projeto), seguidos pelo corpo atual / estado do slot e título, e
@@ -1567,7 +1569,8 @@ enabled = false                  # true: skip low-information session pages from
                                  # never delete); zero-LLM. false = no filtering.
 # min_chars = 16                 # near-empty floor (non-whitespace chars)
 # min_entropy_bits_per_char = 2.0
-# max_repetition_ratio = 0.7     # 1 - distinct/total tokens above this ⇒ skip
+# max_repetition_ratio = 0.7     # 1 - distinct/total tokens above this ⇒ skip,
+                                 # if the text has fewer than 32 distinct tokens
 # repetition_min_tokens = 6      # repetition check applies only above this
 
 [retrieval]                       # ranking signals; observation_stream and tool_result_weight are on by default

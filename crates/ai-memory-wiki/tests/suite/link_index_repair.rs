@@ -577,6 +577,41 @@ async fn a_version_four_store_gains_reference_links_on_repair() {
     .await;
 }
 
+#[tokio::test]
+async fn a_version_five_store_loses_links_from_html_comments_on_repair() {
+    let f = upgraded_store().await;
+    let conn = open(&f.store);
+    let (ws, proj, _) = f.code_pages[0];
+    let path = "decisions/cache.md";
+    let body = "Accepted <!-- superseded by [[decisions/other]] --> See [[notes/plain]].";
+    f.wiki
+        .write_page(request(ws, proj, path, body))
+        .await
+        .unwrap();
+    let id = latest_id(&conn, ws, proj, path);
+    conn.execute(
+        "INSERT OR IGNORE INTO links (from_page_id, to_path, link_type) \
+         VALUES (?1, 'decisions/other.md', 'references')",
+        params![id],
+    )
+    .unwrap();
+    assert_eq!(
+        targets_of(&conn, &id),
+        ["decisions/other.md", "notes/plain.md"]
+    );
+    conn.execute(
+        "INSERT INTO backfill_watermarks (name, max_rowid) \
+         VALUES ('link_index_scanner_version', 5)",
+        [],
+    )
+    .unwrap();
+
+    let summary = f.wiki.repair_link_index(|| false).await.unwrap();
+    assert!(summary.recorded, "{summary:?}");
+    assert_eq!(targets_of(&conn, &id), ["notes/plain.md"]);
+    assert_eq!(latest_id(&conn, ws, proj, path), id);
+}
+
 async fn repair_missing_link(version: i64, body: &str, missing: &str) {
     let tmp = TempDir::new().unwrap();
     let store = Store::open(tmp.path()).unwrap();

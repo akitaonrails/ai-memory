@@ -41,7 +41,7 @@ import {
 } from "./decode.js";
 import { ArgumentError, ProtocolError, ScopeError } from "./errors.js";
 import { validateScope, validateScopes, type Scope } from "./scope.js";
-import { Transport, type CallOptions, type ConnectionOptions } from "./transport.js";
+import { Transport, validateCallOptions, type CallOptions, type ConnectionOptions } from "./transport.js";
 import type {
   AcceptHandoffArgs,
   AcceptHandoffResult,
@@ -300,6 +300,12 @@ export class PagesNamespace {
       if (typeof item.body !== "string") {
         throw new ArgumentError(`${itemWhere}: body must be a string`);
       }
+      // A reused single-page object can satisfy BatchWritePage with extra
+      // fields. Omitting those fields on a whole-page write clears them.
+      const metadata: PageMetadata = item;
+      if (metadata.appliesTo !== undefined || metadata.enforcedBy !== undefined) {
+        throw new ArgumentError(`${itemWhere}: use pages.write for appliesTo or enforcedBy`);
+      }
       if ((item.expectedPageId === undefined) === (item.createOnly !== true)) {
         throw new ArgumentError(`${itemWhere}: pass exactly one of expectedPageId or createOnly`);
       }
@@ -363,6 +369,9 @@ export class PagesNamespace {
     const scope = this.#core.scope(a.scope, where);
     requireText(a.path, "path", where);
     if (typeof a.body !== "string") throw new ArgumentError(`${where}: body must be a string`);
+    if (a.createOnly !== undefined && typeof a.createOnly !== "boolean") {
+      throw new ArgumentError(`${where}: createOnly must be a boolean`);
+    }
     if (a.expectedPageId !== undefined && a.createOnly === true) {
       throw new ArgumentError(`${where}: expectedPageId and createOnly cannot be combined`);
     }
@@ -586,7 +595,9 @@ export class PagesNamespace {
    * If the first body is truncated and fits within 64,000 characters, read
    * it once more with that cap. A body that still cannot be read in full
    * causes {@link ProtocolError} before `change` is called. The same applies
-   * when the page has scalar or list frontmatter instead of a YAML mapping.
+   * when the page has scalar or list frontmatter instead of a YAML mapping,
+   * or carries `consolidated_by: "agent"` (an agent-curated session summary
+   * whose marker `pages.write` cannot preserve; use `pages.patch` instead).
    *
    * Calls `memory_read_page`, then `memory_write_page`.
    */
@@ -623,6 +634,15 @@ export class PagesNamespace {
       (typeof frontmatter !== "object" || Array.isArray(frontmatter))
     ) {
       throw new ProtocolError("pages.update cannot preserve scalar or list frontmatter. Use a YAML mapping.");
+    }
+    // An agent-curated session summary carries `consolidated_by: "agent"`,
+    // which keeps automatic SessionEnd consolidation from overwriting it.
+    // `pages.write` cannot preserve that marker, so refuse before calling
+    // `change` and point the caller to `pages.patch`.
+    if (current.frontmatter["consolidated_by"] === "agent") {
+      throw new ProtocolError(
+        "pages.update cannot preserve consolidated_by: agent on an agent-curated session summary. Use pages.patch instead.",
+      );
     }
     const delta = await change(current);
     if (delta === null || typeof delta !== "object" || Array.isArray(delta)) {
@@ -1072,6 +1092,8 @@ export class AiMemoryClient {
    */
   async capabilities(options: CapabilitiesOptions = {}): Promise<ServerCapabilities> {
     const { refresh, ...callOptions } = options;
+    // A rejected refresh must not make other callers repeat the handshake.
+    validateCallOptions(callOptions);
     if (refresh === true) {
       this.#core.forgetToolIndex();
       this.#capabilityCache = {};

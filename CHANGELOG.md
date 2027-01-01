@@ -17,6 +17,229 @@ version in [`docs/changelog/`](docs/changelog/):
   prompts for cron, subagent, and flush contexts. These contexts can use
   project-scoped recall without creating or writing a memory session.
 
+## [3.8.6] - 2027-01-01
+
+### Fixed
+
+- Fixed `ai-memory-wikisync sync` importing earlier pages before the
+  server rejected an unknown `tier` in a later file. Sync now refuses
+  the batch during planning and `--check` reports the refusal with exit
+  code 4. (#3356)
+
+- Fixed `ai-memory-wikisync sync` refusing body-only edits to exported pages
+  whose server frontmatter carried a blank tag (such as `""`, spaces, a tab
+  or a nonbreaking space). An import now accepts a blank tag only when the
+  file's tag list matches the server's string tag list verbatim, order and
+  whitespace included; new files, modified tag lists and non-string server
+  tags stay refused. (#3355)
+
+- Fixed the Hermes plugin's suggested history migration commands for
+  project and workspace names starting with a dash. The CLI now receives
+  each name as a value, so a move can finish with the intended merge. (#3370)
+
+- Fixed the TypeScript SDK's `pages.update` dropping `consolidated_by: "agent"`
+  on agent-curated session summaries, which let automatic `SessionEnd`
+  consolidation overwrite the edit. It now raises `ProtocolError` before
+  calling the change function and directs callers to `pages.patch`. (#3369)
+
+- Fixed the TypeScript SDK returning current pages when a historical query
+  was reused with `api.search` or `api.searchExplain`. Both methods now
+  reject a nonblank `asOf` and direct callers to `query`. (#3405)
+
+- Printed the source session id through `display_session_id` in the
+  `ai-memory-importer` agentmemory replay failure message, as the plan
+  output already does, so a long id is bounded to 64 characters plus `...`.
+  The raw id could make the error line arbitrarily long. (#3417)
+
+- Fixed the TypeScript SDK's `pages.write` silently ignoring a non-boolean
+  `createOnly` value. Passing `"true"` could overwrite an existing page.
+  The SDK now raises `ArgumentError` before sending a request. (#3448)
+
+- Fixed SRT imports dropping literal times such as `<12:15>` and leaving
+  strikethrough markup in the middle of words. WebVTT cues still omit
+  inline timestamps. (#3488)
+
+- Fixed `ai-memory-relay` stopping after a connection dropped while reading
+  an HTTP 200 acknowledgment. It now retries the same batch with the same
+  keys. HTTP 429 and oversized responses still stop the flush. (#3493)
+
+- Fixed `memory_patch_page` accepting edits that hid a later heading inside
+  a code fence or HTML comment when the edit repeated the heading or the
+  heading had no title. (#3379)
+
+- Applied the handoff body gate to the pending-handoff card on the
+  `/api/v1` workspace and project overviews. Like the handoff listing, an
+  unnamed non-root caller now gets the card's metadata with `redacted: true`
+  and no `summary`, `open_questions` or `next_steps`; root and a named
+  caller still get the body. (#3401)
+
+- Added `X-Content-Type-Options: nosniff` to every `/web` and `/api/v1`
+  response, matching the management console. The headers already sent the
+  anti-framing pair (`X-Frame-Options: DENY`, `frame-ancestors 'none'`).
+  (#3402)
+
+- Fixed broken links and mismatched numbers in web footnotes when labels
+  differ by Unicode case folding, such as `[^STRASSE]` and `[^straße]`. (#3406)
+
+- Created the pre-migration backup archive owner-only (`0600`) on Unix. It
+  holds every page, session and message in the data directory and used to
+  take the process umask (`0644` on a default setup), readable by other
+  local users. (#3408)
+
+- Gave the auto-improve reviewer the same wikilink guidance as
+  consolidation and bootstrap. Its prompt now asks the model to link a
+  proposed page by path to related pages from the existing-page list in
+  its input, so promoted gotchas, decisions, concepts and rules no longer
+  stand alone in the graph. (#3456)
+
+- Stopped `ai-memory-eval retrieval-compare` from printing zero scores
+  and deltas when two reports have no questions in common. It now shows
+  the question counts and explains why no scores are available. (#3459)
+
+- Fixed the project dashboard showing the wrong response page after Back or
+  Forward between tabs. Changing the sort order could also bring back a
+  search you had left. (#3470)
+
+- Fixed page titles and similar-page hints picking up shell comments from
+  code fences inside lists or raw HTML blocks. A closing fence in a list
+  could also hide the actual heading that followed it. The importer's
+  `omc-wiki` and `agentmemory-vault` sources pick titles the same way.
+  (#3471)
+
+- Fixed `export-okf` failing for a whole project when a page deadline used
+  an offset such as `-0300` or omitted the seconds. New writes and startup
+  repair now preserve the deadline in an OKF timestamp. (#3499)
+
+- Fixed `move-session --from-project` omitting the resolved workspace from
+  the confirmation command. Running it from another checkout on the same
+  server could move sessions from the wrong workspace. (#3396)
+
+- Refused `ai-memory install-hooks --agent claude-code --scope project --apply`
+  when the checkout's `.claude/settings.local.json`, or the `.claude` directory
+  holding it, is a symlink (a Windows junction counts). The install used to
+  follow the link and rewrite the file it named. `uninstall` skips the same
+  link with a warning instead of rewriting it. The user-level
+  `~/.claude/settings.json` dotfile symlink still works as before. (#3399)
+
+- Fixed `backup` and `export-okf` replacing a usable archive with a gzipped
+  error page or a truncated tar entry. Both commands now check the tar
+  records before replacing the destination. (#3407)
+
+- Created a missing data directory owner-only when `store_hook_auth_token`
+  writes the hook credential pair (0700 on Unix, an owner-only ACL on
+  Windows), as the other private directories already are. It used to take the
+  process umask (0755 on a typical setup). The token files themselves were
+  already 0600. (#3413)
+
+- Percent-encoded the credential and pending-write IDs in the `/admin`
+  request paths the `api-key rotate|revoke` and `pending-writes
+  show|diff|approve|reject` CLI commands build. An ID containing `/`, `?`
+  or `#` could change the request path or query. (#3414)
+
+- Bounded `ai-memory run --env-file` like a `[run.profiles.*.env]` table:
+  at most 128 entries, a key of at most 256 bytes, a value of at most 64 KiB
+  and no NUL byte in either. The file used to be loaded without any limit
+  and passed straight into the child environment. A file that exceeds a
+  bound is refused before the harness starts. (#3419)
+
+- Fixed `backup-agents` archiving the same file twice when both scopes
+  found it. Running the backup from the home directory could produce
+  an archive that `restore-agents` refused there. (#3452)
+
+- Fixed `ai-memory show` listing recently active projects behind idle ones.
+  The picker now counts session starts and observations when sorting
+  projects and showing their age, even before the first wiki page. (#3453)
+
+- Fixed `ai-memory lint` panicking after the server had finished a lint
+  pass when a downstream reader closed the report pipe early. Other
+  output errors now return a regular command failure. (#3490)
+
+- Fixed `message pop`, `api-key add`/`rotate` and `user add-human`/`reset-password`
+  losing track of what the server already did when writing to stdout failed
+  for a reason other than a closed pipe, such as a full disk. `message pop`
+  now copies the claimed message to stderr and names its ID and inbox; the
+  key and password commands name the command that issues a new secret. The
+  original I/O error is kept. (#3476, #3501)
+
+- Warned at startup about a key a fallback entry does not recognise, in
+  `[[llm_fallbacks]]` or a task's `fallbacks`. A misspelt `api_key_env` used to
+  load silently and only failed once the primary was down. The warning names
+  the full path, such as `llm_fallbacks[3].api_key_evn`; the key is still
+  ignored, so existing configs keep starting. The warning about blank
+  `[sanitize] allowlist` entries now appears too: it was emitted before
+  logging started and never reached the log. (#3503)
+
+- Applied `[auth] new_projects_restricted` on `ai-memory serve --transport
+  stdio` too, not only on the HTTP transport. A project created by a stdio
+  server (the start-up project or one made by an MCP write) used to land
+  `open` whatever the setting said, so on a shared data dir it was readable
+  by every DB user. The setting now takes effect before the start-up project
+  is created, on both transports. (#3400)
+
+- Fixed OpenCode subagent briefs showing up as your own preferences with
+  `harvest_prompts = "interactive"`. The generated plugins mark child
+  sessions as automation and keep capturing their prompts. The default
+  `"all"` still harvests them. (#3416)
+
+- Marked an OMP subagent's session as automation, so
+  `[profile] harvest_prompts = "interactive"` no longer harvests the brief the
+  parent agent wrote as your own preference. Setting
+  `AI_MEMORY_SESSION_ORIGIN=automation` could not do this, because one OMP
+  process hosts both your session and its subagents. Top-level sessions keep no
+  origin. `ai-memory upgrade` regenerates the extension; sessions stored before
+  that stay in the harvest. (#3482)
+
+- Fixed `ai-memory hook` (and the SessionStart-spawned `backfill --server-url`
+  worker) ignoring `AI_MEMORY_AUTH_TOKEN` from the process environment. Native
+  hooks now resolve credentials in the documented order (`--auth-token`, then
+  `AI_MEMORY_AUTH_TOKEN`, then `<data_dir>/auth-token`, then OIDC) instead of
+  failing with `401` when `<data_dir>/auth-token` is unavailable (such as
+  inside `ai-memory run --jail`). Marker-selected server profiles keep using
+  only their own stored token. (#3521)
+
+- Scrubbed the error message the health snapshot and `llm-test` report for
+  every LLM error, not only for provider response bodies. An auth error can
+  quote a credential from a token exchange; it now passes the built-in
+  sanitizer before it is stored or shown. (#3415)
+
+- Reduced memory use during embedding backfill. The list of current pages
+  now holds only IDs and paths while waiting for the embedding provider. (#3434)
+
+- Fixed `NEAR(...)` searches dropping the proximity constraint when an
+  operand held punctuation, such as `NEAR(current.md beta)`,
+  `NEAR(ui-refresh scroll)` or `NEAR(foo() bar)`. Such operands are now
+  quoted as phrases instead of the group falling back to a plain OR of
+  the words. (#3303)
+
+- Fixed `workstream-search` dropping words such as `title:` inside quoted
+  phrases. Searching for `"title: release notes"` used to match events
+  containing only `release notes`. (#3446)
+
+- Fixed direct observation inserts leaving the row and its primary FTS entry
+  committed when the auxiliary CJK index write failed, which duplicated the
+  observation on retry. The insert now commits as one transaction. (#3461)
+
+- Fixed session observation search scanning every matching observation across
+  all scopes before filtering by session, which made a small session page take
+  tens of milliseconds on a large store. Small sessions (up to 128 rows) now
+  probe FTS terms per session row through the session index, while larger
+  sessions keep the FTS-first join so a rare term stays proportional to the
+  matches. (#3462)
+
+- Fixed search results for groups with spaces inside the parentheses.
+  `alpha NOT ( beta OR gamma )` now excludes the same pages as
+  `alpha NOT (beta OR gamma)`. (#3477)
+
+- Named the right path when `memory_read_page` gets `sessions/<page id>.md`,
+  built from the `id` of a query hit in place of its `path`. The not-found
+  error now says which path to read. (#3516)
+
+- Fixed `repair-backfill-timestamps` reopening a finished session. Once the
+  repair moved the end before the imported observations, the project session
+  list, recent session activity and the interrupted-session lookup read those
+  observations as new work. Work already covered by the session's close count
+  now leaves it closed, and a real later prompt still reopens it. (#3485)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
@@ -24,16 +247,228 @@ version in [`docs/changelog/`](docs/changelog/):
   are covered too. `"auth": true`, `"auth": "userOnly"` and `_auth=${NPM_AUTH}`
   stay as written. (#3279, #3351)
 
+- Fixed the `ai-memory-wikisync` post-merge hook skipping sync when a
+  workspace, project, destination or included family started with a dash.
+  Run `install-hook` again to update an affected hook. (#3395)
+
+- Fixed slow `ai-memory-relay flush` failures on large batches. The relay
+  now records a batch error in one SQLite commit instead of up to 256. (#3449)
+
+- Fixed the XLSX importer showing `_x000D_` in place of a line break.
+  Carriage returns now separate words, and escaped literal text such as
+  `_x000D_` stays intact in shared and inline strings. (#3463)
+
+- Fixed the Hermes upgrade notice skipping a temporary rename when the
+  target's Git alias matched the old project name. The suggested
+  `move-project` command used to fail with a name conflict. (#3473)
+
+- Fixed `ai-memory-importer agentmemory-export --replay-observations`
+  reporting a successful replay without mentioning events the server
+  dropped. The manifest now records outcomes by session and the CLI
+  warns about drops, as it does for external conversations. (#3495)
+
+- Fixed `ai-memory-wikisync` reusing an old ETag when a new page arrived
+  without one. After a server restore, `sync --check` could report that
+  the repository was up to date while it still held the wrong page. (#3498)
+
+- Stopped counting examples in HTML comments and raw HTML blocks as page
+  links. OKF export and the web view now leave those examples as written.
+  Startup removes the old link rows without editing the pages. (#3378)
+
+- Fixed `ai-memory-eval retrieval --concurrency 0` reporting zero workers
+  when it ran one. Server runs now reject limits above Tokio's maximum
+  before loading the dataset instead of panicking after launch. (#3460)
+
+- Fixed the shell eval example counting CRLF twice toward the 2,400-character
+  rule limit. Changing line endings alone could make a proposal fail. (#3467)
+
+- Fixed `export-okf` links that strict OKF readers could not resolve when
+  a wikilink contained a space in the page name or fragment. The exported
+  destination now uses `%20` and keeps literal percent signs in filenames
+  distinct from URL escapes. (#3489)
+
+- Fixed `backup`, `backup-agents` and `export-okf` exiting with a panic after
+  writing an archive if the reader closed stdout. An empty `backup-agents`
+  selection still signals the Docker wrapper to skip its file check. (#3478)
+
+- Fixed page history reporting a stale version count when a write landed
+  between the count and the listing. This could hide the link to older
+  versions. (#3373)
+
+- Sped up full-text page searches for long prompts on stores with many
+  older versions. The search can skip ranking pages the filters exclude
+  without dropping repeated terms from the prompt. (#3368)
+
+- Changed the forget sweep and dream pass to read 1,024 pages at a time.
+  Other reads can run between batches, and the planner no longer holds
+  the entire project's frontmatter in memory. (#3412)
+
+- Fixed CJK and Arabic searches returning pages and observations that
+  matched only a configured stopword. The auxiliary index now applies
+  the same stopword list as the primary search. (#3447)
+
 - Refused Vertex AI credentials files whose `token_uri` points at a plain
   `http` host off loopback. The token exchange used to POST the refresh
   token, client secret or signed assertion to whatever endpoint the file named,
   in clear text. `https` endpoints and loopback `http` endpoints still work,
   and a file without `token_uri` still uses Google's default. (#3354)
 
+- Fixed `ai-memory-importer document` dropping the date from XLSX cells
+  formatted with a month and a time, such as `mmm hh:mm`. Two entries
+  at the same time in different months now keep their distinct dates.
+  The importer also recognizes `AM/PM` and `A/P` as time markers. (#3358)
+
+- Fixed `ai-memory-importer document` shifting a DOCX table value left
+  after a horizontally merged cell. The importer now keeps the column
+  separators for the merged cell. (#3371)
+
+- Fixed the Git commands suggested by `ai-memory-wikisync` for destinations
+  containing pattern characters. Copying a command for `wiki[1]` could
+  remove tracked files from `wiki1` too. (#3393)
+
+- Stopped `ai-memory-relay` from reloading a deferred session's oldest pending
+  event for every later batch in the same flush. This reduces the work needed
+  to deliver other sessions after a partial acknowledgment. (#3432)
+
+- Fixed the TypeScript SDK's `api.handoffs` repeating the first page or
+  returning handoffs from other sessions when callers reused MCP options.
+  It now rejects `after` and `acceptedBySession` before sending a request. (#3458)
+
+- Fixed the TypeScript SDK dropping its cached capabilities when a refresh
+  was already canceled or had an invalid timeout. Unrelated calls could fail
+  if they had to repeat the handshake. (#3487)
+
+- Fixed `bootstrap` dropping the newest commits first when the input
+  budget could fit only part of the history. It now keeps the most
+  recent commits that fit. (#3474)
+
+- Fixed `lint` reporting a clean CRLF source as `code_stale` after
+  `git rm --cached` and missing edits to files still on disk when
+  Git's index marks them `assume-unchanged` or `skip-worktree`. (#3492)
+
+- Fixed the web UI adding a wiki path to the recipient of an email link
+  written as `<dev@example.org>`. (#3500)
+
+- Preserved the server's page evidence count and the number of vectors on
+  latest page versions in `ai-memory status --json`. The CLI previously
+  reported only the vector total across all versions. (#3374)
+
+- Fixed `backfill` panicking when a pipeline stopped reading its report.
+  The exit status now reflects whether all selected sessions were imported. (#3454)
+
+- Fixed missing Junie token totals and model names when `SessionEnd` omits
+  the session ID. The hook now reads the journal for the session it closes.
+  (#3475)
+
+- Fixed the Jev choice adapter returning indexed scores when the LLM
+  reranker requested an array. The server used to discard those scores
+  and keep the original search order. (#3445)
+
+- Fixed `AND`, `OR` and `NOT` next to a quoted phrase in search.
+  `alpha NOT"beta"` used to search for the word `NOT` instead of excluding
+  pages containing `beta`. (#3479)
+
 - Clarified failed launch probes for projects selected by ID. The error now
   names the project ID, says whether it came from `--project-id` or the
   checkout's saved binding, and explains why that requires a reachable
   server. (#3349)
+
+- Fixed the TypeScript SDK sending `null` filters from JavaScript as the
+  word `null` in observation and token usage queries. Unset filters and
+  paging options now use server defaults. (#3357)
+
+- Fixed the TypeScript SDK silently dropping `appliesTo` and `enforcedBy`
+  when a single-page input was reused in `pages.writeBatch`. The SDK now
+  rejects the batch before it can erase profile metadata. (#3394)
+
+- Fixed the document importer accepting a PPTX whose only text was
+  automatically generated slide numbers. Decks with other text still
+  keep visible slide numbers and the original slide order. (#3404)
+
+- Fixed `ai-memory-wikisync` reporting a conflict on the first edit of an
+  older export when the server page had a null or blank `title`. The title
+  now keeps following the heading after the edit. (#3431)
+
+- Stopped `ai-memory-wikisync sync --propagate-deletes` from deleting a page
+  whose wiki frontmatter changed before reindexing. New sync and export
+  baselines also track fields omitted from Git, such as `abstract`. (#3450)
+
+- Fixed `ai-memory-importer agentmemory-vault` turning Obsidian table links
+  such as `[[beta\|Beta]]` into plain text. A rerun repairs the links on
+  unchanged pages imported by earlier versions. (#3451)
+
+- Fixed `ai-memory-relay flush` removing queued events when the server
+  returned an array in place of an acknowledgment or a result object.
+  The whole batch now stays pending for retry. (#3496)
+
+- Fixed the web page history showing an impossible version range when
+  older versions expired. From a bookmark past the end, **Newer versions**
+  and **Compare selected** now return to the last page of visible versions
+  in one step and keep the selected comparison. (#3360)
+
+- Fixed the web search form dropping an explicit result limit when
+  changing filters or requesting a ranking explanation. The link to
+  search all projects also keeps the limit and the explanation setting. (#3372)
+
+- Fixed `ai-memory-eval retrieval` reporting scores for cutoffs the server
+  could never reach. Server runs now reject `--ks` values above 100, and
+  all engines reject zero. (#3376)
+
+- Fixed the opt-in entropy filter of the experience pass skipping long session
+  pages as repetitive. The ratio of repeated words rises with length, so a
+  rule-based page with fifteen tool calls was already left out. A page now also
+  needs fewer than 32 different words to count as repetitive. (#3441)
+
+- Fixed `bootstrap --resume` repeating completed work when the file system
+  listed unchanged docs or Rust modules in a different order. (#3468)
+
+- Documented how to count session pages with missing vectors per question
+  in a retained retrieval benchmark, even when the query's vector stream
+  ran. (#1854)
+
+- Fixed wikilink labels such as `<dev@example.org>` opening an email or
+  web link instead of the wiki page in the web UI and OKF exports. (#3497)
+
+- Fixed `repair-backfill-timestamps` skipping Qwen Code sessions or
+  taking dates from a stale copy in the default store. Repair now reads
+  from the same configured directory as `backfill`, including one moved by
+  `QWEN_RUNTIME_DIR`, `QWEN_HOME` or `advanced.runtimeOutputDir`. `doctor`,
+  `backfill` and the repair also resolve relocated stores from the captured
+  environment, not the live one. (#3359, #3511)
+
+- Fixed Codex token counts when a rollout has no numeric `input_tokens`
+  in a usage record. Even a record with an output count could make the next
+  response count earlier input again or hide the last session total. (#3377)
+
+- Fixed Claude Code sessions being recorded with the model `<synthetic>` when
+  the last answer in the transcript was a notice from Claude Code itself, such
+  as an API error. The session now keeps the last model that used tokens.
+  (#3443)
+
+- Fixed macOS server updates failing with `Bootstrap failed: 5: Input/output
+  error` and leaving the server stopped. `ai-memory setup`, when it updated a
+  loaded LaunchAgent, and **Restart Server** in the menu bar app, after the
+  data directory or the bundled binary changed, now wait for launchd to drop
+  the old agent before they load the new one. (#3442)
+
+- Fixed `ai-memory run codex` adding `resume <linked-id>` to explicit
+  `exec fork` and `e fork` commands and to the `agents`, `queue`,
+  `migrate-rollouts` and `migrate-nfs-db` utilities. Forks keep the chosen
+  parent and now reject `--fresh`. Utilities run outside the linked session. (#3480)
+
+- Fixed `backfill --force --session` failing to close a session after a
+  new prompt was appended. Repeating the same import still adds no
+  observations, even when two prompts share a timestamp. (#3494)
+
+- Ran the local reranker's forward passes on a dedicated rayon pool of at
+  most four threads. Each of a search's scoring workers used to fan candle's
+  matrix multiplications out over the global pool sized to every core, so on
+  a many-core host the workers of one search contended for all of them.
+  `RAYON_NUM_THREADS` is no longer needed to cap the reranker. (#3386)
+
+- Sped up raw observation searches when no wiki page matches. Both the
+  primary and CJK indexes now skip matches before the project's first
+  observation and after its last. (#3368)
 
 ### Security
 
@@ -9976,7 +10411,8 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.8.5...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.8.6...HEAD
+[3.8.6]: https://github.com/akitaonrails/ai-memory/compare/v3.8.5...v3.8.6
 [3.8.5]: https://github.com/akitaonrails/ai-memory/compare/v3.8.4...v3.8.5
 [3.8.4]: https://github.com/akitaonrails/ai-memory/compare/v3.8.3...v3.8.4
 [3.8.3]: https://github.com/akitaonrails/ai-memory/compare/v3.8.2...v3.8.3

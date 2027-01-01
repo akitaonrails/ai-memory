@@ -352,8 +352,15 @@ fn print_temp_password(
             "{}", i18n.format("cli-user-role-store-this-temporary-password-now-it-will-not-be-shown-again-the-user-m", &[("value0", terminal_text(&resp.user.role))]));
         terminal_text(&resp.temporary_password)
     };
-    // The password is shown once; a closed stdout must not pass for success (#3292).
-    if !crate::terminal::deliver_stdout(&format!("{output}\n"))? {
+    // The password is shown once; a closed stdout must not pass for success
+    // (#3292), and a failed write must say the password was set (#3476).
+    let delivered = crate::terminal::deliver_stdout(&format!("{output}\n")).with_context(|| {
+        i18n.one(
+            "cli-user-password-write-failed",
+            terminal_text(display_username(&resp.user.username)),
+        )
+    })?;
+    if !delivered {
         bail!(
             "{}",
             i18n.one(
