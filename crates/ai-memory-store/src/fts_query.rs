@@ -130,12 +130,7 @@ pub fn prepare_fts5_query(raw: &str, stopwords: &FtsStopwords) -> String {
     if let Some(query) = prepare_near_query(raw).or_else(|| prepare_grouped_column_query(raw)) {
         return query;
     }
-    let explicit_syntax = raw.contains('"')
-        || raw.contains('(')
-        || raw.contains(')')
-        || raw
-            .split_whitespace()
-            .any(|t| matches!(t, "OR" | "AND" | "NOT" | "NEAR"));
+    let explicit_syntax = has_explicit_syntax(raw);
     let tokens: Vec<String> = fts5_column_query_tokens(raw)
         // Bare natural-language queries drop stopwords before the
         // OR-join: with no tokenizer-level stopword list, "the/of/a"
@@ -209,6 +204,15 @@ pub fn prepare_fts5_query(raw: &str, stopwords: &FtsStopwords) -> String {
         .map(quote_fts5_token)
         .collect::<Vec<_>>()
         .join(" OR ")
+}
+
+fn has_explicit_syntax(raw: &str) -> bool {
+    raw.contains('"')
+        || raw.contains('(')
+        || raw.contains(')')
+        || raw
+            .split_whitespace()
+            .any(|t| matches!(t, "OR" | "AND" | "NOT" | "NEAR"))
 }
 
 fn prepare_near_query(raw: &str) -> Option<String> {
@@ -484,9 +488,10 @@ pub(crate) fn cjk_index_terms(raw: &str) -> String {
 /// The two names are the ones [`prepare_fts5_token`] accepts; any other bare
 /// column is left alone, because the primary stream neutralises it too.
 #[must_use]
-pub(crate) fn prepare_cjk_fts5_query(raw: &str) -> Option<String> {
+pub(crate) fn prepare_cjk_fts5_query(raw: &str, stopwords: &FtsStopwords) -> Option<String> {
     let bounded = bounded_query_text(raw);
-    if bounded.contains('"')
+    if bounded.is_ascii()
+        || bounded.contains('"')
         || prepare_near_query(&bounded).is_some()
         || prepare_grouped_column_query(&bounded).is_some()
         || bounded
@@ -501,7 +506,15 @@ pub(crate) fn prepare_cjk_fts5_query(raw: &str) -> Option<String> {
     let mut arabic_terms = Vec::new();
     let mut ascii_digit_phrases = Vec::new();
     let mut has_arabic_query = false;
+    // The auxiliary results are unioned with the primary hits. Filter before
+    // expansion so a dropped word cannot come back as bigrams or Arabic terms.
+    // A bare query made entirely of stopwords keeps them, as on the main index.
+    let filter = !has_explicit_syntax(&bounded)
+        && fts5_column_query_tokens(&bounded).any(|t| !stopwords.contains(&t.to_lowercase()));
     for token in fts5_column_query_tokens(&bounded) {
+        if filter && stopwords.contains(&token.to_lowercase()) {
+            continue;
+        }
         // Grouping must not turn `(title:term)` into an unqualified match.
         // Like prepare_fts5_token, peel opening parentheses before the column:
         // https://www.sqlite.org/fts5.html#fts5_column_filters
@@ -1061,6 +1074,10 @@ mod tests {
     /// behaviour exactly).
     fn prepare_fts5_query(raw: &str) -> String {
         super::prepare_fts5_query(raw, &FtsStopwords::default())
+    }
+
+    fn prepare_cjk_fts5_query(raw: &str) -> Option<String> {
+        super::prepare_cjk_fts5_query(raw, &FtsStopwords::default())
     }
 
     /// `NOT(beta)` is valid FTS5, so it has to exclude like `NOT (beta)` does.

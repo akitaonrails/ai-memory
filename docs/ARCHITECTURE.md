@@ -1698,7 +1698,8 @@ tool_result_weight = 0.85          # bounded authority multiplier (0.0..=1.0; 1.
                                   # this is not a ranking signal). Omit the whole section for
                                   # byte-identical behaviour on every existing install.
 # stopwords = []                  # words dropped from a bare natural-language FTS query
-                                  # before the OR-join. Three states:
+                                  # before the OR-join. The CJK and Arabic index uses the
+                                  # same list before splitting or normalizing terms. Three states:
                                   #   - key absent (the default): the built-in English list
                                   #     (a/an/and/the/…, ~60 entries) — unchanged behaviour.
                                   #   - stopwords = []: disables the filter entirely, English
