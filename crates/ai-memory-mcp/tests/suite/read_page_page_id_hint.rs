@@ -105,3 +105,67 @@ async fn reading_a_session_path_built_from_a_page_id_names_the_real_path() {
     let message = unknown["error"]["message"].as_str().unwrap_or_default();
     assert!(!message.contains("page id"), "{unknown}");
 }
+
+/// The hint resolves a page id only inside the project being read: a page id
+/// from a sibling project or another workspace must not reveal that page's path.
+#[tokio::test]
+async fn a_page_id_from_another_scope_gets_no_path_hint() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = Store::open(tmp.path()).expect("store");
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .expect("ws");
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .expect("proj");
+    let wiki = Wiki::new(tmp.path(), store.writer.clone()).expect("wiki");
+    let router = mount(
+        AiMemoryServer::new(store.reader.clone(), store.writer.clone(), ws, proj).with_wiki(wiki),
+    );
+
+    let foreign_path = "sessions/01890000-0000-7000-8000-0000000000aa.md";
+    let mut foreign_ids = Vec::new();
+    for (workspace, project) in [("default", "sibling"), ("other", "scratch")] {
+        let written = call(
+            &router,
+            "memory_write_page",
+            json!({ "workspace": workspace, "project": project,
+                    "path": foreign_path, "body": "foreign session" }),
+        )
+        .await;
+        let text = written["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("page not written: {written}"));
+        let page: Value = serde_json::from_str(text).expect("tool text");
+        foreign_ids.push(page["page_id"].as_str().expect("page_id").to_string());
+    }
+
+    for id in &foreign_ids {
+        let read = call(
+            &router,
+            "memory_read_page",
+            json!({ "workspace": "default", "project": "scratch",
+                    "path": format!("sessions/{id}.md") }),
+        )
+        .await;
+        let message = read["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("not found in resolved scope"), "{read}");
+        assert!(
+            !message.contains("page id") && !message.contains(foreign_path),
+            "a foreign page id must not reveal its path: {read}"
+        );
+    }
+
+    // Control: the foreign scopes can read their own page at its real path.
+    let own = call(
+        &router,
+        "memory_read_page",
+        json!({ "workspace": "default", "project": "sibling", "path": foreign_path }),
+    )
+    .await;
+    assert!(own["result"].is_object(), "{own}");
+}
