@@ -27,6 +27,13 @@ version in [`docs/changelog/`](docs/changelog/):
   committed when the auxiliary CJK index write failed, which duplicated the
   observation on retry. The insert now commits as one transaction. (#3461)
 
+- Fixed session observation search scanning every matching observation across
+  all scopes before filtering by session, which made a small session page take
+  tens of milliseconds on a large store. Small sessions (up to 128 rows) now
+  probe FTS terms per session row through the session index, while larger
+  sessions keep the FTS-first join so a rare term stays proportional to the
+  matches. (#3462)
+
 - Fixed three credential formats that were stored in clear: the password of a
   `.netrc` entry, npm's `_auth=` and the `"auth"` value of a Docker
   `config.json`. The server and the client companions now redact them.
