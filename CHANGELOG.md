@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed the Hermes upgrade notice suggesting a workspace move that the
   server would refuse when another repository already used the old project
-  name as a Git alias. (#3473)
+  name as a Git alias. (#3555)
 
 ## [3.8.6] - 2027-01-01
 
