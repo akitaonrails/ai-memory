@@ -14,8 +14,8 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Fixed the Pi extension recording T3 Code's next-prompt suggestions as real
-  sessions. The extension now skips copies marked with
-  `T3_PI_CACHE_SESSION_ID`. (#3534)
+  sessions. The extension keeps MCP tools registered but skips capture and
+  handoff requests in copies marked with `T3_PI_CACHE_SESSION_ID`. (#3534)
 
 ## [3.8.6] - 2027-01-01
 
