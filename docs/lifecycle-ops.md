@@ -1505,6 +1505,10 @@ non-empty archive file exists on the host, failing loudly if a remote
 selection so the wrapper exits `0` without creating a host archive; archive-writing
 runs and older images still enforce the host file check).
 
+The Bash wrapper ignores `CDPATH` when resolving the archive directory.
+If `latest` links to `/mnt/backups/weekly`, then `latest/../snap.tar.gz`
+reads or writes `/mnt/backups/snap.tar.gz`.
+
 For `backup`, `backup-agents` and `export-okf`, the archive goes to `--to`.
 A pipe reader that stops reading the report on stdout early leaves the
 command's exit status intact, including the empty selection above. Download
