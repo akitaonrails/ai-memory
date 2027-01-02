@@ -3037,6 +3037,12 @@ conversation. If T3 omits the ID, the extension treats the copy as a regular
 Pi session. After upgrading, regenerate the extension with
 `ai-memory install-hooks --agent pi --apply` and reload Pi.
 
+When `install-hooks --apply` rewrites either extension, it keeps the previous
+copy in `<data dir>/backups/agent-extensions/`, not in the extensions
+directory, because Pi and OMP report every non-source file there as a skipped
+extension. The same run moves any `.bak-<timestamp>` copies an older release
+left beside the extension into that directory.
+
 If ai-memory tools are missing, check the extension's startup warning. Discovery
 runs when the extension loads; a failed `initialize` or `tools/list` request does
 not stop lifecycle capture, but leaves the tools unavailable. Start or restore

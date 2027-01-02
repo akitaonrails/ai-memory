@@ -2927,6 +2927,12 @@ handoffs pendentes para a conversa real. Se o T3 não passar o ID, a extensão
 trata a cópia como uma sessão comum do Pi. Depois de atualizar, gere a extensão
 de novo com `ai-memory install-hooks --agent pi --apply` e recarregue o Pi.
 
+Quando `install-hooks --apply` reescreve uma das extensões, a cópia anterior
+fica em `<data dir>/backups/agent-extensions/`, fora do diretório de extensões,
+porque o Pi e o OMP avisam sobre todo arquivo que não é código-fonte ali. A
+mesma execução move para esse diretório as cópias `.bak-<timestamp>` que uma
+versão anterior deixou ao lado da extensão.
+
 Se as ferramentas do ai-memory estiverem ausentes, verifique o aviso de inicialização da extensão. A descoberta é executada quando a extensão carrega; uma falha em `initialize` ou `tools/list` não interrompe a captura do ciclo de vida, mas deixa as ferramentas indisponíveis. Inicie ou restaure o servidor, confira sua URL e credenciais e execute `/reload` no Pi para recarregar a extensão e redescobrir as ferramentas. Apenas iniciar uma nova sessão não repete a descoberta.
 
 #### OMP profiles
