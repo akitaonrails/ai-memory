@@ -237,7 +237,7 @@ fn prepare_near_query(raw: &str) -> Option<String> {
         let inner = token.trim_start_matches('(');
         let leading = &token[..token.len() - inner.len()];
         let (prefix, term) = if let Some((column, term)) = inner.split_once(':')
-            && let Some(columns) = content_column_set(column)
+            && let Some((_, columns)) = content_column(column)
         {
             (
                 Cow::Owned(format!("{leading}{columns}:")),
@@ -364,7 +364,7 @@ fn prepare_grouped_column_query(raw: &str) -> Option<String> {
             let column = trimmed
                 .rsplit(|ch: char| ch == '(' || ch.is_whitespace())
                 .next()?;
-            let columns = content_column_set(&column.to_ascii_lowercase())?;
+            let (_, columns) = content_column(column)?;
             query.push_str(&before[..trimmed.len() - column.len()]);
             query.push_str(columns);
             query.push(':');
@@ -395,7 +395,7 @@ fn fts5_column_query_tokens(raw: &str) -> impl Iterator<Item = Cow<'_, str>> {
         };
         // NEAR followed by '(' starts a group even with a space between them.
         // Keep the existing fallback for lone operators and missing operands.
-        if content_column_set(column.trim_start_matches('(')).is_some()
+        if content_column(column.trim_start_matches('(')).is_some()
             && !term.is_empty()
             && !matches!(term, "OR" | "AND" | "NOT")
             && (term != "NEAR"
@@ -519,9 +519,12 @@ pub(crate) fn prepare_cjk_fts5_query(raw: &str, stopwords: &FtsStopwords) -> Opt
         // Like prepare_fts5_token, peel opening parentheses before the column:
         // https://www.sqlite.org/fts5.html#fts5_column_filters
         let token = token.trim_start_matches('(');
-        let (column, text) = match token.split_once(':') {
-            Some((column @ ("title" | "body"), text)) => (Some(column), text),
-            _ => (None, token),
+        let (column, text) = if let Some((column, text)) = token.split_once(':')
+            && let Some((name, _)) = content_column(column)
+        {
+            (Some(name), text)
+        } else {
+            (None, token)
         };
         let mut run = Vec::new();
         for ch in text.chars() {
@@ -906,7 +909,7 @@ fn prepare_fts5_token(token: &str) -> Vec<String> {
     // rejects the whole expression, so the query degrades to the bag of words
     // — which drops the filter and searches every column for the word `title`.
     if let Some((column, term)) = token.split_once(':')
-        && let Some(columns) = content_column_set(column)
+        && let Some((_, columns)) = content_column(column)
         && !term.is_empty()
     {
         let term = if !token.contains('"') && needs_phrase_quoting(term) {
@@ -924,26 +927,29 @@ fn prepare_fts5_token(token: &str) -> Vec<String> {
     }
 }
 
-/// The FTS5 column set a user-facing `title:` / `body:` filter searches.
+/// FTS5 matches column names without regard to ASCII case. Return the name
+/// used in the CJK/Arabic index and the column set used in the primary index.
 ///
 /// Since V100 (#2013) each content column has a `_parts` twin that indexes
 /// the same text with `-` and `_` turned into spaces. A filter naming only the
 /// original column would miss the parts of a hyphenated word there, so
 /// `title:gateway` would not find a `my-payment-gateway` title that a bare
 /// `gateway` finds. Both `pages_fts` and `observations_fts` carry the twins.
-fn content_column_set(column: &str) -> Option<&'static str> {
-    match column {
-        "title" => Some("{title title_parts}"),
-        "body" => Some("{body body_parts}"),
-        _ => None,
+fn content_column(column: &str) -> Option<(&'static str, &'static str)> {
+    if column.eq_ignore_ascii_case("title") {
+        Some(("title", "{title title_parts}"))
+    } else if column.eq_ignore_ascii_case("body") {
+        Some(("body", "{body body_parts}"))
+    } else {
+        None
     }
 }
 
 fn has_unknown_bare_column(token: &str) -> bool {
-    token.contains(':')
-        && !token.contains('"')
-        && !token.starts_with("title:")
-        && !token.starts_with("body:")
+    !token.contains('"')
+        && token
+            .split_once(':')
+            .is_some_and(|(column, _)| content_column(column).is_none())
 }
 
 fn should_quote_fts5_token(token: &str) -> bool {
@@ -1237,7 +1243,11 @@ mod tests {
             prepare_fts5_query("title : alpha OR body : NEAR(alpha beta, 0)"),
             "{title title_parts}:alpha OR {body body_parts}:NEAR(alpha beta, 0)"
         );
-        assert!(super::prepare_near_query("BODY:NEAR(alpha beta)").is_none());
+        assert_eq!(
+            prepare_fts5_query("BODY:NEAR(alpha beta)"),
+            "{body body_parts}:NEAR(alpha beta)"
+        );
+        assert!(super::prepare_near_query("SUBTITLE:NEAR(alpha beta)").is_none());
         assert_eq!(
             prepare_fts5_query("title:\"a NEAR(b)\""),
             "{title title_parts}:\"a NEAR(b)\""
@@ -1856,7 +1866,32 @@ mod tests {
     }
 
     #[test]
-    fn spaced_column_filter_matches_only_the_requested_column() {
+    fn column_names_ignore_ascii_case_in_both_search_indexes() {
+        for (raw, expected) in [
+            ("TITLE:Alpha", "title:Alpha"),
+            ("Body : alpha", "body:alpha"),
+            (r#"Title:"Alpha beta""#, r#"title:"Alpha beta""#),
+            ("TITLE:alpha NOT bOdY:beta", "title:alpha NOT body:beta"),
+            ("(Title : 東京)", "(title:東京)"),
+            ("BODY:أحمد", "body:أحمد"),
+        ] {
+            assert_eq!(
+                prepare_fts5_query(raw),
+                prepare_fts5_query(expected),
+                "{raw}"
+            );
+            assert_eq!(
+                prepare_cjk_fts5_query(raw),
+                prepare_cjk_fts5_query(expected),
+                "{raw}"
+            );
+        }
+        assert_eq!(prepare_fts5_query(r#""TITLE:Alpha""#), r#""TITLE:Alpha""#);
+        assert_eq!(prepare_fts5_query("SUBTITLE:x"), r#""SUBTITLE" OR "x""#);
+    }
+
+    #[test]
+    fn column_filter_matches_only_the_requested_column() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE VIRTUAL TABLE fts USING fts5(title, body, title_parts, body_parts);
@@ -1865,11 +1900,13 @@ mod tests {
              INSERT INTO fts VALUES ('title', '', 'title', '');",
         )
         .unwrap();
-        for expression in [
-            "title: alpha",
-            "title :alpha",
-            "title : alpha",
-            "body: alpha",
+        for (expression, expected) in [
+            ("title: alpha", 1),
+            ("title :alpha", 1),
+            ("title : alpha", 1),
+            ("body: alpha", 2),
+            ("TITLE:alpha", 1),
+            ("Body : alpha", 2),
         ] {
             let query = prepare_fts5_query(expression);
             let mut stmt = conn
@@ -1880,11 +1917,6 @@ mod tests {
                 .unwrap()
                 .collect::<Result<_, _>>()
                 .unwrap();
-            let expected = if expression.starts_with("title") {
-                1
-            } else {
-                2
-            };
             assert_eq!(matches, [expected], "{expression}");
         }
     }
