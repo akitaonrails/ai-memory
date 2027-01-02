@@ -13,6 +13,13 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed Gemini and OpenAI strict JSON Schema normalizers treating
+  `properties`, `$defs`/`definitions`, and literal-value or
+  `dependentRequired` maps as schema nodes, which previously deleted,
+  renamed, or mutated user fields and definitions named after JSON Schema
+  keywords (such as `default`, `examples`, `const`, `oneOf`, `properties`,
+  or `$ref`).
+
 - Fixed the first-party Hermes plugin recording session lifecycle and user
   prompts for cron, subagent, and flush contexts. These contexts can use
   project-scoped recall without creating or writing a memory session. (#3524)

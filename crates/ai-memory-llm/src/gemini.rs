@@ -721,6 +721,50 @@ fn extract_defs(schema: &mut serde_json::Value) -> serde_json::Map<String, serde
 
 const MAX_REF_DEPTH: usize = 16;
 
+/// JSON Schema keywords whose values are maps of `(user/def name -> subschema)`,
+/// not schema nodes themselves. Walkers must descend into each map value rather
+/// than transforming the container object as if its keys were schema keywords.
+const SCHEMA_MAP_KEYS: &[&str] = &[
+    "properties",
+    "$defs",
+    "definitions",
+    "patternProperties",
+    "dependentSchemas",
+    "dependencies",
+];
+
+/// JSON Schema keywords whose values are literal JSON data or non-schema maps
+/// rather than subschemas.
+const LITERAL_VALUE_KEYS: &[&str] = &[
+    "$vocabulary",
+    "const",
+    "default",
+    "dependentRequired",
+    "enum",
+    "examples",
+];
+
+fn for_each_child_schema_mut<E>(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    mut visit: impl FnMut(&mut serde_json::Value) -> Result<(), E>,
+) -> Result<(), E> {
+    for (k, v) in map.iter_mut() {
+        if LITERAL_VALUE_KEYS.contains(&k.as_str()) {
+            continue;
+        }
+        if SCHEMA_MAP_KEYS.contains(&k.as_str()) {
+            if let Some(entries) = v.as_object_mut() {
+                for subschema in entries.values_mut() {
+                    visit(subschema)?;
+                }
+            }
+        } else {
+            visit(v)?;
+        }
+    }
+    Ok(())
+}
+
 fn inline_refs(
     value: &mut serde_json::Value,
     defs: &serde_json::Map<String, serde_json::Value>,
@@ -743,9 +787,7 @@ fn inline_refs(
                 return Ok(());
             }
             // Only a followed `$ref` counts: plain nesting cannot recurse.
-            for v in map.values_mut() {
-                inline_refs(v, defs, depth)?;
-            }
+            for_each_child_schema_mut(map, |v| inline_refs(v, defs, depth))?;
         }
         serde_json::Value::Array(items) => {
             for v in items {
@@ -911,9 +953,10 @@ fn rewrite_one_of_and_const(value: &mut serde_json::Value) {
                 }
             }
 
-            for v in map.values_mut() {
+            let _ = for_each_child_schema_mut(map, |v| -> Result<(), std::convert::Infallible> {
                 rewrite_one_of_and_const(v);
-            }
+                Ok(())
+            });
         }
         serde_json::Value::Array(items) => {
             for v in items {
@@ -948,9 +991,10 @@ fn strip_unsupported(value: &mut serde_json::Value) {
             for k in UNSUPPORTED_KEYS {
                 map.remove(*k);
             }
-            for v in map.values_mut() {
+            let _ = for_each_child_schema_mut(map, |v| -> Result<(), std::convert::Infallible> {
                 strip_unsupported(v);
-            }
+                Ok(())
+            });
         }
         serde_json::Value::Array(items) => {
             for v in items {
@@ -985,9 +1029,10 @@ fn is_pure_null_branch(value: &serde_json::Value) -> bool {
 fn normalize_nullable_types(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(map) => {
-            for v in map.values_mut() {
+            let _ = for_each_child_schema_mut(map, |v| -> Result<(), std::convert::Infallible> {
                 normalize_nullable_types(v);
-            }
+                Ok(())
+            });
 
             match map.get("type").cloned() {
                 Some(serde_json::Value::String(s)) if s == "null" => {
@@ -1616,5 +1661,61 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(first_text(&response).as_deref(), Some("{\"ok\":true}"));
+    }
+
+    #[test]
+    fn prepare_schema_for_gemini_preserves_properties_named_after_schema_keywords() {
+        let schema = json!({
+            "type": "object",
+            "default": { "$ref": "#/not/a/real/ref" },
+            "dependentRequired": {
+                "default": ["name"],
+                "oneOf": ["name"],
+                "const": ["name"],
+                "type": ["name"]
+            },
+            "properties": {
+                "name": { "type": "string" },
+                "default": { "type": "string", "default": "fallback" },
+                "examples": { "type": "array", "items": { "type": "string" } },
+                "const": { "type": "boolean" },
+                "oneOf": { "type": ["string", "null"] },
+                "$ref": { "type": "string" }
+            },
+            "required": ["name", "default", "examples", "const", "oneOf", "$ref"]
+        });
+
+        let prepared = prepare_schema_for_gemini(schema).expect("prepare succeeds");
+        assert_eq!(
+            prepared.get("dependentRequired"),
+            Some(&json!({
+                "default": ["name"],
+                "oneOf": ["name"],
+                "const": ["name"],
+                "type": ["name"]
+            }))
+        );
+        let props = prepared
+            .get("properties")
+            .and_then(|v| v.as_object())
+            .expect("properties object preserved");
+
+        assert_eq!(props.len(), 6, "unexpected properties map: {props:?}");
+        assert_eq!(props.get("name"), Some(&json!({ "type": "string" })));
+        assert_eq!(props.get("default"), Some(&json!({ "type": "string" })));
+        assert_eq!(
+            props.get("examples"),
+            Some(&json!({ "type": "array", "items": { "type": "string" } }))
+        );
+        assert_eq!(props.get("const"), Some(&json!({ "type": "boolean" })));
+        assert_eq!(
+            props.get("oneOf"),
+            Some(&json!({ "type": "string", "nullable": true }))
+        );
+        assert_eq!(props.get("$ref"), Some(&json!({ "type": "string" })));
+        assert!(
+            !props.contains_key("type"),
+            "must not inject synthetic schema keys into properties map: {props:?}"
+        );
     }
 }

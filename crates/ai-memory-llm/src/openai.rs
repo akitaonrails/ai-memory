@@ -786,6 +786,24 @@ pub(crate) fn is_length_truncated(finish_reason: Option<&str>) -> bool {
     })
 }
 
+const SCHEMA_MAP_KEYS: &[&str] = &[
+    "properties",
+    "$defs",
+    "definitions",
+    "patternProperties",
+    "dependentSchemas",
+    "dependencies",
+];
+
+const LITERAL_VALUE_KEYS: &[&str] = &[
+    "$vocabulary",
+    "const",
+    "default",
+    "dependentRequired",
+    "enum",
+    "examples",
+];
+
 /// Recursively normalise a JSON schema for OpenAI Structured Outputs
 /// (`strict: true`). The endpoint rejects schemas missing either:
 ///
@@ -822,7 +840,7 @@ pub(crate) fn enforce_strict_object_schemas(value: &mut serde_json::Value) {
             // runs. In our generated schemas those siblings are
             // annotations, not validation constraints, so the referenced
             // definition remains the source of truth.
-            if map.contains_key("$ref") {
+            if map.get("$ref").is_some_and(serde_json::Value::is_string) {
                 map.retain(|k, _| k == "$ref");
                 return;
             }
@@ -867,8 +885,19 @@ pub(crate) fn enforce_strict_object_schemas(value: &mut serde_json::Value) {
                     map.insert("required".to_string(), serde_json::Value::Array(keys));
                 }
             }
-            for (_, v) in map.iter_mut() {
-                enforce_strict_object_schemas(v);
+            for (k, v) in map.iter_mut() {
+                if LITERAL_VALUE_KEYS.contains(&k.as_str()) {
+                    continue;
+                }
+                if SCHEMA_MAP_KEYS.contains(&k.as_str()) {
+                    if let Some(entries) = v.as_object_mut() {
+                        for subschema in entries.values_mut() {
+                            enforce_strict_object_schemas(subschema);
+                        }
+                    }
+                } else {
+                    enforce_strict_object_schemas(v);
+                }
             }
         }
         serde_json::Value::Array(items) => {
@@ -1870,6 +1899,68 @@ mod tests {
         assert_eq!(error.class(), "empty-content");
         assert!(
             matches!(error, crate::error::LlmError::EmptyContent { model } if model == "gpt-empty")
+        );
+    }
+
+    #[test]
+    fn enforce_strict_object_schemas_preserves_properties_named_after_schema_keywords() {
+        let mut schema = serde_json::json!({
+            "type": "object",
+            "default": { "properties": { "literal": true } },
+            "dependentRequired": {
+                "$ref": ["name"],
+                "oneOf": ["name"],
+                "properties": ["name"]
+            },
+            "$defs": {
+                "$ref": { "type": "object", "properties": { "id": { "type": "string" } } },
+                "oneOf": { "type": "string" }
+            },
+            "properties": {
+                "name": { "type": "string" },
+                "properties": { "type": "string" },
+                "oneOf": { "type": "string" },
+                "$ref": { "type": "string" },
+                "format": { "type": "integer", "format": "int32" }
+            }
+        });
+
+        enforce_strict_object_schemas(&mut schema);
+
+        assert_eq!(schema["additionalProperties"], serde_json::json!(false));
+        assert_eq!(
+            schema["default"],
+            serde_json::json!({ "properties": { "literal": true } })
+        );
+        assert_eq!(
+            schema["dependentRequired"],
+            serde_json::json!({
+                "$ref": ["name"],
+                "oneOf": ["name"],
+                "properties": ["name"]
+            })
+        );
+        let defs = schema["$defs"].as_object().expect("$defs object preserved");
+        assert_eq!(defs.len(), 2, "unexpected $defs map: {defs:?}");
+        assert_eq!(
+            defs["$ref"]["additionalProperties"],
+            serde_json::json!(false)
+        );
+        assert_eq!(defs["oneOf"], serde_json::json!({ "type": "string" }));
+        let props = schema["properties"]
+            .as_object()
+            .expect("properties object preserved");
+        assert_eq!(props.len(), 5, "unexpected properties map: {props:?}");
+        assert_eq!(props["name"], serde_json::json!({ "type": "string" }));
+        assert_eq!(props["properties"], serde_json::json!({ "type": "string" }));
+        assert_eq!(props["oneOf"], serde_json::json!({ "type": "string" }));
+        assert_eq!(props["$ref"], serde_json::json!({ "type": "string" }));
+        assert_eq!(props["format"], serde_json::json!({ "type": "integer" }));
+        assert!(
+            !props.contains_key("additionalProperties")
+                && !props.contains_key("required")
+                && !props.contains_key("anyOf"),
+            "must not mutate property-name container as a schema node: {props:?}"
         );
     }
 }
