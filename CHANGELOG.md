@@ -83,7 +83,7 @@ version in [`docs/changelog/`](docs/changelog/):
   those of a store upgraded with data as owed once). Those bytes are
   reported by every later run until `--compact`, or another
   compaction, removes them. Root-only on a multi-user
-  server; see `docs/lifecycle-ops.md`. (#3279, #3525)
+  server; see `docs/lifecycle-ops.md`. (#3279, #3525, #3527)
 - Added a truncation report to `message send` and `POST /messages/send`.
   When the server shortens the body, subject or evidence, the sender now
   sees the original and stored character counts for each affected field. (#2411, #3210)
