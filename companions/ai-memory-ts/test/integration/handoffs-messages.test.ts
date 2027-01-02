@@ -121,6 +121,12 @@ describe("messages against a real server", () => {
     const row = inbox.messages.find((m) => m.id === sent.messageId);
     assert.equal(row?.subject, "review");
     assert.equal(row?.state, "pending");
+    const summaries = await root.messages.listSummaries({ scope: open });
+    const summary = summaries.messages.find((m) => m.id === sent.messageId);
+    assert.equal(summary?.bodyChars, "please review the retry test".length);
+    assert.equal(summary?.evidenceChars, null);
+    assert.equal(summary?.subject, "review");
+    assert.equal("body" in (summary?.raw ?? {}), false);
     const outbox = await root.messages.list({ box: "outbox" });
     assert.ok(outbox.messages.some((m) => m.id === sent.messageId));
 

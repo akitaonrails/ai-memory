@@ -22,6 +22,7 @@ import type {
   Handoff,
   HandoffMetadata,
   Message,
+  MessageSummary,
   Observation,
   ObservationHit,
   ObservationsResult,
@@ -407,6 +408,20 @@ export function message(value: unknown, where: string): Message {
     fromOwner: nullableStr(o, "from_owner_user", where),
     raw: o,
   };
+}
+
+/** A message row listed with `include_body=false`: lengths in place of the text. */
+export function messageSummary(value: unknown, where: string): MessageSummary {
+  const o = record(value, where);
+  const evidenceChars =
+    o["evidence_chars"] === undefined || o["evidence_chars"] === null
+      ? null
+      : num(o, "evidence_chars", where);
+  const { body: _body, evidence: _evidence, ...rest } = message(
+    { ...o, body: "", evidence: null },
+    where,
+  );
+  return { ...rest, bodyChars: num(o, "body_chars", where), evidenceChars, raw: o };
 }
 
 /** A `SessionSummary`. */
