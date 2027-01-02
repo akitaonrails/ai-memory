@@ -1015,6 +1015,27 @@ async fn unauthorized_is_a_clear_error() {
 }
 
 #[tokio::test]
+async fn non_api_404_points_to_the_server_setup() {
+    // With /api/v1 disabled, ai-memory returns an empty 404. A proxy
+    // can also return its own error page before reaching the API.
+    for body in ["", "<h1>Not Found</h1>", r#"{"status":404}"#] {
+        let app = Router::new().fallback(move || async move { (StatusCode::NOT_FOUND, body) });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (_tmp, dest) = temp_dest();
+        let err = run(&args(addr, &dest, &["notes"]), Mode::Plan)
+            .await
+            .expect_err("missing API must fail");
+        server.abort();
+        let message = err.to_string();
+        assert!(message.contains("404"), "{message}");
+        assert!(message.contains("--enable-api"), "{message}");
+        assert!(!message.contains("--workspace/--project"), "{message}");
+    }
+}
+
+#[tokio::test]
 async fn unknown_scope_is_a_clear_404() {
     let (addr, _fixture) = serve(Fixture::new(fixture_pages()).missing_project()).await;
     let (_tmp, dest) = temp_dest();
@@ -1024,6 +1045,7 @@ async fn unknown_scope_is_a_clear_404() {
     let message = err.to_string();
     assert!(message.contains("404"), "{message}");
     assert!(message.contains("--workspace/--project"), "{message}");
+    assert!(!message.contains("--enable-api"), "{message}");
 }
 
 #[tokio::test]
@@ -1155,10 +1177,9 @@ async fn page_missing_on_read_fails_loudly() {
     let err = run(&args(addr, &dest, &["notes"]), Mode::Apply)
         .await
         .expect_err("ghost page must fail the run");
-    assert!(
-        err.to_string().contains("404") || err.to_string().contains("ghost"),
-        "{err}"
-    );
+    let message = err.to_string();
+    assert!(message.contains("404"), "{message}");
+    assert!(message.contains("deleted or expired mid-run"), "{message}");
     assert!(
         !dest.join("notes/a.md").exists(),
         "a failed batch writes nothing"
@@ -1525,6 +1546,47 @@ async fn sync_imports_a_repo_edit_with_its_metadata() {
         1,
         "a settled page is not written again"
     );
+}
+
+#[tokio::test]
+async fn sync_reports_a_server_edit_between_import_and_readback() {
+    const PATH: &str = "decisions/db.md";
+    let (addr, fixture) = serve(Fixture {
+        // The initial export and the import's classification read the original
+        // version. A second writer replaces the import before its readback.
+        edit_on_read: Some((PATH, 3)),
+        ..Fixture::with_pages(vec![decision()])
+    })
+    .await;
+    let (_tmp, dest) = temp_dest();
+    let file = dest.join(PATH);
+    sync(addr, &dest).await.unwrap();
+    let edit = DECISION_FILE.replace("Use Postgres.", "Use SQLite.");
+    fs::write(&file, &edit).unwrap();
+    fs::write(dest.join("decisions/other.md"), DECISION_FILE).unwrap();
+
+    let result = sync(addr, &dest).await;
+    let page = fixture.page(PATH).unwrap();
+    assert_eq!(page.body, "# DB\nUse SQLite.\nedited concurrently\n");
+    assert_eq!(fs::read_to_string(&file).unwrap(), edit);
+    let saved = state::load(&dest).unwrap();
+    assert!(saved.pages[PATH].pending_readback);
+    assert_ne!(saved.pages[PATH].page_id.as_ref().unwrap(), &page.id);
+    assert!(fixture.page("decisions/other.md").is_some());
+    let message = result.expect_err("race must be reported").to_string();
+    assert!(message.contains("changed during this run"), "{message}");
+    assert!(message.contains(PATH), "{message}");
+
+    // Reconcile the newer version without resending either import.
+    sync(addr, &dest).await.unwrap();
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        format!("{edit}edited concurrently\n")
+    );
+    let saved = state::load(&dest).unwrap();
+    assert_eq!(saved.pages[PATH].page_id.as_ref(), Some(&page.id));
+    assert!(!saved.pages[PATH].pending_readback);
+    assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
@@ -3208,12 +3270,21 @@ async fn export_into_a_fresh_clone_of_an_old_export_rewrites_only_an_exact_old_f
 /// Run the built binary with a clean environment: no server or token
 /// leaks in from the developer's shell.
 async fn wikisync(args: Vec<String>, envs: Vec<(&'static str, &'static str)>) -> (i32, String) {
+    wikisync_with_stdout(args, envs, std::process::Stdio::piped()).await
+}
+
+async fn wikisync_with_stdout(
+    args: Vec<String>,
+    envs: Vec<(&'static str, &'static str)>,
+    stdout: std::process::Stdio,
+) -> (i32, String) {
     tokio::task::spawn_blocking(move || {
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_ai-memory-wikisync"))
             .args(&args)
             .env_remove("AI_MEMORY_SERVER_URL")
             .env_remove("AI_MEMORY_AUTH_TOKEN")
             .envs(envs)
+            .stdout(stdout)
             .output()
             .expect("run ai-memory-wikisync");
         let text = format!(
@@ -3300,6 +3371,48 @@ async fn git_hints_keep_the_destination_literal_for_exports_and_deletes() {
         export.contains(&add) && sync.contains(&rm),
         "{export}\n{sync}"
     );
+}
+
+#[tokio::test]
+async fn sync_check_keeps_its_verdict_when_the_report_pipe_closes() {
+    let (addr, fixture) = serve(Fixture::with_pages(vec![])).await;
+    let (_tmp, dest) = temp_dest();
+    fs::create_dir_all(dest.join("decisions")).unwrap();
+    for (file, expected) in [
+        (None, 0),
+        (Some(DECISION_FILE), 3),
+        (Some("Missing frontmatter"), 4),
+    ] {
+        if let Some(contents) = file {
+            fs::write(dest.join("decisions/db.md"), contents).unwrap();
+        }
+        let before = snapshot(&dest);
+        // Close before spawning so even the first report line hits the closed pipe.
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let (code, err) =
+            wikisync_with_stdout(check_args(addr, &dest, &[]), vec![], writer.into()).await;
+        assert_eq!(code, expected, "{err}");
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(snapshot(&dest), before);
+    }
+    assert!(fixture.mcp_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn sync_apply_stops_before_export_if_the_plan_cannot_be_printed() {
+    let (addr, fixture) = serve(Fixture::with_pages(vec![decision()])).await;
+    let (_tmp, dest) = temp_dest();
+    let mut args = check_args(addr, &dest, &[]);
+    args[1] = "--apply".into();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let (code, err) = wikisync_with_stdout(args, vec![], writer.into()).await;
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("cannot write sync plan"), "{err}");
+    assert!(!dest.join("decisions/db.md").exists());
+    assert!(!state::state_path(&dest).exists());
+    assert!(fixture.mcp_calls.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

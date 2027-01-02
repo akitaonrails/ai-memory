@@ -913,7 +913,7 @@ async fn apply_page(
                 else {
                     if current.page_id.is_some()
                         && latest != current.page_id
-                        && page.versions[index].previous_bodies.contains(&current.body)
+                        && vault::matches_previous_import(version, &current)
                     {
                         latest = current.page_id;
                         continue;

@@ -57,6 +57,38 @@ version in [`docs/changelog/`](docs/changelog/):
   `oneOf` and `const`: string choices become an `enum`, other unions become
   `anyOf`, and optional fields become `nullable`. (#3562)
 
+### Fixed
+
+- Fixed `ai-memory-importer document` shifting DOCX table values to the
+  left when Word omits empty cells at the start of a row. The importer
+  now preserves up to 32 leading columns specified by `w:gridBefore`. (#3538)
+
+- Fixed `ai-memory-importer document` leaving Excel escapes in cached
+  text results of XLSX formulas. Carriage returns now become spaces and
+  literal strings such as `_x000D_` retain their spelling. (#3539)
+
+- Fixed `ai-memory-importer agentmemory-vault` redirecting a full vault path
+  to a file with the same name in a subfolder. Rerunning the import repairs
+  affected links only when the old body and imported metadata still match.
+  (#3547)
+
+- Preserved the exit codes of `ai-memory-wikisync sync --check` when a
+  pipe reader closes early. The command used to panic instead of reporting
+  whether the checkout was in sync, had drifted or was blocked. (#3548)
+
+- Fixed `ai-memory-wikisync` suggesting a different workspace or project
+  when the server returned a bare 404. It now points to the server URL
+  and the flags that enable the HTTP API. (#3549)
+
+- Stopped `ai-memory-eval retrieval --qa` from reporting an A/B accuracy
+  change when the two runs graded different questions. Each run still
+  reports its own QA scores and retrieval metrics. (#3550)
+
+- Fixed `ai-memory-wikisync sync --apply` reporting success when the server
+  returned a different version immediately after accepting an import. It
+  now reports the affected page and finishes the other pages before exiting
+  with an error. (#3553)
+
 ## [3.8.6] - 2027-01-01
 
 ### Fixed

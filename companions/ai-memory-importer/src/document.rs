@@ -934,7 +934,7 @@ fn xlsx_cell_text(text: &str) -> String {
     }
 }
 
-// Decode one <t> after XML references resolve, before joining rich-text
+// Decode each string after XML references resolve, before joining rich-text
 // runs. Two separately formatted fragments can spell a literal _x000D_.
 // https://learn.microsoft.com/en-us/openspecs/office_standards/ms-oi29500/d34ae755-c53f-4a44-a363-c6dd3ee018a4
 fn decode_xlsx_run(value: &mut String, start: usize) {
@@ -1236,8 +1236,10 @@ fn extract_xlsx_sheet_with_limit(
                 }
             }
             Event::End(tag) if matches!(tag.local_name().as_ref(), "v" | "t") => {
-                if let (Some((_, value)), Some(start)) = (cell.as_mut(), value_start.take())
-                    && tag.local_name().as_ref() == "t"
+                // A formula's cached string uses <v> instead of <t>. Other
+                // <v> elements hold numbers, shared-string indices, etc.
+                if let (Some((meta, value)), Some(start)) = (cell.as_mut(), value_start.take())
+                    && (tag.local_name().as_ref() == "t" || meta.kind.as_deref() == Some("str"))
                 {
                     decode_xlsx_run(value, start);
                 }
@@ -1633,25 +1635,28 @@ fn is_word_namespace(namespace: ResolveResult<'_>) -> Result<bool> {
     ))
 }
 
-/// Word can store a horizontal merge as one cell occupying several grid columns.
+/// A row starts with zero omitted columns and a cell occupies one column by
+/// default. Limit the extra separators Word can request in either case.
+/// https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.gridbefore
 /// https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.gridspan
-fn docx_cell_span(
+fn docx_grid_width(
     reader: &NsReader<&[u8]>,
     tag: &quick_xml::events::BytesStart<'_>,
+    default: u32,
 ) -> Result<u32> {
     for attribute in tag.attributes() {
-        let attribute = attribute.context("parse Word grid span")?;
+        let attribute = attribute.context("parse Word grid width")?;
         let (namespace, name) = reader.resolver().resolve_attribute(attribute.key);
         if name.as_ref() == "val" && is_word_namespace(namespace)? {
             let value = attribute.normalized_value(quick_xml::XmlVersion::Implicit1_0)?;
             if let Ok(width) = value.trim().parse::<u32>()
-                && (1..=MAX_OFFICE_OMITTED_COLUMNS + 1).contains(&width)
+                && (default..=default + MAX_OFFICE_OMITTED_COLUMNS).contains(&width)
             {
                 return Ok(width);
             }
         }
     }
-    Ok(1)
+    Ok(default)
 }
 
 fn xml_text(xml: &str) -> Result<String> {
@@ -1706,10 +1711,12 @@ fn xml_text_part(xml: &str, skip_slide_numbers: bool) -> Result<String> {
             // Word puts the pronunciation in w:rt before the text in w:rubyBase.
             // Including both can split a single word across several readings.
             // https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.ruby
-            // A tracked cell property change also carries the old grid span.
+            // Tracked row and cell property changes carry the old grid widths.
             Event::Start(tag)
-                if matches!(tag.local_name().as_ref(), "rt" | "tcPrChange")
-                    && is_word_namespace(reader.resolver().resolve_element(tag.name()).0)? =>
+                if matches!(
+                    tag.local_name().as_ref(),
+                    "rt" | "tcPrChange" | "trPrChange"
+                ) && is_word_namespace(reader.resolver().resolve_element(tag.name()).0)? =>
             {
                 skipped_depth = 1;
             }
@@ -1761,11 +1768,18 @@ fn xml_text_part(xml: &str, skip_slide_numbers: bool) -> Result<String> {
                             cells.push((output.len(), 1));
                         }
                     }
+                    "gridBefore"
+                        if is_word_namespace(reader.resolver().resolve_element(tag.name()).0)? =>
+                    {
+                        for _ in 0..docx_grid_width(&reader, tag, 0)? {
+                            push_bounded(&mut output, "\t")?;
+                        }
+                    }
                     "gridSpan"
                         if is_word_namespace(reader.resolver().resolve_element(tag.name()).0)? =>
                     {
                         if let Some((_, width)) = cells.last_mut() {
-                            *width = docx_cell_span(&reader, tag)?;
+                            *width = docx_grid_width(&reader, tag, 1)?;
                         }
                     }
                     "br" | "cr" => push_bounded(&mut output, "\n")?,
@@ -2554,6 +2568,35 @@ mod tests {
     }
 
     #[test]
+    fn docx_omitted_leading_cells_keep_the_first_value_in_its_column() {
+        let xml = r#"<w:tbl xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:tr><w:trPr><w:gridBefore w:val="2"/></w:trPr>
+                <w:tc><w:p><w:r><w:t>Ada</w:t></w:r></w:p></w:tc></w:tr>
+            <w:tr><w:tc/><w:tc/><w:tc><w:p><w:r><w:t>Ben</w:t></w:r></w:p></w:tc></w:tr>
+            <w:tr><w:trPr><w:gridBefore w:val="1"></w:gridBefore></w:trPr>
+                <w:tc/><w:tc><w:p><w:r><w:t>Cal</w:t></w:r></w:p></w:tc></w:tr>
+        </w:tbl>"#;
+        assert_eq!(xml_text(xml).unwrap(), "\t\tAda\n\n\t\tBen\n\n\t\tCal");
+    }
+
+    #[test]
+    fn docx_grid_before_uses_only_the_current_bounded_word_value() {
+        for (gap, tabs) in [("32", 32), ("33", 0), ("0", 0), ("invalid", 0)] {
+            let xml = format!(
+                r#"<x:tr xmlns:x="http://purl.oclc.org/ooxml/wordprocessingml/main" xmlns:z="urn:other">
+                    <x:trPr>
+                        <x:gridBefore z:val="7" x:val="{gap}"/>
+                        <z:gridBefore x:val="6"/>
+                        <x:trPrChange><x:trPr><x:gridBefore x:val="5"/></x:trPr></x:trPrChange>
+                    </x:trPr>
+                    <x:tc><x:p><x:r><x:t>Pat</x:t></x:r></x:p></x:tc>
+                </x:tr>"#
+            );
+            assert_eq!(xml_text(&xml).unwrap(), format!("{}Pat", "\t".repeat(tabs)));
+        }
+    }
+
+    #[test]
     fn docx_merged_cells_keep_the_next_value_in_its_column() {
         let xml = r#"<w:tbl xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
             <w:tr><w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p/></w:tc>
@@ -2989,6 +3032,23 @@ mod tests {
                 extract_xlsx_sheet(&sheet, &shared, NO_DATES, &mut 0, &mut output).unwrap();
             assert_eq!(output, format!("    {expected}\t{expected}\n"), "{runs}");
             assert_eq!(has_text, !expected.is_empty(), "{runs}");
+        }
+    }
+
+    #[test]
+    fn xlsx_decodes_cached_formula_strings_once() {
+        for (formula, cached, expected) in [
+            (r#""A"&amp;CHAR(13)&amp;"B""#, "A_x000D_B", "A B"),
+            (r#""_x"&amp;"000D_""#, "_x005F_x000D_", "_x000D_"),
+            ("CHAR(13)", "&#x5F;x000D_", ""),
+        ] {
+            let sheet = format!(
+                r#"<worksheet><sheetData><row><c t="str"><f>{formula}</f><v>{cached}</v></c></row></sheetData></worksheet>"#
+            );
+            let mut output = String::new();
+            let has_text = extract_xlsx_sheet(&sheet, &[], NO_DATES, &mut 0, &mut output).unwrap();
+            assert_eq!(output, format!("    {expected}\n"), "{cached}");
+            assert_eq!(has_text, !expected.is_empty(), "{cached}");
         }
     }
 
