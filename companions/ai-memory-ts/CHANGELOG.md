@@ -70,7 +70,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Fixed `messages.send` treating a string such as `"true"` as a request for
   ordinary delivery. Invalid `broadcast` values now raise `ArgumentError`
-  before the SDK sends a request. (#2855)
+  before the SDK sends a request. (#3572)
 
 - `pages.update` now refuses pages carrying `consolidated_by: "agent"` (an
   agent-curated session summary) with `ProtocolError` before calling the
