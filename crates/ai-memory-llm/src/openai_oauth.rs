@@ -376,7 +376,7 @@ pub(crate) fn parse_sse_response(body: &str, model: &str) -> LlmResult<CodexResp
         // with "stream closed before response.completed". Promote
         // any top-level `error` payload to a terminal error so the real
         // upstream failure reaches the caller verbatim.
-        if value.get("error").is_some() {
+        if value.get("error").is_some_and(|err| !err.is_null()) {
             return Err(LlmError::Provider {
                 status: SSE_TERMINAL_ERROR_STATUS,
                 body: scrubbed_body(trimmed, SSE_ERROR_BODY_TRIM),
@@ -548,12 +548,16 @@ pub(crate) struct CodexResponsesResponse {
 
 #[derive(Debug, Deserialize)]
 struct CodexOutputItem {
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
     #[serde(default)]
-    content: Vec<CodexOutputContent>,
+    content: Option<Vec<CodexOutputContent>>,
 }
 
 #[derive(Debug, Deserialize)]
 struct CodexOutputContent {
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
     #[serde(default)]
     text: Option<String>,
 }
@@ -585,17 +589,29 @@ pub(crate) fn extract_output_text(response: &CodexResponsesResponse) -> Option<S
     if let Some(text) = response
         .output_text
         .as_deref()
-        .filter(|text| !text.is_empty())
+        .filter(|text| !text.trim().is_empty())
     {
         return Some(text.to_string());
     }
-    response
-        .output
-        .iter()
-        .flat_map(|item| item.content.iter())
-        .filter_map(|content| content.text.as_deref())
-        .find(|text| !text.is_empty())
-        .map(ToOwned::to_owned)
+    let mut joined = String::new();
+    for item in &response.output {
+        if item.kind.as_deref().is_some_and(|kind| kind != "message") {
+            continue;
+        }
+        for content in item.content.iter().flatten() {
+            if content
+                .kind
+                .as_deref()
+                .is_some_and(|kind| kind != "output_text")
+            {
+                continue;
+            }
+            if let Some(text) = content.text.as_deref() {
+                joined.push_str(text);
+            }
+        }
+    }
+    (!joined.is_empty()).then_some(joined)
 }
 
 fn require_output_text(response: &CodexResponsesResponse, model: &str) -> LlmResult<String> {
@@ -1073,5 +1089,64 @@ mod tests {
             assert_eq!(error.class(), "empty-content");
             assert!(matches!(error, LlmError::EmptyContent { model } if model == "gpt-empty"));
         }
+    }
+
+    #[test]
+    fn extract_output_text_skips_reasoning_and_joins_output_text_blocks() {
+        let with_reasoning: CodexResponsesResponse = serde_json::from_value(json!({
+            "output_text": " \n",
+            "output": [
+                {
+                    "type": "reasoning",
+                    "content": null
+                },
+                {
+                    "type": "reasoning",
+                    "content": [{ "type": "reasoning_text", "text": "Let me think..." }]
+                },
+                {
+                    "type": "message",
+                    "content": [
+                        { "type": "refusal", "text": "ignored refusal" },
+                        { "type": "output_text", "text": "{\"ok\":" },
+                        { "type": "output_text", "text": "true}" }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            extract_output_text(&with_reasoning).as_deref(),
+            Some("{\"ok\":true}")
+        );
+
+        let reasoning_only: CodexResponsesResponse = serde_json::from_value(json!({
+            "output": [
+                {
+                    "type": "reasoning",
+                    "content": [{ "type": "reasoning_text", "text": "Only thinking" }]
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(extract_output_text(&reasoning_only), None);
+    }
+
+    #[test]
+    fn parse_sse_response_ignores_null_error_field() {
+        let sse = concat!(
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"error\":null,\"response\":{\"model\":\"gpt-5.5\",\"error\":null,\"output_text\":\"ok\",\"output\":[]}}\n\n",
+        );
+        let parsed = parse_sse_response(sse, "gpt-5.5").expect("null error must not fail");
+        assert_eq!(parsed.output_text.as_deref(), Some("ok"));
+
+        let flat_sse = concat!(
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"model\":\"gpt-5.5\",\"error\":null,\"output_text\":\"flat-ok\",\"output\":[]}\n\n",
+        );
+        let parsed_flat =
+            parse_sse_response(flat_sse, "gpt-5.5").expect("flat null error must not fail");
+        assert_eq!(parsed_flat.output_text.as_deref(), Some("flat-ok"));
     }
 }
