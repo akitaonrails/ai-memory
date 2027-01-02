@@ -105,7 +105,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   finishes after the refresh.
 
 - Fixed pending calls receiving an error from a superseded `initialize` or
-  `tools/list` request after a refresh. They now use the current session.
+  `tools/list` request after a refresh. They now use the current session. (#3542)
 
 - Waited for the active MCP handshake during a capability refresh so a
   superseded response cannot send a call without a stateful session ID. (#2047)
