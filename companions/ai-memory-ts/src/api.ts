@@ -189,6 +189,11 @@ export class ApiNamespace {
     const where = "api.recent";
     const a = argsObject(args, where);
     const scope = this.#core.scope(a.scope, where);
+    // A shared options object can satisfy both recent methods. Only MCP
+    // filters by path, and it treats an all-blank prefix as absent.
+    if ("pathPrefix" in a && typeof a.pathPrefix === "string" && a.pathPrefix.trim() !== "") {
+      throw new ArgumentError(`${where}: use recent for pathPrefix`);
+    }
     const since = a.updatedSince ?? EPOCH;
     requireText(since, "updatedSince", where);
     const maxRounds = a.maxRounds ?? DEFAULT_MAX_ROUNDS;

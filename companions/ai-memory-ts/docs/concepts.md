@@ -169,7 +169,12 @@ The read-only HTTP methods `api.search` and `api.searchExplain` send a JSON
 POST when you pass `scopes` or the encoded URL would exceed 8,000 bytes.
 Otherwise they use GET.
 
-`recent` (with optional `pathPrefix`), `briefing` and `explore` give a project overview without a search.
+Use `recent({ pathPrefix: "reports/", limit: 5 })` for the five newest reports.
+Use `api.recent({ updatedSince })` to iterate over pages updated after a cutoff,
+oldest first. Its `limit` sets the page size per request. Passing either filter
+to the other method raises `ArgumentError` before any request.
+
+`briefing` and `explore` give a project overview without a search.
 `explore` writes prose only when the server has an LLM provider; otherwise it
 returns the briefing with `prose: null`.
 
