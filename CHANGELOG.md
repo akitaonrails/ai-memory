@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the TypeScript SDK silently dropping a path filter passed to
+  `api.recent` or a time filter passed to `recent`. Both methods now raise
+  `ArgumentError` and name the method that supports the filter. (#3569)
+
 ## [3.8.7] - 2027-01-02
 
 ### Fixed

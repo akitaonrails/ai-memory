@@ -1245,6 +1245,9 @@ export class AiMemoryClient {
     const where = "recent";
     const a = argsObject(args, where);
     const scope = this.#core.scope(a.scope, where);
+    if ("updatedSince" in a && a.updatedSince !== undefined && a.updatedSince !== null) {
+      throw new ArgumentError(`${where}: use api.recent for updatedSince`);
+    }
     const decoded = await this.#core.invoke(
       "memory_recent",
       wire({ ...scopeWire(scope), limit: a.limit, path_prefix: a.pathPrefix }),

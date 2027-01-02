@@ -31,6 +31,37 @@ async function collect<T>(iterator: AsyncIterable<T>): Promise<T[]> {
 }
 
 describe("api.recent pagination", () => {
+  it("rejects a recent path prefix before returning an unfiltered iterator", () => {
+    const { server, memory } = setup();
+    const byPath = { limit: 1, pathPrefix: "reports/" };
+    assert.throws(() => memory.api.recent(byPath), {
+      name: "ArgumentError",
+      message: /use recent for pathPrefix/,
+    });
+    assert.equal(server.requests.length, 0);
+  });
+
+  it("rejects an api.recent cutoff before calling memory_recent", async () => {
+    const { server, memory } = setup();
+    server.tools.set("memory_recent", () => ({ hits: [payloads.hit] }));
+    const incremental = { limit: 1, updatedSince: "2026-01-01T00:00:00Z" };
+    await assert.rejects(memory.recent(incremental), {
+      name: "ArgumentError",
+      message: /use api\.recent for updatedSince/,
+    });
+    assert.equal(server.requests.length, 0);
+  });
+
+  it("allows shared options without an active filter", async () => {
+    const { server, memory } = setup();
+    server.routes.set(`GET ${BASE}/recent`, () => json({ pages: [], next_cursor: null }));
+    server.tools.set("memory_recent", () => ({ hits: [] }));
+    const blankPrefix = { limit: 1, pathPrefix: "  " };
+    const noCutoff = { limit: 1, updatedSince: null };
+    assert.deepEqual(await collect(memory.api.recent(blankPrefix)), []);
+    assert.deepEqual((await memory.recent(noCutoff)).hits, []);
+  });
+
   it("follows next_cursor until null, sending the cursor unchanged", async () => {
     const { server, memory } = setup();
     server.routes.set(`GET ${BASE}/recent`, (request) => {
