@@ -197,7 +197,7 @@ class AiMemoryClient:
             return None
         return sessions if isinstance(sessions, list) else None
 
-    def _resolves_project(self, workspace: str, project: str) -> bool:
+    def resolves_project(self, workspace: str, project: str) -> bool:
         """The session route resolves aliases, even for a project with no sessions."""
         return self._session_page(workspace, project, limit=1) is not None
 

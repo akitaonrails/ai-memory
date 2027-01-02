@@ -89,7 +89,7 @@ def split_notice(
         # A different repository may own the source name as an alias.
         # Only check it for an actual split into a nonempty workspace.
         if old_project in taken or (
-            destination and client._resolves_project(new_workspace, old_project)
+            destination and client.resolves_project(new_workspace, old_project)
         ):
             taken.update(project_ids)
             temporary = f"{old_project}-hermes-old"
