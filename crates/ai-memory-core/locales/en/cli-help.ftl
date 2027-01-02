@@ -122,6 +122,7 @@ cli-help-root-message-list-about = { "List pending messages in this project's ma
 cli-help-root-message-list-workspace-help = { "Workspace to inspect (defaults to the resolved scope)" }
 cli-help-root-message-list-project-help = { "Project to inspect (defaults to the resolved scope)" }
 cli-help-root-message-list-outbox-help = { "List sent, still-cancellable mail instead of the inbox" }
+cli-help-root-message-list-omit-body-help = { "Omit message bodies and evidence; report their lengths instead" }
 cli-help-root-message-list-limit-help = { "Maximum messages to list" }
 cli-help-root-message-list-claimable-only-help = { "List only the inbox mail this harness and session could pop" }
 cli-help-root-message-list-agent-help = { "With `--claimable-only`: the receiving harness (for example codex)" }

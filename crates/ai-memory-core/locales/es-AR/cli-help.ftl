@@ -119,6 +119,7 @@ cli-help-root-message-list-about = { "Listar los mensajes pendientes en el buzó
 cli-help-root-message-list-workspace-help = { "Espacio de trabajo que se va a inspeccionar (por defecto, el alcance resuelto)" }
 cli-help-root-message-list-project-help = { "Proyecto que se va a inspeccionar (por defecto, el alcance resuelto)" }
 cli-help-root-message-list-outbox-help = { "Listar los mensajes enviados que todavía se pueden cancelar en lugar de la bandeja de entrada" }
+cli-help-root-message-list-omit-body-help = { "Omite el cuerpo y la evidencia de los mensajes; informa solo su longitud" }
 cli-help-root-message-list-limit-help = { "Cantidad máxima de mensajes que se listan" }
 cli-help-root-message-list-claimable-only-help = { "Lista solo los mensajes de la bandeja de entrada que este harness y esta sesión pueden tomar" }
 cli-help-root-message-list-agent-help = { "Con `--claimable-only`: el harness receptor (por ejemplo codex)" }

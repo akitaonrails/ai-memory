@@ -88,6 +88,7 @@ cli-message-id = { "    " }id: { $value0 }
 cli-message-for-session = { "    " }only session { $value0 } can pop it
 cli-message-for-environment = { "    " }only environment { $value0 } can pop it
 cli-message-expires-at = { "    " }expires { $value0 }
+cli-message-body-chars = { "    " }body: { $value0 } characters
 cli-message-broadcast = { "    " }broadcast: every session can pop it once
 cli-message-broadcast-claimed = { "    " }broadcast: you already popped it
 cli-message-server-does-not-filter-claimable-mail = this server does not support --claimable-only; upgrade it, or list without the flag

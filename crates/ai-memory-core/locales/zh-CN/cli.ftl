@@ -88,6 +88,7 @@ cli-message-id = { "    " }id: { $value0 }
 cli-message-for-session = { "    " }只有会话 { $value0 } 可以领取
 cli-message-for-environment = { "    " }只有环境 { $value0 } 可以领取
 cli-message-expires-at = { "    " }过期时间：{ $value0 }
+cli-message-body-chars = { "    " }正文：{ $value0 } 个字符
 cli-message-broadcast = { "    " }广播：每个会话可领取一次
 cli-message-broadcast-claimed = { "    " }广播：你已领取过
 cli-message-server-does-not-filter-claimable-mail = 此服务器不支持 --claimable-only；请升级服务器，或去掉该标志再列出

@@ -1177,3 +1177,4 @@ diag-hermes-config-merge = 无法在不更改现有设置的情况下合并此 H
 diag-hermes-plugin-lifecycle = 检测到 Hermes 插件。应用工具钩子之前，请先检查现有的 ai-memory { $event } 钩子
 diag-hermes-hook-store = 无法存储钩子凭据。Hermes config.yaml 保持不变。
 diag-hermes-hook-approval = 在 Hermes 中批准这些钩子，然后重启网关。
+diag-invalid-message-list-response = 消息列表响应无效

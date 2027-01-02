@@ -366,18 +366,18 @@ fn prepare_summary_list(mut value: serde_json::Value) -> Result<serde_json::Valu
     for message in messages {
         let obj = message
             .as_object_mut()
-            .ok_or_else(|| anyhow::anyhow!("invalid message in list response"))?;
+            .ok_or_else(|| anyhow::anyhow!("invalid message list response"))?;
         for (field, count) in [("body", "body_chars"), ("evidence", "evidence_chars")] {
             if let Some(content) = obj.remove(field) {
                 if let Some(text) = content.as_str() {
                     obj.insert(count.to_owned(), serde_json::json!(text.chars().count()));
                 } else if field == "body" {
-                    anyhow::bail!("invalid message body in list response");
+                    anyhow::bail!("invalid message list response");
                 }
             }
         }
         if !obj.get("body_chars").is_some_and(serde_json::Value::is_u64) {
-            anyhow::bail!("message list response has no body length");
+            anyhow::bail!("invalid message list response");
         }
         obj.insert("body".to_owned(), serde_json::Value::String(String::new()));
     }
@@ -562,7 +562,10 @@ async fn list(config: &Config, args: MessageListArgs) -> Result<()> {
         if args.omit_body
             && let Some(count) = m.body_chars
         {
-            outln!("    body_chars: {count}")?;
+            outln!(
+                "{}",
+                i18n.format("cli-message-body-chars", &[("value0", count.to_string())])
+            )?;
         }
         if m.broadcast {
             let key = if m.claimed_by_caller == Some(true) {
