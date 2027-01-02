@@ -8,7 +8,8 @@
 //! after enqueue it spawns a detached `hook-drain` process, whose stdout/stderr
 //! are redirected away from the agent, and that process drains under an
 //! exclusive spool lock with a longer bounded budget. Zero, whose hook sandbox
-//! kills detached children, drains in-process within a short fixed budget.
+//! kills detached children, drains in-process. Ephemeral workers can opt into
+//! a shorter in-process drain at both turn and session end.
 //!
 //! See `docs/windows.md#native-hook-command-claude-code-on-windows`.
 
@@ -65,6 +66,8 @@ const HANDOFF_TIMEOUT_ENV: &str = "AI_MEMORY_HOOK_HANDOFF_TIMEOUT_MINUTES";
 const START_BUDGET_ENV: &str = "AI_MEMORY_HOOK_START_BUDGET_MINUTES";
 const BACKGROUND_DRAIN_BUDGET_ENV: &str = "AI_MEMORY_HOOK_BACKGROUND_DRAIN_BUDGET_MINUTES";
 
+const EPHEMERAL_DRAIN_ENV: &str = "AI_MEMORY_HOOK_EPHEMERAL_DRAIN";
+const EPHEMERAL_DRAIN_BUDGET: Duration = Duration::from_millis(750);
 const INCREMENTAL_THRESHOLD_ENV: &str = "AI_MEMORY_HOOK_INCREMENTAL_THRESHOLD";
 const MANAGED_RUN_ENV: &str = "AI_MEMORY_RUN_ID";
 /// How a launcher started this session (#2180). An orchestrator sets
@@ -83,8 +86,8 @@ const LINEAGE_ENV: &str = "AI_MEMORY_LINEAGE";
 /// light session pays only a `read_dir`. Override via the env var above.
 const DEFAULT_INCREMENTAL_THRESHOLD: usize = 32;
 const MAX_BRIEFED_MARKERS: usize = 512;
-/// Total budget, lock wait included, for a `session-end` drained in-process
-/// ([`session_end_drains_in_process`]). Fixed rather than env-overridable:
+/// Default budget, lock wait included, for Zero's in-process `session-end`
+/// ([`in_process_drain_limits`]). Fixed rather than env-overridable:
 /// together with [`IN_PROCESS_SESSION_END_DEADLINE`] it has to stay inside
 /// Zero's 30-second hook timeout.
 const IN_PROCESS_SESSION_END_DRAIN_BUDGET: Duration = Duration::from_secs(10);
@@ -169,6 +172,40 @@ fn should_spawn_background_drainer(event: &str) -> bool {
     matches!(event, "session-end" | "stop" | "pre-compact")
 }
 
+/// Junie's home from the captured environment: `JUNIE_HOME`, else
+/// `~/.junie`.
+fn junie_home(runtime_env: &RuntimeEnv, home: Option<&Path>) -> Option<PathBuf> {
+    super::path_util::agent_config_home(runtime_env.var_os("JUNIE_HOME"))
+        .or_else(|| home.map(|home| home.join(".junie")))
+}
+
+/// The Codex rollout this hook event belongs to: the regular file the payload
+/// names, so the live batch and the session totals read the same copy, else
+/// the session's rollout under the Codex home of the captured environment.
+/// Only token counts and the model name are read from it, within a bounded
+/// tail.
+fn codex_rollout(
+    json: &serde_json::Value,
+    session_id: Option<&str>,
+    runtime_env: &RuntimeEnv,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    let reported = ["transcript_path", "rollout_path"]
+        .into_iter()
+        .filter_map(|field| json.get(field)?.as_str())
+        .find(|path| !path.is_empty())
+        .map(PathBuf::from);
+    // `is_file` also refuses a FIFO or device that would block the read.
+    if let Some(path) = reported.filter(|path| path.is_file()) {
+        return Some(path);
+    }
+    let codex_home = runtime_env
+        .var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home.map(|home| home.join(".codex")))?;
+    super::session_usage::locate_codex_rollout(&codex_home, session_id?)
+}
+
 /// Best-effort: compute this session's cumulative token usage from the
 /// harness's own transcript, for the agents that have a known transcript
 /// format (see `session_usage`). Every failure path — an unsupported agent,
@@ -179,6 +216,8 @@ fn compute_session_usage(
     agent_kind: AgentKind,
     json: &serde_json::Value,
     session_id: Option<&str>,
+    runtime_env: &RuntimeEnv,
+    home: Option<&Path>,
     data_dir: &Path,
 ) -> Option<super::session_usage::SessionUsage> {
     match agent_kind {
@@ -189,11 +228,10 @@ fn compute_session_usage(
             super::session_usage::extract_claude_code_usage(Path::new(path))
         }
         AgentKind::Codex => {
-            let session_id = session_id?;
-            let codex_home = std::env::var_os("CODEX_HOME")
-                .map(PathBuf::from)
-                .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))?;
-            let rollout = super::session_usage::locate_codex_rollout(&codex_home, session_id)?;
+            session_id?;
+            // Use the live batch's rollout even if its tail has no usage
+            // record. A different copy can have the same session ID.
+            let rollout = codex_rollout(json, session_id, runtime_env, home)?;
             super::session_usage::extract_codex_usage(&rollout)
         }
         AgentKind::AntigravityCli => {
@@ -202,7 +240,7 @@ fn compute_session_usage(
         }
         AgentKind::Junie => {
             let session_id = session_id?;
-            let junie_home = super::install_mcp::junie_home().ok()?;
+            let junie_home = junie_home(runtime_env, home)?;
             let events = super::session_usage::locate_junie_events(&junie_home, session_id)?;
             super::session_usage::extract_junie_usage(&events)
         }
@@ -224,20 +262,7 @@ fn compute_live_calls(
             .get("transcript_path")
             .and_then(|v| v.as_str())
             .map(PathBuf::from),
-        AgentKind::Codex => json
-            .get("transcript_path")
-            .or_else(|| json.get("rollout_path"))
-            .and_then(|v| v.as_str())
-            .map(PathBuf::from)
-            .or_else(|| {
-                session_id.and_then(|id| {
-                    let home = runtime_env
-                        .var_os("CODEX_HOME")
-                        .map(PathBuf::from)
-                        .or_else(|| home.map(|p| p.join(".codex")))?;
-                    super::session_usage::locate_codex_rollout(&home, id)
-                })
-            }),
+        AgentKind::Codex => codex_rollout(json, session_id, runtime_env, home),
         _ => None,
     }?;
     let batch = super::session_usage::extract_live_calls(&path, agent, data_dir, routing_key)?;
@@ -330,14 +355,16 @@ fn compute_backfill_usage(
     agent_kind: AgentKind,
     old_session_id: &str,
     old_cwd: Option<&str>,
+    runtime_env: &RuntimeEnv,
+    home: Option<&Path>,
     data_dir: &Path,
 ) -> Option<super::session_usage::SessionUsage> {
     match agent_kind {
         AgentKind::ClaudeCode => {
             let cwd = old_cwd?;
             let claude_config_dir =
-                super::path_util::claude_config_dir(std::env::var_os("CLAUDE_CONFIG_DIR"))
-                    .or_else(|| dirs::home_dir().map(|home| home.join(".claude")))?;
+                super::path_util::claude_config_dir(runtime_env.var_os("CLAUDE_CONFIG_DIR"))
+                    .or_else(|| home.map(|home| home.join(".claude")))?;
             let path = super::session_usage::locate_claude_code_transcript(
                 &claude_config_dir,
                 cwd,
@@ -346,9 +373,10 @@ fn compute_backfill_usage(
             super::session_usage::extract_claude_code_usage(&path)
         }
         AgentKind::Codex => {
-            let codex_home = std::env::var_os("CODEX_HOME")
+            let codex_home = runtime_env
+                .var_os("CODEX_HOME")
                 .map(PathBuf::from)
-                .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))?;
+                .or_else(|| home.map(|home| home.join(".codex")))?;
             let rollout = super::session_usage::locate_codex_rollout(&codex_home, old_session_id)?;
             super::session_usage::extract_codex_usage(&rollout)
         }
@@ -356,7 +384,7 @@ fn compute_backfill_usage(
             super::session_usage::read_antigravity_usage(data_dir, old_session_id)
         }
         AgentKind::Junie => {
-            let junie_home = super::install_mcp::junie_home().ok()?;
+            let junie_home = junie_home(runtime_env, home)?;
             let events = super::session_usage::locate_junie_events(&junie_home, old_session_id)?;
             super::session_usage::extract_junie_usage(&events)
         }
@@ -375,6 +403,8 @@ fn compute_backfill_usage(
 /// swallowed; this must never delay or fail the real session-start hook.
 fn dispatch_backfill_close(
     candidate: &BackfillCandidate,
+    runtime_env: &RuntimeEnv,
+    home: Option<&Path>,
     dd: &Path,
     server_url: &str,
     auth_token: Option<&str>,
@@ -384,6 +414,8 @@ fn dispatch_backfill_close(
         candidate.agent_kind,
         &candidate.session_id,
         candidate.cwd.as_deref(),
+        runtime_env,
+        home,
         dd,
     );
     let mut body = serde_json::json!({});
@@ -431,32 +463,59 @@ fn dispatch_backfill_close(
     }
 }
 
-/// Zero runs hooks in a sandbox started with `--die-with-parent`, which kills
-/// a detached drainer the moment the hook exits, so its `session-end` drains
-/// in-process within [`IN_PROCESS_SESSION_END_DRAIN_BUDGET`] instead (#1172).
-fn session_end_drains_in_process(agent: AgentKind, event: &str) -> bool {
-    agent == AgentKind::Zero && event == "session-end"
+struct DrainLimits {
+    per_event_timeout: Duration,
+    budget: Duration,
+    deadline: Duration,
 }
 
-/// Drain the spool from the hook process itself, for a harness that kills the
-/// detached drainer. Undelivered events stay spooled for the next boundary.
-async fn drain_session_end_in_process(
+fn in_process_drain_limits(
+    agent: AgentKind,
+    event: HookEvent,
+    runtime_env: &RuntimeEnv,
+) -> Option<DrainLimits> {
+    if matches!(event, HookEvent::Stop | HookEvent::SessionEnd)
+        && runtime_env
+            .var_os(EPHEMERAL_DRAIN_ENV)
+            .is_some_and(|v| v == "1")
+    {
+        return Some(DrainLimits {
+            per_event_timeout: EPHEMERAL_DRAIN_BUDGET,
+            budget: EPHEMERAL_DRAIN_BUDGET,
+            deadline: EPHEMERAL_DRAIN_BUDGET,
+        });
+    }
+    // Zero's --die-with-parent sandbox kills detached drainers (#1172).
+    (agent == AgentKind::Zero && event == HookEvent::SessionEnd).then(|| DrainLimits {
+        per_event_timeout: drain_event_timeout_from(|key| {
+            runtime_env.var_os(key).and_then(|v| v.into_string().ok())
+        })
+        .min(IN_PROCESS_SESSION_END_DRAIN_BUDGET),
+        budget: IN_PROCESS_SESSION_END_DRAIN_BUDGET,
+        deadline: IN_PROCESS_SESSION_END_DEADLINE,
+    })
+}
+
+async fn drain_boundary_in_process(
     spool: &Path,
     data_dir: &Path,
+    live_token: Option<&str>,
     max_attempts: hook_spool::MaxAttempts,
+    limits: DrainLimits,
 ) {
-    let drain = hook_spool::drain_exclusive_within_budget(
+    let drain = hook_spool::drain_exclusive_within_budget_with_live_token(
         spool,
         data_dir,
-        IN_PROCESS_SESSION_END_DRAIN_BUDGET,
-        drain_event_timeout().min(IN_PROCESS_SESSION_END_DRAIN_BUDGET),
+        limits.budget,
+        limits.per_event_timeout,
+        live_token,
         max_attempts,
     );
     // The budget stops new requests; this also stops one already in flight
     // (an old server's per-event fallback, a token refresh). Cancelling only
     // at an await point leaves every spool file whole: at worst an accepted
     // event is re-sent and the server's ingest key skips it.
-    let _ = tokio::time::timeout(IN_PROCESS_SESSION_END_DEADLINE, drain).await;
+    let _ = tokio::time::timeout(limits.deadline, drain).await;
 }
 
 fn session_id_state_path(data_dir: &Path, agent: AgentKind) -> PathBuf {
@@ -1038,16 +1097,16 @@ fn agent_needs_session_id_state(agent_kind: AgentKind) -> bool {
     )
 }
 
-fn session_id_query_suffix(
+fn query_session_id(
     data_dir: &Path,
     agent: &str,
     event: &str,
     raw: &serde_json::Value,
     session_id_pin: Option<&str>,
-) -> String {
+) -> Option<String> {
     let agent_kind = AgentKind::from_wire(agent);
     if !agent_needs_session_id_state(agent_kind) {
-        return String::new();
+        return None;
     }
     if payload_has_session_id(raw) {
         // Junie sends `session_id` on `SessionStart` and `UserPromptSubmit`,
@@ -1059,10 +1118,10 @@ fn session_id_query_suffix(
         {
             store_session_id(data_dir, agent_kind, &native_id);
         }
-        return String::new();
+        return None;
     }
     if let Some(session_id) = session_id_pin {
-        return format!("&session_id={}", url_encode(session_id));
+        return Some(session_id.to_owned());
     }
 
     let session_id = if event == "session-start" {
@@ -1071,7 +1130,11 @@ fn session_id_query_suffix(
         stored_session_id(data_dir, agent_kind)
             .unwrap_or_else(|| fresh_session_id(data_dir, agent_kind))
     };
-    format!("&session_id={}", url_encode(&session_id))
+    Some(session_id)
+}
+
+fn session_id_query_suffix(id: Option<&str>) -> String {
+    id.map_or_else(String::new, |id| format!("&session_id={}", url_encode(id)))
 }
 
 /// Join the server base with a hook request path and query.
@@ -1175,6 +1238,7 @@ pub async fn run_drain(data_dir: Option<PathBuf>) -> anyhow::Result<()> {
         // nowhere useful to go since `hook-drain.log` lived in that dir.
         return Ok(());
     }
+    let live_token = runtime_env.auth_token().map(str::to_owned);
     // The hook path never runs a full `Config::load` (see the fast-path
     // contract in `lib.rs`): an invalid config section elsewhere must not
     // fail the drainer. Only the spool retry policy is needed, loaded
@@ -1184,12 +1248,13 @@ pub async fn run_drain(data_dir: Option<PathBuf>) -> anyhow::Result<()> {
             .unwrap_or_default();
     let max_attempts = hook_spool::MaxAttempts::new(config.hook_spool.max_attempts);
     let spool = hook_spool::spool_dir(&dd);
-    match hook_spool::drain_until_quiescent(
+    match hook_spool::drain_until_quiescent_with_live_token(
         &spool,
         &dd,
         background_drain_budget(),
         drain_event_timeout(),
         hook_spool::DrainLockWait::Bounded(Duration::from_secs(30)),
+        live_token.as_deref(),
         max_attempts,
     )
     .await
@@ -2981,16 +3046,26 @@ where
         }
     }
 
+    // Junie may omit the ID on SessionEnd. Resolve the fallback only once
+    // so a concurrent SessionStart cannot change which journal we read
+    // between measuring usage and building the hook URL.
+    let query_id = query_session_id(&dd, &args.agent, &args.event, &json, session_id_pin);
     // Token-usage visibility (docs: token-cost tracking): at session-end for
-    // transcript-based agents (Claude Code, Codex) and at both stop and
+    // transcript-based agents (Claude Code, Codex, Junie) and at both stop and
     // session-end for Antigravity CLI (which reads the small cached statusLine
     // snapshot, since Antigravity has no conversation-end event). Spliced the
     // same way `_ai_memory_capture` is above, so it rides the existing
     // POST/spool/retry path with no new wire format.
     if (args.event == "session-end"
         || (agent_kind == AgentKind::AntigravityCli && args.event == "stop"))
-        && let Some(usage) =
-            compute_session_usage(agent_kind, &json, canonical_session_id.as_deref(), &dd)
+        && let Some(usage) = compute_session_usage(
+            agent_kind,
+            &json,
+            canonical_session_id.as_deref().or(query_id.as_deref()),
+            &runtime_env,
+            home.as_deref(),
+            &dd,
+        )
         && let Some(object) = json.as_object_mut()
     {
         object.insert(
@@ -3014,7 +3089,7 @@ where
     let handoff_scoped = policy_cwd.is_some();
     let spool = hook_spool::spool_dir(&dd);
     let mut incremental_background_drain = false;
-    let session_qs = session_id_query_suffix(&dd, &args.agent, &args.event, &json, session_id_pin);
+    let session_qs = session_id_query_suffix(query_id.as_deref());
     // The lineage rides with the managed-run id: every request this
     // invocation makes (`POST /hook` and each `GET /handoff`) carries both.
     let managed_qs = format!(
@@ -3027,15 +3102,23 @@ where
     let hook_qs = format!("{qs}{session_qs}{managed_qs}{session_origin_qs}{auto_handoff_qs}");
 
     // Spool THIS event — an instant local write, never the network. The auth
-    // mode is decided without a round-trip: an explicit `--auth-token` is
-    // stored inline; otherwise a present OIDC token marks the event `oidc`
-    // (resolved + refreshed at drain time); otherwise anonymous.
-    // #552: the bearer is no longer rendered onto the hook's command line, so
-    // fall back to the copy `install-hooks --apply` persisted under the data
-    // dir. An explicit `--auth-token` still wins, which keeps every config
-    // written before this change working exactly as it did.
+    // mode is decided without a round-trip: a static bearer is stored inline;
+    // otherwise a present OIDC token marks the event `oidc` (resolved +
+    // refreshed at drain time); otherwise anonymous.
+    // #552 / #3521: the bearer is no longer rendered onto the hook's command
+    // line, so fall back to `AI_MEMORY_AUTH_TOKEN` from the captured
+    // environment (for example when a sandbox hides the host data dir, or a
+    // plugin passes it explicitly) and then to `<data_dir>/auth-token` written
+    // by `install-hooks --apply`. An explicit `--auth-token` still wins over
+    // both, matching the documented hook precedence.
+    let flag_token = args
+        .auth_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty());
+    let env_token = runtime_env.auth_token();
     let persisted_token = crate::config::read_hook_auth_token(&dd);
-    let install_token = args.auth_token.as_deref().or(persisted_token.as_deref());
+    let install_token = flag_token.or(env_token).or(persisted_token.as_deref());
     // A profile carries its own URL and token and never falls back to the
     // install's credentials or to OIDC: `auth.json` belongs to the install
     // default, and presenting it to a profile's server would leak it across
@@ -3287,12 +3370,13 @@ where
         ) {
             if agent_kind == AgentKind::Zero {
                 let budget = Duration::from_millis(250);
-                let _ = hook_spool::drain_exclusive(
+                let _ = hook_spool::drain_exclusive_with_live_token(
                     &spool,
                     &dd,
                     budget,
                     budget,
                     hook_spool::DrainLockWait::NoWait,
+                    install_token,
                     max_attempts,
                 )
                 .await;
@@ -3326,11 +3410,12 @@ where
     // abruptly), then fetch + inject the pending handoff for the resuming agent.
     if args.event == "session-start" {
         if !external_capture {
-            let _ = hook_spool::drain_exclusive_within_budget(
+            let _ = hook_spool::drain_exclusive_within_budget_with_live_token(
                 &spool,
                 &dd,
                 start_drain_budget(),
                 drain_event_timeout(),
+                install_token,
                 max_attempts,
             )
             .await;
@@ -3428,6 +3513,8 @@ where
                 if let Some(candidate) = &backfill_candidate {
                     dispatch_backfill_close(
                         candidate,
+                        &runtime_env,
+                        home.as_deref(),
                         &dd,
                         &args.server_url,
                         effective_token,
@@ -3491,11 +3578,12 @@ where
         && let Some(session_id) = canonical_session_id.as_deref()
     {
         if !external_capture {
-            let _ = hook_spool::drain_exclusive_within_budget(
+            let _ = hook_spool::drain_exclusive_within_budget_with_live_token(
                 &spool,
                 &dd,
                 start_drain_budget(),
                 drain_event_timeout(),
+                install_token,
                 max_attempts,
             )
             .await;
@@ -3922,12 +4010,12 @@ where
         .await;
     }
 
-    // Boundary drain trigger: enqueue first, then ask a detached native drainer
-    // to flush the shared spool. `session-end` remains the primary close path,
-    // but `stop` and `pre-compact` also trigger the helper so delivery does not
-    // rely on the single hook most likely to be cancelled during agent shutdown.
-    if !external_capture && session_end_drains_in_process(agent_kind, &args.event) {
-        drain_session_end_in_process(&spool, &dd, max_attempts).await;
+    // Drain only after enqueue. A worker that kills children on hook exit
+    // needs the delivery attempt to finish before we return.
+    if !external_capture
+        && let Some(limits) = in_process_drain_limits(agent_kind, hook_event, &runtime_env)
+    {
+        drain_boundary_in_process(&spool, &dd, install_token, max_attempts, limits).await;
     } else if !external_capture
         && (incremental_background_drain
             || should_spawn_background_drainer(&args.event)
@@ -3935,12 +4023,13 @@ where
         && let Err(err) = after_background_drain_event_enqueue(
             &dd,
             // The install's own token, resolved the same way an install-default
-            // event authenticates: `--auth-token`, else the copy
-            // `install-hooks --apply` persisted under the data dir (#552).
-            // Current by construction either way. The drain uses it only to
-            // retry an install-default entry the server has already rejected
-            // with 401 (#542); a profile entry retries with its own profile's
-            // token, so a profile's token is never handed over here.
+            // event authenticates: `--auth-token`, else `AI_MEMORY_AUTH_TOKEN`,
+            // else the copy `install-hooks --apply` persisted under the data
+            // dir (#552, #3521). Current by construction either way. The drain
+            // uses it only to retry an install-default entry the server has
+            // already rejected with 401 (#542); a profile entry retries with
+            // its own profile's token, so a profile's token is never handed
+            // over here.
             install_token,
             spawn_background_drainer,
         )
@@ -4902,17 +4991,70 @@ mod tests {
     fn compute_backfill_usage_unsupported_agent_is_none() {
         let tmp = tempfile::tempdir().unwrap();
         assert!(
-            compute_backfill_usage(AgentKind::Cursor, "some-session", Some("/proj"), tmp.path())
-                .is_none()
+            compute_backfill_usage(
+                AgentKind::Cursor,
+                "some-session",
+                Some("/proj"),
+                &RuntimeEnv::with_process_env_for_tests(&[]),
+                Some(tmp.path()),
+                tmp.path(),
+            )
+            .is_none()
         );
+    }
+
+    /// Backfill reads each harness home from the captured environment, not
+    /// the live process (invariant 1): an injected `CODEX_HOME` finds the old
+    /// session's rollout, and without it the home's `.codex` is searched.
+    #[test]
+    fn compute_backfill_usage_reads_the_captured_codex_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let codex_home = tmp.path().join("codex-home");
+        let day = codex_home.join("sessions/2026/12/27");
+        std::fs::create_dir_all(&day).unwrap();
+        let row = serde_json::json!({
+            "type": "event_msg", "payload": {"type": "token_count", "info": {
+                "total_token_usage": {"input_tokens": 70, "output_tokens": 7}
+            }}
+        });
+        std::fs::write(
+            day.join("rollout-2026-12-27T00-00-00-old-session.jsonl"),
+            format!("{row}\n"),
+        )
+        .unwrap();
+        let empty_home = tmp.path().join("home");
+        let usage = |env: RuntimeEnv| {
+            compute_backfill_usage(
+                AgentKind::Codex,
+                "old-session",
+                None,
+                &env,
+                Some(&empty_home),
+                tmp.path(),
+            )
+            .map(|usage| usage.input_tokens)
+        };
+        let captured =
+            RuntimeEnv::with_process_env_for_tests(&[("CODEX_HOME", codex_home.to_str().unwrap())]);
+        assert_eq!(usage(captured), Some(70));
+        // Control: without the injected home, the empty home has no rollout.
+        let unset = RuntimeEnv::with_process_env_for_tests(&[]);
+        assert_eq!(usage(unset), None);
     }
 
     #[test]
     fn compute_backfill_usage_claude_code_without_cwd_is_none() {
         let tmp = tempfile::tempdir().unwrap();
         assert!(
-            compute_backfill_usage(AgentKind::ClaudeCode, "some-session", None, tmp.path())
-                .is_none()
+            compute_backfill_usage(
+                AgentKind::ClaudeCode,
+                "some-session",
+                None,
+                &RuntimeEnv::with_process_env_for_tests(&[]),
+                Some(tmp.path()),
+                tmp.path(),
+            )
+            .is_none()
         );
     }
 
@@ -5097,22 +5239,33 @@ mod tests {
     }
 
     #[test]
-    fn only_zero_session_end_drains_in_process() {
-        assert!(session_end_drains_in_process(
-            AgentKind::Zero,
-            "session-end"
-        ));
-        for event in ["session-start", "post-tool-use", "subagent-stop"] {
-            assert!(
-                !session_end_drains_in_process(AgentKind::Zero, event),
-                "{event}"
-            );
-        }
-        for agent in [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::Zcode] {
-            assert!(
-                !session_end_drains_in_process(agent, "session-end"),
-                "{agent:?}"
-            );
+    fn only_zero_session_end_drains_in_process_by_default() {
+        for vars in [
+            &[][..],
+            &[(EPHEMERAL_DRAIN_ENV, "0")],
+            &[(EPHEMERAL_DRAIN_ENV, "invalid")],
+        ] {
+            let env = RuntimeEnv::with_process_env_for_tests(vars);
+            for agent in [
+                AgentKind::Zero,
+                AgentKind::ClaudeCode,
+                AgentKind::Codex,
+                AgentKind::Zcode,
+            ] {
+                for event in [
+                    HookEvent::SessionStart,
+                    HookEvent::PostToolUse,
+                    HookEvent::SubagentStop,
+                    HookEvent::Stop,
+                    HookEvent::SessionEnd,
+                ] {
+                    assert_eq!(
+                        in_process_drain_limits(agent, event, &env).is_some(),
+                        agent == AgentKind::Zero && event == HookEvent::SessionEnd,
+                        "{agent:?} {event:?}"
+                    );
+                }
+            }
         }
     }
 
@@ -5541,16 +5694,14 @@ mod tests {
             "tool_response": {"success": true, "output": "ok", "error": null}
         });
 
-        let first =
-            session_id_query_suffix(data_dir, "devin", "session-start", &session_start, None);
-        let second =
-            session_id_query_suffix(data_dir, "devin", "post-tool-use", &post_tool_use, None);
+        let first = query_session_id(data_dir, "devin", "session-start", &session_start, None);
+        let second = query_session_id(data_dir, "devin", "post-tool-use", &post_tool_use, None);
 
-        assert!(first.starts_with("&session_id="), "{first}");
+        assert!(first.is_some());
         assert_eq!(second, first);
         assert_eq!(
             stored_session_id(data_dir, AgentKind::Devin).as_deref(),
-            first.strip_prefix("&session_id=")
+            first.as_deref()
         );
     }
 
@@ -5830,11 +5981,68 @@ mod tests {
             "hook_event_name": "PostToolUse"
         });
 
-        let suffix =
-            session_id_query_suffix(tmp.path(), "devin", "post-tool-use", &with_session, None);
+        let id = query_session_id(tmp.path(), "devin", "post-tool-use", &with_session, None);
 
-        assert!(suffix.is_empty());
+        assert!(id.is_none());
         assert!(stored_session_id(tmp.path(), AgentKind::Devin).is_none());
+    }
+
+    #[tokio::test]
+    async fn junie_session_end_reads_usage_from_the_session_it_closes() {
+        for (native, pin, expected) in [
+            (None, "", 420),
+            (None, "pinned", 760),
+            (Some("stored"), "pinned", 420),
+            (None, "missing", 0),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let data_dir = tmp.path().join("data");
+            store_session_id(&data_dir, AgentKind::Junie, "stored");
+            for (id, tokens) in [("stored", 420), ("pinned", 760)] {
+                let dir = tmp.path().join("sessions").join(id);
+                fs::create_dir_all(&dir).unwrap();
+                let event = serde_json::json!({
+                    "kind": "SessionCostTrajectorySnapshotEvent",
+                    "snapshot": {"totals": {"inputTokens": tokens}}
+                });
+                fs::write(dir.join("events.jsonl"), event.to_string()).unwrap();
+            }
+            let mut args = devin_hook_args("session-end");
+            args.agent = "junie".into();
+            let mut payload = serde_json::json!({"project_path": tmp.path()});
+            if let Some(id) = native {
+                payload["session_id"] = id.into();
+            }
+            run_with_payload_in_home(
+                Some(data_dir.clone()),
+                args,
+                payload.to_string(),
+                &mut Vec::new(),
+                |_, _| Ok(()),
+                None,
+                RuntimeEnv::with_process_env_for_tests(&[
+                    ("JUNIE_HOME", tmp.path().to_str().unwrap()),
+                    ("AI_MEMORY_SESSION_ID", pin),
+                ]),
+            )
+            .await
+            .unwrap();
+            let entries = read_spooled_entries(&hook_spool::spool_dir(&data_dir));
+            let end = entries
+                .iter()
+                .find(|e| e.url.contains("event=session-end"))
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_str(&end.body).unwrap();
+            if native.is_none() {
+                let id = if pin.is_empty() { "stored" } else { pin };
+                assert!(end.url.contains(&format!("&session_id={id}")));
+            }
+            if expected == 0 {
+                assert!(body.get("_ai_memory_usage").is_none());
+            } else {
+                assert_eq!(body["_ai_memory_usage"]["input_tokens"], expected);
+            }
+        }
     }
 
     #[tokio::test]
@@ -5949,14 +6157,13 @@ mod tests {
     }
 
     #[test]
-    fn session_id_query_suffix_is_opt_in_per_agent() {
+    fn query_session_id_is_opt_in_per_agent() {
         let tmp = tempfile::tempdir().unwrap();
         let raw = serde_json::json!({"hook_event_name": "PostToolUse"});
 
-        let suffix =
-            session_id_query_suffix(tmp.path(), "claude-code", "post-tool-use", &raw, None);
+        let id = query_session_id(tmp.path(), "claude-code", "post-tool-use", &raw, None);
 
-        assert!(suffix.is_empty());
+        assert!(id.is_none());
         assert!(stored_session_id(tmp.path(), AgentKind::ClaudeCode).is_none());
     }
 
@@ -5969,16 +6176,16 @@ mod tests {
         let data_dir = tmp.path();
         let bare = serde_json::json!({"hook_event_name": "SessionStart"});
 
-        let first = session_id_query_suffix(data_dir, "zcode", "session-start", &bare, None);
-        let after_stop = session_id_query_suffix(data_dir, "zcode", "stop", &bare, None);
-        let next_turn = session_id_query_suffix(data_dir, "zcode", "pre-tool-use", &bare, None);
+        let first = query_session_id(data_dir, "zcode", "session-start", &bare, None);
+        let after_stop = query_session_id(data_dir, "zcode", "stop", &bare, None);
+        let next_turn = query_session_id(data_dir, "zcode", "pre-tool-use", &bare, None);
 
-        assert!(first.starts_with("&session_id="), "{first}");
+        assert!(first.is_some());
         assert_eq!(after_stop, first);
         assert_eq!(next_turn, first);
         assert_eq!(
             stored_session_id(data_dir, AgentKind::Zcode).as_deref(),
-            first.strip_prefix("&session_id=")
+            first.as_deref()
         );
     }
 
@@ -5989,11 +6196,11 @@ mod tests {
             let data_dir = temp.path();
             let payload = serde_json::json!({});
             let previous =
-                session_id_query_suffix(data_dir, agent.as_str(), "session-start", &payload, None);
+                query_session_id(data_dir, agent.as_str(), "session-start", &payload, None);
             let current =
-                session_id_query_suffix(data_dir, agent.as_str(), "session-start", &payload, None);
-            let previous_id = previous.strip_prefix("&session_id=").unwrap();
-            let current_id = current.strip_prefix("&session_id=").unwrap();
+                query_session_id(data_dir, agent.as_str(), "session-start", &payload, None);
+            let previous_id = previous.as_deref().unwrap();
+            let current_id = current.as_deref().unwrap();
             assert_ne!(previous_id, current_id);
 
             // The old finalizer matched its own ID before SessionStart
@@ -6006,7 +6213,7 @@ mod tests {
             let retired = slot.with_extension("retired");
             fs::write(&retired, format!("  {previous_id}\r\n")).unwrap();
             assert_eq!(
-                session_id_query_suffix(data_dir, agent.as_str(), "post-tool-use", &payload, None),
+                query_session_id(data_dir, agent.as_str(), "post-tool-use", &payload, None),
                 current
             );
 
@@ -6017,7 +6224,7 @@ mod tests {
             fs::write(&retired, format!(" {current_id} \r\n")).unwrap();
             assert!(stored_session_id(data_dir, agent).is_none());
             assert_ne!(
-                session_id_query_suffix(data_dir, agent.as_str(), "post-tool-use", &payload, None),
+                query_session_id(data_dir, agent.as_str(), "post-tool-use", &payload, None),
                 current
             );
         }
@@ -6031,10 +6238,9 @@ mod tests {
             "hook_event_name": "PostToolUse"
         });
 
-        let suffix =
-            session_id_query_suffix(tmp.path(), "zcode", "post-tool-use", &with_session, None);
+        let id = query_session_id(tmp.path(), "zcode", "post-tool-use", &with_session, None);
 
-        assert!(suffix.is_empty());
+        assert!(id.is_none());
         assert!(stored_session_id(tmp.path(), AgentKind::Zcode).is_none());
     }
 
@@ -6048,7 +6254,7 @@ mod tests {
         // id is cleared by `finalize-session` (or overwritten by the next
         // session-start), never by Stop.
         let bare = serde_json::json!({"hook_event_name": "Stop"});
-        let _ = session_id_query_suffix(data_dir, "zcode", "stop", &bare, None);
+        let _ = query_session_id(data_dir, "zcode", "stop", &bare, None);
 
         assert_eq!(
             stored_session_id(data_dir, AgentKind::Zcode).as_deref(),
@@ -6382,8 +6588,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stop_and_pre_compact_spawn_background_drainer_after_enqueue() {
-        for event in ["stop", "pre-compact"] {
+    async fn default_boundaries_spawn_background_drainer_after_enqueue() {
+        for event in ["stop", "pre-compact", "session-end"] {
             let tmp = tempfile::tempdir().unwrap();
             let data_dir = tmp.path().to_path_buf();
             let spool = hook_spool::spool_dir(&data_dir);
@@ -6402,7 +6608,7 @@ mod tests {
                 capture_mode: None,
             };
 
-            run_with_payload(
+            run_with_payload_in_home(
                 Some(data_dir.clone()),
                 args,
                 r#"{"session_id":"s","cwd":"/tmp"}"#.into(),
@@ -6413,6 +6619,8 @@ mod tests {
                     called.set(called.get() + 1);
                     Ok(())
                 },
+                None,
+                RuntimeEnv::with_process_env_for_tests(&[]),
             )
             .await
             .unwrap();
@@ -6641,6 +6849,69 @@ mod tests {
 
         assert_eq!(stdout, b"{}\n");
         assert_eq!(called.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn ephemeral_drain_delivers_pending_tools_only_at_turn_or_session_end() {
+        for boundary in ["stop", "session-end", "AfterAgent"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let spool = hook_spool::spool_dir(tmp.path());
+            let (base, mut requests) = serve_requests("200 OK", r#"{"accepted":2}"#).await;
+            for event in ["post-tool-use", boundary] {
+                let mut stdout = Vec::new();
+                run_with_payload_in_home(
+                    Some(tmp.path().to_owned()),
+                    claude_args(event, &base),
+                    serde_json::json!({"session_id":"s","cwd":tmp.path(),"tool_name":"Read"})
+                        .to_string(),
+                    &mut stdout,
+                    |_, _| panic!("unexpected detached drain on {event}"),
+                    None,
+                    RuntimeEnv::with_process_env_for_tests(&[(EPHEMERAL_DRAIN_ENV, "1")]),
+                )
+                .await
+                .unwrap();
+                assert_eq!(stdout, b"{}\n");
+                if event == "post-tool-use" {
+                    assert_eq!(hook_spool::spool_len(&spool), 1);
+                    assert!(requests.try_recv().is_err());
+                }
+            }
+            let request = requests.try_recv().expect("batch sent before hook exit");
+            assert!(request.starts_with("POST /hook/batch"), "{request}");
+            assert_eq!(hook_spool::spool_len(&spool), 0, "{boundary}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ephemeral_drain_bounds_a_stalled_server_and_keeps_the_spool() {
+        let tmp = tempfile::tempdir().unwrap();
+        // TCP connects, but the server never sends an HTTP response.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let mut stdout = Vec::new();
+        let hook = run_with_payload_in_home(
+            Some(tmp.path().to_owned()),
+            claude_args("session-end", &base),
+            serde_json::json!({"session_id":"s","cwd":tmp.path()}).to_string(),
+            &mut stdout,
+            |_, _| panic!("unexpected detached drain"),
+            None,
+            RuntimeEnv::with_process_env_for_tests(&[
+                (EPHEMERAL_DRAIN_ENV, "1"),
+                (DRAIN_TIMEOUT_ENV, "60"),
+            ]),
+        );
+        tokio::time::timeout(Duration::from_millis(1500), hook)
+            .await
+            .expect("hook exceeded the short drain budget")
+            .unwrap();
+        assert_eq!(stdout, b"{}\n");
+        assert_eq!(hook_spool::spool_len(&hook_spool::spool_dir(tmp.path())), 1);
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .expect("delivery was attempted")
+            .unwrap();
     }
 
     fn zero_hook_args(event: &str, server_url: &str) -> HookArgs {
@@ -7087,7 +7358,7 @@ mod tests {
 
     #[test]
     fn file_target_routing_refuses_relative_external_and_mixed_project_paths() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = ai_memory_test_support::tempdir_outside_any_checkout();
         let source = tmp.path().join("source");
         let destination = tmp.path().join("destination");
         std::fs::create_dir_all(&source).unwrap();
@@ -7141,7 +7412,7 @@ mod tests {
     /// by that directory instead of minting a project.
     #[test]
     fn codex_tool_cwd_outside_any_checkout_routes_by_the_session_directory() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = ai_memory_test_support::tempdir_outside_any_checkout();
         let session = tmp.path().join("api");
         git2::Repository::init(&session).unwrap();
         let scratch = tmp.path().join("scratch1");
@@ -7208,6 +7479,105 @@ mod tests {
         .unwrap();
     }
 
+    #[tokio::test]
+    async fn codex_session_end_reads_totals_beyond_the_live_batch_from_the_payload_rollout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("rollout.jsonl");
+        let mut rows = String::new();
+        for n in 1..=300 {
+            let row = serde_json::json!({
+                "type": "event_msg", "payload": {"type": "token_count", "info": {
+                    "total_token_usage": {"input_tokens": 100 * n, "output_tokens": 10 * n}
+                }}
+            });
+            rows.push_str(&row.to_string());
+            rows.push('\n');
+        }
+        std::fs::write(&path, rows).unwrap();
+        for field in ["transcript_path", "rollout_path"] {
+            let data = tmp.path().join(field);
+            let payload = serde_json::json!({
+                "session_id": "codex-backlog", "cwd": tmp.path(), (field): path
+            });
+            run_codex(&data, "session-end", payload.to_string(), tmp.path()).await;
+            let entries = take_spooled_entries(&data);
+            let body: serde_json::Value = serde_json::from_str(&entries[0].body).unwrap();
+            assert_eq!(
+                body["_ai_memory_usage_calls"].as_array().unwrap().len(),
+                256
+            );
+            assert_eq!(body["_ai_memory_usage"]["input_tokens"], 30_000, "{field}");
+            assert_eq!(body["_ai_memory_usage"]["output_tokens"], 3_000, "{field}");
+        }
+    }
+
+    /// Without a reported rollout, session-end finds it under the
+    /// `CODEX_HOME` of the captured environment, never the live one
+    /// (invariant #1). A missing or FIFO payload path falls back the same way.
+    #[tokio::test]
+    async fn codex_session_end_finds_the_rollout_under_the_captured_codex_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let codex_home = tmp.path().join("codex-home");
+        let day = codex_home.join("sessions/2026/12/27");
+        std::fs::create_dir_all(&day).unwrap();
+        let row = serde_json::json!({
+            "type": "event_msg", "payload": {"type": "token_count", "info": {
+                "total_token_usage": {"input_tokens": 70, "output_tokens": 7}
+            }}
+        });
+        std::fs::write(
+            day.join("rollout-2026-12-27T00-00-00-codex-home-session.jsonl"),
+            format!("{row}\n"),
+        )
+        .unwrap();
+        let usage = |payload: serde_json::Value, env: RuntimeEnv| async move {
+            let data = tempfile::tempdir().unwrap();
+            let mut args = devin_hook_args("session-end");
+            args.agent = "codex".into();
+            run_with_payload_in_home(
+                Some(data.path().to_path_buf()),
+                args,
+                payload.to_string(),
+                &mut Vec::new(),
+                |_, _| Ok(()),
+                None,
+                env,
+            )
+            .await
+            .unwrap();
+            let entries = take_spooled_entries(data.path());
+            let body: serde_json::Value = serde_json::from_str(&entries[0].body).unwrap();
+            body["_ai_memory_usage"]["input_tokens"].as_u64()
+        };
+        let captured = || {
+            RuntimeEnv::with_process_env_for_tests(&[("CODEX_HOME", codex_home.to_str().unwrap())])
+                .with_process_cwd(tmp.path())
+        };
+        let payload = serde_json::json!({"session_id": "codex-home-session", "cwd": tmp.path()});
+        assert_eq!(usage(payload.clone(), captured()).await, Some(70));
+        let mut missing = payload.clone();
+        missing["transcript_path"] = tmp.path().join("gone.jsonl").to_str().unwrap().into();
+        assert_eq!(usage(missing, captured()).await, Some(70));
+        #[cfg(unix)]
+        {
+            let fifo = tmp.path().join("fifo.jsonl");
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(&fifo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let mut special = payload.clone();
+            special["transcript_path"] = fifo.to_str().unwrap().into();
+            assert_eq!(usage(special, captured()).await, Some(70));
+        }
+        // Control: the same rollout is not found when only the live
+        // environment could name its home.
+        let uncaptured = RuntimeEnv::default().with_process_cwd(tmp.path());
+        assert_eq!(usage(payload, uncaptured).await, None);
+    }
+
     /// A Codex `PostToolUse` whose reported cwd is the command's workdir.
     fn codex_tool_payload(cwd: &Path, call: &str, command: &str) -> String {
         serde_json::json!({
@@ -7229,7 +7599,7 @@ mod tests {
     /// agent's scratch cwd is left as reported.
     #[tokio::test]
     async fn codex_tool_event_from_a_scratch_workdir_spools_the_session_directory() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = ai_memory_test_support::tempdir_outside_any_checkout();
         let session = tmp.path().join("api");
         git2::Repository::init(&session).unwrap();
         let scratch = tmp.path().join("scratch1");
@@ -7297,7 +7667,7 @@ mod tests {
     /// under its own scope.
     #[tokio::test]
     async fn codex_scratch_workdir_cannot_escape_the_session_checkout_routing() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = ai_memory_test_support::tempdir_outside_any_checkout();
         let scratch = tmp.path().join("scratch1");
         std::fs::create_dir_all(&scratch).unwrap();
         let routed_away = repo_with_marker(tmp.path(), "routed", "server = \"nobody\"\n");
@@ -7778,7 +8148,7 @@ mod tests {
     /// and ordinary globs are still captured whole.
     #[tokio::test]
     async fn globs_searches_and_unreadable_targets_answer_to_another_checkout() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = ai_memory_test_support::tempdir_outside_any_checkout();
         let parent = tmp.path().join("work");
         let a = parent.join("a");
         let b = parent.join("b");
@@ -9322,6 +9692,14 @@ mod tests {
     /// `metadata-only` report means the spooled body is metadata only.
     #[tokio::test]
     async fn check_capture_report_matches_the_native_spool_decision() {
+        // The hook resolves markers against the live home, where a
+        // contributor's own `~/.ai-memory.toml` applies to every cwd.
+        if !ai_memory_test_support::running_with_empty_home() {
+            return ai_memory_test_support::rerun_with_empty_home(concat!(
+                module_path!(),
+                "::check_capture_report_matches_the_native_spool_decision"
+            ));
+        }
         let tmp = tempfile::tempdir().unwrap();
         let allowlist = Some(crate::cli::CaptureModeArg::Allowlist);
         // (name, marker, tool path, admits_capture, policy_admits_capture,
@@ -9547,7 +9925,7 @@ mod tests {
 
     #[tokio::test]
     async fn inactive_appends_only_the_file_field_and_active_keep_adds_protocol() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = ai_memory_test_support::tempdir_outside_any_checkout();
         let inactive_data = tmp.path().join("inactive-data");
         let inactive_payload =
             serde_json::json!({"cwd":tmp.path(),"tool_name":"Edit","tool_input":{"path":"public"}})
@@ -9632,7 +10010,7 @@ mod tests {
     /// metadata-only event carry no field, and an ignored path is not sent.
     #[tokio::test]
     async fn post_tool_use_carries_the_file_field_or_its_skip_reason() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = ai_memory_test_support::tempdir_outside_any_checkout();
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         std::fs::create_dir_all(repo.join("crates")).unwrap();
@@ -12474,6 +12852,14 @@ mod tests {
 
     #[tokio::test]
     async fn claude_user_prompt_does_not_fetch_the_handoff() {
+        // The hook resolves markers against the live home, where a
+        // contributor's own `~/.ai-memory.toml` applies to every cwd.
+        if !ai_memory_test_support::running_with_empty_home() {
+            return ai_memory_test_support::rerun_with_empty_home(concat!(
+                module_path!(),
+                "::claude_user_prompt_does_not_fetch_the_handoff"
+            ));
+        }
         let tmp = tempfile::tempdir().unwrap();
         let (base, mut requests) = serve_requests("200 OK", "AMWS-HANDOFF-DELTA").await;
         let mut args = kimi_hook_args("user-prompt", &base);
@@ -14077,6 +14463,14 @@ mod tests {
 
     #[tokio::test]
     async fn ordinary_prompt_does_not_fetch_a_recap() {
+        // The hook resolves markers against the live home, where a
+        // contributor's own `~/.ai-memory.toml` applies to every cwd.
+        if !ai_memory_test_support::running_with_empty_home() {
+            return ai_memory_test_support::rerun_with_empty_home(concat!(
+                module_path!(),
+                "::ordinary_prompt_does_not_fetch_a_recap"
+            ));
+        }
         let tmp = tempfile::tempdir().unwrap();
         let (base, mut requests) = serve_requests("200 OK", "RECAP-BODY").await;
         let stdout = run_hook(
@@ -16617,7 +17011,7 @@ mod tests {
         const RUN_ID: &str = "0195f4a0-1111-7222-8333-444455556666";
 
         if std::env::var_os(SUBPROCESS_MARKER).is_none() {
-            let child_env_dir = tempfile::TempDir::new().unwrap();
+            let child_env_dir = ai_memory_test_support::tempdir_outside_any_checkout();
             let child_home = child_env_dir.path().join("home");
             let child_claude = child_home.join(".claude");
             fs::create_dir_all(&child_claude).unwrap();
@@ -16698,7 +17092,7 @@ mod tests {
             );
         }
 
-        let tmp = tempfile::TempDir::new().unwrap();
+        let tmp = ai_memory_test_support::tempdir_outside_any_checkout();
         let home = tmp.path().join("home");
         let data_isolated = tmp.path().join("data-isolated");
         let data_proc = tmp.path().join("data-proc");
@@ -17307,6 +17701,371 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "the excluded ToolResult stays dropped"
+        );
+    }
+
+    // ── #3521: AI_MEMORY_AUTH_TOKEN in native hook ───────────────────────
+
+    /// Without `<data_dir>/auth-token` (for example inside `ai-jail`'s
+    /// ephemeral private home), `AI_MEMORY_AUTH_TOKEN` in the captured
+    /// environment authenticates spooled events, `GET /handoff`, background
+    /// drainer handoff, and direct unspooled fallback delivery.
+    #[tokio::test]
+    async fn env_auth_token_authenticates_spool_handoff_and_drainer_without_token_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+
+        let (batch_base, mut batch_requests) = serve_token_gated("env-jail-token").await;
+        let env = RuntimeEnv::with_process_env_for_tests(&[(
+            "AI_MEMORY_AUTH_TOKEN",
+            "  env-jail-token \n",
+        )]);
+
+        // 1. Prompt spools as Static with the trimmed env token (no auth-token file).
+        let mut stdout = Vec::new();
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            claude_args("user-prompt-submit", &batch_base),
+            serde_json::json!({"session_id": "s-jail", "cwd": work, "prompt": "hi"}).to_string(),
+            &mut stdout,
+            |_, _| panic!("a prompt must only spool"),
+            Some(tmp.path().to_path_buf()),
+            env.clone(),
+        )
+        .await
+        .unwrap();
+        let entries = read_spooled_entries(&hook_spool::spool_dir(&data_dir));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].auth_mode, hook_spool::AuthMode::Static);
+        assert_eq!(entries[0].token.as_deref(), Some("env-jail-token"));
+
+        // 2. Stop passes the env token to the detached background drainer.
+        let mut drained_token: Option<Option<String>> = None;
+        let mut stdout = Vec::new();
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            claude_args("stop", &batch_base),
+            serde_json::json!({"session_id": "s-jail", "cwd": work}).to_string(),
+            &mut stdout,
+            |_, live_token| {
+                drained_token = Some(live_token.map(str::to_owned));
+                Ok(())
+            },
+            Some(tmp.path().to_path_buf()),
+            env.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            drained_token,
+            Some(Some("env-jail-token".to_owned())),
+            "background drainer must receive the env token when no flag is set"
+        );
+
+        // 3. SessionStart drains spooled events with the env bearer and sends
+        //    the same bearer on GET /handoff.
+        let (handoff_base, mut handoff_requests) = serve_requests("200 OK", "JAIL-HANDOFF").await;
+        let mut stdout = Vec::new();
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            kiro_hook_args("session-start", &handoff_base),
+            serde_json::json!({"session_id": "s-jail", "cwd": work}).to_string(),
+            &mut stdout,
+            |_, _| Ok(()),
+            Some(tmp.path().to_path_buf()),
+            env.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stdout, b"JAIL-HANDOFF\n");
+
+        let batch_seen = recorded(&mut batch_requests).await;
+        assert!(
+            batch_seen.iter().any(|r| r.contains("/hook/batch")
+                && r.lines()
+                    .any(|l| l.eq_ignore_ascii_case("authorization: Bearer env-jail-token"))),
+            "token-gated server must accept spooled events with env bearer: {batch_seen:?}"
+        );
+        let handoff_seen = recorded(&mut handoff_requests).await;
+        assert!(
+            handoff_seen.iter().any(|r| r.starts_with("GET /handoff?")
+                && r.lines()
+                    .any(|l| l.eq_ignore_ascii_case("authorization: Bearer env-jail-token"))),
+            "GET /handoff must carry env bearer: {handoff_seen:?}"
+        );
+
+        // 4. Unwritable data dir (spool fails) falls back to direct delivery
+        //    still carrying the env bearer.
+        let unwritable_dd = tmp.path().join("not-a-dir");
+        std::fs::write(&unwritable_dd, b"block").unwrap();
+        let (direct_base, mut direct_requests) = serve_token_gated("env-jail-token").await;
+        let mut stdout = Vec::new();
+        run_with_payload_in_home(
+            Some(unwritable_dd),
+            claude_args("user-prompt-submit", &direct_base),
+            serde_json::json!({"session_id": "s-direct", "cwd": work, "prompt": "hi"}).to_string(),
+            &mut stdout,
+            |_, _| Ok(()),
+            Some(tmp.path().to_path_buf()),
+            env,
+        )
+        .await
+        .unwrap();
+        let direct_seen = recorded(&mut direct_requests).await;
+        assert!(
+            direct_seen.iter().any(|r| r.starts_with("POST /hook?")
+                && r.lines()
+                    .any(|l| l.eq_ignore_ascii_case("authorization: Bearer env-jail-token"))),
+            "direct unspooled fallback must carry env bearer: {direct_seen:?}"
+        );
+    }
+
+    /// Documented hook bearer precedence (`docs/users.md`): explicit
+    /// `--auth-token` beats `AI_MEMORY_AUTH_TOKEN`, which beats
+    /// `<data_dir>/auth-token`; blank values fall through instead of sending
+    /// an empty bearer.
+    #[tokio::test]
+    async fn hook_auth_token_precedence_prefers_flag_then_env_then_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let payload =
+            serde_json::json!({"session_id": "s-prec", "cwd": work, "prompt": "hi"}).to_string();
+
+        let run_case =
+            |case: &str, flag: Option<&str>, env_tok: Option<&str>, file_tok: Option<&str>| {
+                let data_dir = tmp.path().join(case);
+                let home = tmp.path().to_path_buf();
+                let payload = payload.clone();
+                let flag = flag.map(str::to_owned);
+                let env_tok = env_tok.map(str::to_owned);
+                let file_tok = file_tok.map(str::to_owned);
+                async move {
+                    if let Some(tok) = file_tok {
+                        crate::config::store_hook_auth_token(&data_dir, &tok).unwrap();
+                    }
+                    let env = match env_tok {
+                        Some(tok) => RuntimeEnv::default().with_auth_token_for_tests(tok),
+                        None => RuntimeEnv::default(),
+                    };
+                    let mut args = claude_args("stop", "https://default.example");
+                    args.auth_token = flag;
+                    let mut drainer_token = None;
+                    let mut stdout = Vec::new();
+                    run_with_payload_in_home(
+                        Some(data_dir.clone()),
+                        args,
+                        payload,
+                        &mut stdout,
+                        |_, live_token| {
+                            drainer_token = Some(live_token.map(str::to_owned));
+                            Ok(())
+                        },
+                        Some(home),
+                        env,
+                    )
+                    .await
+                    .unwrap();
+                    let entries = read_spooled_entries(&hook_spool::spool_dir(&data_dir));
+                    assert_eq!(entries.len(), 1);
+                    (
+                        entries[0].auth_mode,
+                        entries[0].token.clone(),
+                        drainer_token.flatten(),
+                    )
+                }
+            };
+
+        // Flag > env > file
+        assert_eq!(
+            run_case(
+                "flag-wins",
+                Some("  flag-tok "),
+                Some("env-tok"),
+                Some("file-tok")
+            )
+            .await,
+            (
+                hook_spool::AuthMode::Static,
+                Some("flag-tok".into()),
+                Some("flag-tok".into()),
+            )
+        );
+        // Env > file (including when flag is blank whitespace)
+        assert_eq!(
+            run_case("env-wins", Some("   "), Some("env-tok"), Some("file-tok")).await,
+            (
+                hook_spool::AuthMode::Static,
+                Some("env-tok".into()),
+                Some("env-tok".into()),
+            )
+        );
+        // Blank env falls through to file
+        assert_eq!(
+            run_case(
+                "blank-env-uses-file",
+                None,
+                Some(" \t\n "),
+                Some("file-tok")
+            )
+            .await,
+            (
+                hook_spool::AuthMode::Static,
+                Some("file-tok".into()),
+                Some("file-tok".into()),
+            )
+        );
+        // Blank env with no file stays Anonymous (never an empty Static bearer)
+        assert_eq!(
+            run_case("blank-env-no-file", None, Some("   "), None).await,
+            (hook_spool::AuthMode::Anonymous, None, None)
+        );
+    }
+
+    /// An in-process `session-start` drain retries a 401-rejected static spool
+    /// entry using the current `AI_MEMORY_AUTH_TOKEN` from `RuntimeEnv`
+    /// without re-reading ambient process env.
+    #[tokio::test]
+    async fn session_start_in_process_drain_retries_401_with_env_auth_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let (base, mut requests) = serve_token_gated("rotated-env-token").await;
+
+        let spool = hook_spool::spool_dir(&data_dir);
+        let stale = hook_spool::entry_for(
+            format!("{base}/hook?event=user-prompt-submit&agent=claude-code"),
+            serde_json::json!({"session_id": "s-rot", "cwd": work, "prompt": "hi"}).to_string(),
+            Some("stale-token"),
+            false,
+        );
+        hook_spool::enqueue(&spool, &stale).unwrap();
+
+        let mut stdout = Vec::new();
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            claude_args("session-start", &base),
+            serde_json::json!({"session_id": "s-rot", "cwd": work}).to_string(),
+            &mut stdout,
+            |_, _| Ok(()),
+            Some(tmp.path().to_path_buf()),
+            RuntimeEnv::default().with_auth_token_for_tests("rotated-env-token"),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            hook_spool::spool_len(&spool),
+            0,
+            "stranded entry must be recovered by session-start drain using env token"
+        );
+        let seen = recorded(&mut requests).await;
+        assert!(
+            seen.iter().any(|r| r.contains("/hook/batch")
+                && r.lines()
+                    .any(|l| l.eq_ignore_ascii_case("authorization: Bearer rotated-env-token"))),
+            "retry request must present the rotated env bearer: {seen:?}"
+        );
+    }
+
+    /// Adversarial (Row 11d, #992 / #3521): an ambient `AI_MEMORY_AUTH_TOKEN`
+    /// belongs to the install default and must never be sent to a
+    /// marker-selected server profile (neither in spooled events nor on
+    /// `GET /handoff`). The unmarked repository in the same data dir proves
+    /// the env token is active for the install default (legitimate control).
+    #[tokio::test]
+    async fn server_profile_route_never_leaks_env_auth_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let work = tmp.path().join("work");
+        let (profile_base, mut profile_requests) = serve_requests("200 OK", "B-HANDOFF").await;
+        let (default_base, mut default_requests) = serve_requests("200 OK", "A-HANDOFF").await;
+
+        let profiled = repo_with_marker(&work, "profiled", "server = \"team-b\"\n");
+        let plain = repo_with_marker(&work, "plain", "workspace = \"w\"\n");
+        register_profile(
+            &data_dir,
+            "team-b",
+            &profile_base,
+            &[&profiled],
+            Some("tok-b"),
+        );
+        crate::config::store_hook_auth_token(&data_dir, "INSTALL-TOKEN").unwrap();
+        let env = RuntimeEnv::default().with_auth_token_for_tests("AMBIENT-ENV-SECRET");
+
+        // Attack: marker selects team-b while AI_MEMORY_AUTH_TOKEN is set.
+        let mut stdout = Vec::new();
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            kiro_hook_args("session-start", &default_base),
+            serde_json::json!({"session_id": "s-prof", "cwd": profiled}).to_string(),
+            &mut stdout,
+            |_, _| Ok(()),
+            Some(tmp.path().to_path_buf()),
+            env.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stdout, b"B-HANDOFF\n");
+
+        let profile_seen = recorded(&mut profile_requests).await;
+        assert!(
+            profile_seen.iter().any(|r| r.starts_with("GET /handoff?")
+                && r.lines()
+                    .any(|l| l.eq_ignore_ascii_case("authorization: Bearer tok-b"))),
+            "{profile_seen:?}"
+        );
+        assert!(
+            profile_seen
+                .iter()
+                .all(|r| !r.contains("AMBIENT-ENV-SECRET") && !r.contains("INSTALL-TOKEN")),
+            "profile server must never receive ambient env or install tokens: {profile_seen:?}"
+        );
+        assert_eq!(first_request(&mut default_requests).await, None);
+
+        // Also check spooled prompt isolation vs. install-default control.
+        let mut stdout = Vec::new();
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            claude_args("user-prompt-submit", &default_base),
+            serde_json::json!({"session_id": "s-prof", "cwd": profiled, "prompt": "p"}).to_string(),
+            &mut stdout,
+            |_, _| panic!("a prompt must only spool"),
+            Some(tmp.path().to_path_buf()),
+            env.clone(),
+        )
+        .await
+        .unwrap();
+        let mut stdout = Vec::new();
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            claude_args("user-prompt-submit", &default_base),
+            serde_json::json!({"session_id": "s-plain", "cwd": plain, "prompt": "p"}).to_string(),
+            &mut stdout,
+            |_, _| panic!("a prompt must only spool"),
+            Some(tmp.path().to_path_buf()),
+            env,
+        )
+        .await
+        .unwrap();
+
+        let entries = read_spooled_entries(&hook_spool::spool_dir(&data_dir));
+        let profiled_entry = entries
+            .iter()
+            .find(|e| e.profile.as_deref() == Some("team-b"))
+            .expect("profiled prompt spooled");
+        assert_eq!(profiled_entry.token.as_deref(), Some("tok-b"));
+        let default_entry = entries
+            .iter()
+            .find(|e| e.profile.is_none())
+            .expect("unrouted control prompt spooled");
+        assert_eq!(
+            default_entry.token.as_deref(),
+            Some("AMBIENT-ENV-SECRET"),
+            "control: install-default checkout still uses AI_MEMORY_AUTH_TOKEN"
         );
     }
 }

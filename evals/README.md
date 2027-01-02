@@ -376,6 +376,11 @@ The evaluator applies `--question-id`, then `--sample`, excludes abstention
 questions, and finally applies `--stratify`. If no questions remain, it exits
 with an error before starting a server or writing a report.
 
+Each `--ks` cutoff must be positive. Server runs, including A/B comparisons,
+accept values up to 100 because `memory_query` returns at most 100 hits.
+Raw-RAG limits cutoffs to `--raw-rag-top-k`. The grep baseline ranks the
+whole haystack and has no upper limit.
+
 The dataset (278 MB) is NOT committed; it downloads to
 `evals/datasets/` (gitignored) with a pinned sha256 that fails loudly
 on upstream drift.
@@ -391,6 +396,12 @@ Output: a per-slice table on stdout plus
 `evals/runs/<timestamp>-retrieval/report.{json,md}` with full
 provenance (commit, dataset sha, hardware, per-question scores).
 When publishing a baseline, copy the markdown into `docs/benchmarks/`.
+
+For server runs, `--concurrency` limits how many questions can be in flight
+at once (default 8). Zero runs one question at a time. Both sides of an A/B
+run record the effective limit in `ingest.concurrency`, so a zero in an older
+report means one. Values above Tokio's semaphore limit fail before the
+dataset loads. The grep and Raw-RAG engines ignore this option.
 
 `--embeddings local` runs keep haystack document vectors in
 `evals/.cache/embeddings/` (gitignored) and reuse them on the next run, so a
@@ -664,6 +675,33 @@ it inactive. Missing diagnostics from an older server are unreported. Keep the
 explain setting the same when comparing latency because the explanation adds
 work to the query.
 
+An active vector stream tells you the query had a vector. A session page
+can still lack one if its embedding failed. To check document coverage
+for [#1854](https://github.com/akitaonrails/ai-memory/issues/1854), add
+`--keep-data-dir` to the retrieval run. After it finishes, set `data_dir`
+to the path logged at `eval server up` for the side you want to inspect.
+Each `lme-<question_id>` project has its own haystack.
+
+```bash
+sqlite3 -readonly -header "$data_dir/db/memory.sqlite" <<'SQL'
+SELECT pr.name AS project, COUNT(*) AS current_sessions,
+       COUNT(e.page_id) AS with_vector,
+       COUNT(CASE WHEN e.page_id IS NULL THEN f.page_id END) AS unresolved
+FROM pages AS p
+JOIN projects AS pr ON pr.id = p.project_id
+LEFT JOIN page_embeddings AS e ON e.page_id = p.id
+LEFT JOIN page_embed_failures AS f ON f.page_id = p.id
+WHERE p.is_latest = 1 AND p.path GLOB 'sessions/*.md'
+GROUP BY pr.id ORDER BY pr.name;
+SQL
+```
+
+The failure log includes skipped and unreadable pages and keeps entries
+after a successful retry. `unresolved` counts only logged pages that still
+lack a vector. These counts describe the final store. They cannot tell you
+which pages ranked for a query. The retained directory contains the replayed
+sessions. Remove it after inspection.
+
 ```bash
 # Run the same configuration twice to measure run-to-run variation:
 cargo run --release -p ai-memory-eval -- retrieval --candidate --sample 2
@@ -702,6 +740,10 @@ run directory or the file), pairs questions by id, and prints:
   `0.0` and `1.0` even when their first hit did not move;
 - per question type, how many moved earlier and how many later.
 
+Each report must use each question ID only once. If an ID repeats within
+the baseline, candidate or optional FTS report, the comparison identifies
+the report and ID and stops before pairing questions.
+
 Runs that share questions must use the same `--ks` cutoffs. When both reports
 record a dataset SHA-256, the digests must also match. The original and cleaned
 LongMemEval-S reuse question IDs but have different session histories. If an
@@ -711,7 +753,9 @@ agree. Every question in a report must carry the same complete hit/recall
 cutoff grid. The comparison rejects mismatches before printing a table.
 Configs and question sets may differ, and older reports that lack later
 optional fields, including the digest, still load. Empty runs and runs with
-no shared questions remain supported.
+no shared questions remain supported. If no question IDs overlap, the
+comparison shows the run labels and question counts and omits scores and
+ranking changes. A zero score means a measured miss on shared questions.
 The comparison labels show each report's recorded concurrency when available.
 A/B reports and `retrieval-compare` also show `embedding_cache=true` on each
 side that recorded the document embedding cache as enabled. This setting
@@ -785,6 +829,12 @@ scored question, with QA on, the harness:
    answer-step latency (p50/p95) and answer-token estimate — alongside the
    R2a triple, in both the single-config and A/B reports. Provider+model
    names are recorded; **keys never are**.
+
+If an answer or grading call fails, that question still counts toward
+retrieval metrics. Each side reports accuracy over its graded answers.
+An A/B report includes `delta.qa_accuracy` only when both sides graded
+the same nonempty set of question IDs. If the two accuracy figures cover
+different questions, the Markdown report explains why it omits the delta.
 
 Flags: `--qa`, `--qa-provider <name>`, `--qa-model <model>` (required to
 enable), `--qa-base-url`, `--qa-api-key`/`--qa-api-key-env` (defaults to the

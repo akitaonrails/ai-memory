@@ -24,7 +24,7 @@ use crate::http_client::{ServerEndpoint, post_to_file};
 /// written.
 pub async fn run(config: &Config, args: ExportOkfArgs) -> Result<()> {
     let i18n = &config.i18n;
-    let endpoint = ServerEndpoint::from_config_resolving_auth(config).await;
+    let endpoint = ServerEndpoint::for_checkout(config).await?;
     if let Some(parent) = args.to.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -44,7 +44,7 @@ pub async fn run(config: &Config, args: ExportOkfArgs) -> Result<()> {
         bytes = size,
         "OKF bundle exported"
     );
-    println!(
+    crate::terminal::outln!(
         "{}",
         i18n.format(
             "cli-export-okf-exported-okf-bundle-to-size-bytes",
@@ -53,6 +53,6 @@ pub async fn run(config: &Config, args: ExportOkfArgs) -> Result<()> {
                 ("value1", format!("{}", size))
             ]
         )
-    );
+    )?;
     Ok(())
 }

@@ -1,6 +1,7 @@
 //! `ai-memory backup-agents` — snapshot AI agent configurations,
 //! skills, plugins, and instructions into a portable archive.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -10,7 +11,9 @@ use ai_memory_core::agent_backup::{
 };
 use ai_memory_core::ids::AgentKind;
 use ai_memory_core::lower_hex;
-use ai_memory_core::routing_skills::{COPILOT_SKILL_DIR, GITHUB_SKILL_DIR, SKILLS_DIR};
+use ai_memory_core::routing_skills::{
+    COPILOT_SKILL_DIR, GITHUB_SKILL_DIR, HERMES_SKILL_DIR, SKILLS_DIR, WORKBUDDY_SKILL_DIR,
+};
 use ai_memory_core::sanitize::{SanitizeConfig, Sanitizer};
 use anyhow::{Context, Result};
 use flate2::Compression;
@@ -80,10 +83,10 @@ pub fn run(config: &Config, args: BackupAgentsArgs) -> Result<i32> {
     discovered.sort_by(|a, b| a.archive_path.cmp(&b.archive_path));
 
     if discovered.is_empty() {
-        println!(
+        crate::terminal::outln!(
             "{}",
             i18n.text("cli-backup-agents-no-ai-agent-assets-detected-for-backup")
-        );
+        )?;
         let report_empty = config
             .runtime_env
             .var_os("AI_MEMORY_WRAPPER_EMPTY_BACKUP_STATUS")
@@ -96,7 +99,7 @@ pub fn run(config: &Config, args: BackupAgentsArgs) -> Result<i32> {
     }
 
     if args.dry_run {
-        print_dry_run(i18n, &discovered);
+        print_dry_run(i18n, &discovered)?;
         return Ok(0);
     }
 
@@ -149,7 +152,7 @@ pub fn run(config: &Config, args: BackupAgentsArgs) -> Result<i32> {
     let size = fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
     info!(path = %dest.display(), bytes = size, count, "agent assets backup written");
 
-    println!(
+    crate::terminal::outln!(
         "{}",
         i18n.format(
             "cli-backup-agents-backed-up-agent-assets-to",
@@ -159,7 +162,7 @@ pub fn run(config: &Config, args: BackupAgentsArgs) -> Result<i32> {
                 ("value2", human_bytes(size).to_string())
             ]
         )
-    );
+    )?;
 
     if args.include_secrets {
         eprintln!(
@@ -169,16 +172,19 @@ pub fn run(config: &Config, args: BackupAgentsArgs) -> Result<i32> {
     Ok(0)
 }
 
-fn print_dry_run(i18n: &ai_memory_core::i18n::Localizer, discovered: &[DiscoveredAsset]) {
-    println!(
+fn print_dry_run(
+    i18n: &ai_memory_core::i18n::Localizer,
+    discovered: &[DiscoveredAsset],
+) -> Result<()> {
+    crate::terminal::outln!(
         "{}",
         i18n.format(
             "cli-backup-agents-found-assets-across-ai-agents-dry-run",
             &[("value0", format!("{}", discovered.len()))]
         )
-    );
+    )?;
     for asset in discovered {
-        println!(
+        crate::terminal::outln!(
             "  [{:?}] {:<12} {:<8} -> {}",
             asset.agent,
             asset.kind.label(),
@@ -187,8 +193,9 @@ fn print_dry_run(i18n: &ai_memory_core::i18n::Localizer, discovered: &[Discovere
                 AgentAssetScope::Project => "project",
             },
             asset.source_path.display()
-        );
+        )?;
     }
+    Ok(())
 }
 
 /// Discover agent assets based on configuration and scopes.
@@ -1077,7 +1084,7 @@ pub fn discover_assets(
     // 11. Kimi Code
     if filter_agent(AgentKind::KimiCode) && want_global {
         let kimi_dir = cwd.join(crate::commands::install_mcp::kimi_code_home(
-            std::env::var_os("KIMI_CODE_HOME"),
+            env.var_os("KIMI_CODE_HOME"),
         )?);
         push_if_file(
             &mut assets,
@@ -1125,7 +1132,7 @@ pub fn discover_assets(
     if filter_agent(AgentKind::CopilotCli) {
         if want_global {
             let copilot_dir =
-                crate::commands::path_util::agent_config_home(std::env::var_os("COPILOT_HOME"))
+                crate::commands::path_util::agent_config_home(env.var_os("COPILOT_HOME"))
                     .unwrap_or_else(|| home.join(COPILOT_SKILL_DIR));
             collect_dir_assets(
                 &mut assets,
@@ -1151,6 +1158,45 @@ pub fn discover_assets(
         }
     }
 
+    // Keep portable skill paths even when Hermes uses a different home.
+    for (agent, root) in [
+        (AgentKind::Hermes, HERMES_SKILL_DIR),
+        (AgentKind::WorkBuddy, WORKBUDDY_SKILL_DIR),
+    ] {
+        if !filter_agent(agent) {
+            continue;
+        }
+        let target = format!("{root}/{SKILLS_DIR}");
+        if want_global {
+            let dir = if agent == AgentKind::Hermes {
+                crate::commands::path_util::hermes_home(env, Some(home))
+                    .unwrap_or_else(|| home.join(root))
+            } else {
+                home.join(root)
+            };
+            collect_dir_assets(
+                &mut assets,
+                agent,
+                AgentAssetKind::Skill,
+                AgentAssetScope::Global,
+                &dir.join(SKILLS_DIR),
+                &target,
+                &format!("{}/skills", agent.as_str()),
+            )?;
+        }
+        if want_project {
+            collect_dir_assets(
+                &mut assets,
+                agent,
+                AgentAssetKind::Skill,
+                AgentAssetScope::Project,
+                &cwd.join(&target),
+                &target,
+                &format!("project/{}/skills", agent.as_str()),
+            )?;
+        }
+    }
+
     // 13. VS Code / Copilot
     if want_project && filter_agent(AgentKind::Other) {
         push_if_file(
@@ -1162,6 +1208,23 @@ pub fn discover_assets(
             ".vscode/mcp.json",
             "project/vscode/mcp.json",
         );
+    }
+
+    if want_global && want_project {
+        // Project assets restore under cwd. A global asset already at that
+        // path would give restore two entries for one destination. Check
+        // after discovery so the global owner wins in either agent order.
+        let shared: HashSet<_> = assets
+            .iter()
+            .filter(|asset| {
+                asset.scope == AgentAssetScope::Global
+                    && asset.source_path == cwd.join(&asset.target_relative)
+            })
+            .map(|asset| asset.target_relative.clone())
+            .collect();
+        assets.retain(|asset| {
+            asset.scope == AgentAssetScope::Global || !shared.contains(&asset.target_relative)
+        });
     }
 
     Ok(assets)

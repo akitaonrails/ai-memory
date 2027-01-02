@@ -181,8 +181,9 @@ Structured output uses a single `result` tool. Claude and Nova get
 model, so those models keep `auto` and may answer with the JSON as text, which
 is parsed the same way. Claude models that reject a non-default `temperature`
 or a forced tool on the Anthropic API get the same treatment here.
-`AI_MEMORY_LLM_REASONING_EFFORT` is not sent, and embeddings are unchanged:
-`bedrock` covers the chat provider only. In `[[llm_fallbacks]]`, `bedrock`
+`AI_MEMORY_LLM_REASONING_EFFORT` is not sent, nor is a task's or fallback
+entry's `reasoning_effort`, and embeddings are unchanged: `bedrock` covers the
+chat provider only. In `[[llm_fallbacks]]`, `bedrock`
 takes its key from `api_key_env` like `anthropic`, and its host from
 `base_url`, else the region.
 
@@ -210,7 +211,9 @@ defaults: `thinkingBudget: 0` on `gemini-2.5-flash` (including `-lite`),
 elsewhere so the model's own default applies. Set `llm_reasoning_effort = "low"`
 when running `gemini-4-hydrogen` or `gemini-4-neon` for consolidation or
 auto-improve so they do not spend their default `HIGH` thinking budget on every
-call. Thinking tokens count toward `maxOutputTokens`, so raising the effort on
+call. To lower it for one task only, set `reasoning_effort` in that task's
+`[llm.<task>]` profile instead (see
+[per-task reasoning effort](llm-provider-fallback.md#per-task-reasoning-effort)). Thinking tokens count toward `maxOutputTokens`, so raising the effort on
 structured workloads may require a larger output budget.
 
 Codex credential storage mode `file` is supported. `auto` works only when its
@@ -712,11 +715,16 @@ On this path only the named credential is sent, `OPENAI_API_KEY` and `llm_model`
 Without the table nothing changes: the key still goes only to `https://api.openai.com:443` and the response model must match `llm_model`.
 
 `reranker = "gemini-decisions"` (or `AI_MEMORY_RERANKER=gemini-decisions`) sends one typed `POST /v1beta/decisions` request to the Gemini Developer API (`https://generativelanguage.googleapis.com:443`) using `gemini-decision-1` and `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) in the `x-goog-api-key` header, without requiring a generative provider or reading `llm_model` / `llm_base_url`.
+To send another model on this direct path, set [`gemini_decisions_model`](config-properties.md) (or `AI_MEMORY_GEMINI_DECISIONS_MODEL`), for example `gemini_decisions_model = "gemini-decision-2"`: Google serves [`gemini-decision-2`](https://aistudio.google.com/docs/models/gemini-decision-2) on the same endpoint and [request shape](https://aistudio.google.com/docs/decisions-api#request), at the [same price](https://blog.google/innovation-and-ai/models-and-research/gemini-models/gemini-decision-2/) per input token.
+The value goes in the JSON `model` field and is checked at startup (1 to 128 ASCII letters, digits, `.`, `-` or `_`); the destination, credential and loopback rules do not change.
+Google's [migration notes](https://aistudio.google.com/docs/decisions-api#calibration-migration) say the two models calibrate probabilities and confidence differently, so re-tune `min_relevance` on your own queries after switching.
 Vertex AI does not expose the Decisions API; only the Gemini Developer API (`v1beta/decisions`) is supported directly.
 Each eligible query sends one shared JSON-encoded input (`query` and 1-based numbered candidates with bounded titles and snippets, never internal page-version IDs) and up to 30 parallel 4-level `score` questions (`c1`..`cN`) evaluated in a single forward pass with zero output tokens.
 Each returned expected score in `[0, 3]` is normalized to `[0, 1]` by dividing by `3.0`, producing calibrated per-candidate relevance scores compatible with `min_relevance`.
-The adapter uses the same 64 KiB request cap, 1 MiB response cap, `rerank_timeout_secs`, foreground LLM slot, `rerank` workload telemetry (recording validated `usage.total_input_tokens` and `0` output tokens even when `prompt_feedback.block_reason` blocks the prompt or an answer is malformed), proxy bypass, no-retry and redirect refusal as Decisions Choice.
-To reach Gemini Decisions through a gateway (or override the model), add a [`[rerank_endpoint]`](config-properties.md#rerank_endpoint) table: the URL is used as written over `https` (or `http` to a loopback IP), and only the credential `api_key_env` names is sent in `x-goog-api-key` (`GEMINI_API_KEY` and `GOOGLE_API_KEY` are never substituted).
+The adapter uses the same 64 KiB request cap, 1 MiB response cap, `rerank_timeout_secs`, foreground LLM slot, `rerank` workload telemetry (recording validated `usage.total_input_tokens` and `0` output tokens even when `prompt_feedback.block_reason` blocks the prompt or an answer is malformed), proxy bypass, no retry with the same key and redirect refusal as Decisions Choice.
+To reach Gemini Decisions through a gateway, add a [`[rerank_endpoint]`](config-properties.md#rerank_endpoint) table: the URL is used as written over `https` (or `http` to a loopback IP), and only the credential `api_key_env` names, then any fallback keys listed below, are sent in `x-goog-api-key` (`GEMINI_API_KEY` and `GOOGLE_API_KEY` are never substituted).
+On that path `rerank_endpoint.model` is sent, and a `gemini_decisions_model` left in the configuration is ignored with a startup warning.
+To add fallback API keys, list their environment variables in [`gemini_decisions_fallback_api_key_envs`](config-properties.md): every search starts with the primary key and moves to the next listed one only on the failures that move the embedding key fallback, within the same `rerank_timeout_secs` ([Gemini Decisions API key fallback](llm-provider-fallback.md#gemini-decisions-api-key-fallback)).
 
 `reranker = "rerank-api"` (or `AI_MEMORY_RERANKER=rerank-api`) sends one `POST` per eligible query to the URL `[rerank_endpoint]` names, in the shape Cohere's v2 rerank API documents: `{"model", "query", "documents", "top_n"}`, where each document is the bounded title and snippet and `top_n` is the pool size.
 Jina, vLLM (`/rerank`, `/v1/rerank`, `/v2/rerank`) and OpenRouter (`/api/v1/rerank`) accept the same shape; Voyage's own API and Text Embeddings Inference's native `/rerank` use other field names, so reach them through a compatible gateway.
@@ -726,6 +734,30 @@ The table needs `url` and `model`; `api_key_env` is required unless the URL is a
 The adapter uses the same request bounds, 1 MiB response cap, `rerank_timeout_secs`, foreground LLM slot, `rerank` workload telemetry, proxy bypass and redirect refusal as Decisions Choice.
 
 `reranker = "local"` (alias `"hs-rerank-1"`, or `AI_MEMORY_RERANKER=local`) runs the MIT-licensed `hindsight-ai/hs-rerank-1` 114M multilingual ModernBERT cross-encoder (98M embedding table plus 15M 8-layer transformer across `en`, `es`, `fr`, `de`, `pt`, `ja`, `ko`, and `zh`, pinned to revision `6bc7caf42bfcd5873ed76309cd0785cb1f550f51`) in process on CPU via safe Candle. It needs no API key, generative provider, or data egress. When enabled, `ai-memory serve` fetches the ~250 MB bundle (`model.safetensors`, `tokenizer.json`, `config.json`) once into `<data_dir>/models/hs-rerank-1/` and verifies all three SHA-256 digests in memory before constructing the model; offline hosts can place the three pinned files there directly, while default `reranker = unset` downloads nothing. Each `(query, title + snippet)` pair uses the same byte budgets as `llm` (`1,000` / `200` / `600` bytes, capped at `1,024` tokens) and produces a calibrated `[0, 1]` sigmoid relevance score compatible with `min_relevance`, matching the upstream `CrossEncoder` reference to four decimal places (`0.9647` vs `0.0003`) at `123 ms` median for 10 candidates and `208 ms` median for 20 candidates on an AMD Ryzen 9 7950X3D CPU. Calls record in the `rerank` workload row and `recent_runs` ring even when no generative provider is configured.
+
+**Measuring CPU contention.** Since 3.8.6, concurrent searches share the
+local reranker's dedicated Rayon pool of at most four threads. If you set
+`RAYON_NUM_THREADS=4` only to limit reranking on an older release, you can drop
+that workaround. The variable still affects the global Rayon pool but
+does not resize the reranker's pool.
+
+Warm up the model and replay the same `memory_query` requests first one at
+a time, then at your usual concurrency. Keep `limit` and `rerank_overfetch`
+fixed. Capture the `rerank` row in `ai-memory status --json` before and after
+each run and compare the [workload counters](#workload-telemetry). Check for
+timeouts before comparing latency, since a timed-out query keeps the
+original ranking.
+
+To isolate model latency from search, run the following test from a source
+checkout. It downloads the pinned bundle on first use, checks the reference
+scores and prints timings for 10 and 20 candidates. To reuse the server's
+cache, set `AI_MEMORY_TEST_RERANK_MODELS_DIR` to `<data_dir>/models`.
+
+```sh
+cargo test --release -p ai-memory-llm --lib \
+  real_hs_rerank_1_matches_reference_scores_and_measures_cpu_latency \
+  -- --ignored --nocapture
+```
 
 ## Workload telemetry
 
@@ -765,7 +797,8 @@ task uses its own provider and fallback chain only when the config declares an
 uses the global provider and its fallback chain. `[[llm_fallbacks]]`,
 `[llm.<task>]`, and `[[llm.<task>.fallbacks]]` also accept an optional `headers`
 map layered case-insensitively over global `llm_headers` for gateway routing or
-custom auth headers.
+custom auth headers, and an optional `reasoning_effort` that replaces
+`llm_reasoning_effort` for that task chain or candidate.
 
 Embeddings are optional and separate from the LLM provider. Set
 `AI_MEMORY_EMBEDDING_PROVIDER=openai`, `voyage`, `google`/`gemini`,
@@ -788,6 +821,19 @@ reserve keys for the same provider: list their environment variable names in
 `embedding_fallback_api_key_envs`. The vectors keep the same
 `{provider, model, dim}` identity, so nothing is re-embedded. See
 [Embedding API key fallback](llm-provider-fallback.md#embedding-api-key-fallback).
+
+Google retired `gemini-embedding-2-preview` on November 6, 2026 and routes its
+requests to `gemini-embedding-2`, which it documents as the same embedding
+space: "no other code changes or vector re-indexing are needed"
+([model page](https://aistudio.google.com/docs/models/gemini-embedding-2-preview)).
+Set `embedding_model = "gemini-embedding-2"`. On the next start the server
+relabels vectors stored under the preview name, with the same provider and
+dimension, to the new name in one transaction and logs how many it moved, so
+nothing is re-embedded. A store that an older release already partly
+re-embedded under the new name converges the same way. While the preview name
+is still configured, startup logs a warning naming its replacement. Relabeling
+only goes from a retired name to the successor Google documents; any other
+model change still needs a re-embed.
 
 Asymmetric embedding models, trained with a different instruction for
 queries than for the text being indexed, need that instruction added to the

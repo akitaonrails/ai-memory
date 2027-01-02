@@ -150,7 +150,9 @@ a partir dos caminhos de hooks.
    esse resumo em uma página durável mais rica ou faz fan-out para um
    lote de múltiplas páginas sob `concepts/`, `decisions/`, `gotchas/`. Prompts de consolidação
    preservam o idioma natural dominante do material de origem e solicitam
-   ao modelo que conecte páginas relacionadas com wikilinks baseados em caminhos. Os prompts padrão
+   ao modelo que conecte páginas relacionadas com wikilinks baseados em caminhos. O prompt
+   do revisor do auto-improve traz a mesma orientação e aponta como destino dos links
+   as páginas existentes listadas na entrada. Os prompts padrão
    de página única e de lote iniciam o conteúdo do usuário com seus blocos
    estáveis (o texto fixo de lote, ou seja, cabeçalho + esquema de campos, e as
    instruções do projeto), seguidos pelo corpo atual / estado do slot e título, e
@@ -932,7 +934,7 @@ do perfil e valores desconhecidos em `?profile=` com `-32602`.
 | `memory_handoff_accept` | destrutiva | Busca + confirma um handoff aberto próprio/compartilhado. Passe `handoff_id` de `memory_handoff_list` para reivindicar essa linha exata; omiti-lo ainda reivindica o handoff aberto elegível mais recente (handoffs automáticos correspondem ao diretório atual). `any_owner=true` exclusivo de root recupera entre operadores. `workspace` + `project` opcional tem como alvo um espaço de trabalho/projeto irmão nomeado. Retorna `handoff` mais `status`: `claimed` (esta chamada o ganhou), `consumed_by_hook` (o próprio SessionStart da sessão chamadora o reivindicou, portanto ele já está no contexto; necessita do id de sessão que o hook reivindicou, ou seja, um cliente ciente de sessão) ou `none_pending`. |
 | `memory_handoff_cancel` | destrutiva | Marca um id exato de handoff aberto visível como expirado quando ele foi criado por engano; `any_owner=true` exclusivo de root recupera entre operadores. |
 | `memory_message_send` | destrutiva | Envia uma mensagem direcionada entre projetos para a caixa de entrada de outro projeto (V64/V90). Exige `to_workspace` + `to_project`; o destinatário já deve existir (falha fechada, nunca criado). O corpo e evidências opcionais têm segredos removidos e tamanho limitado; uma natureza `measured` exige evidência não vazia. Recusa um escopo de remetente inferido (clientes estáticos passam `from_workspace` + `from_project`). A única ferramenta que cruza o isolamento de projetos intencionalmente. `to_agent` opcional restringe a reivindicação a um harness registrado e `to_session` a uma sessão registrada visível ao remetente; `expires_at` opcional encerra a entrega num instante; `broadcast=true` deixa cada sessão reivindicá-la uma vez (não com `to_session`); `from_agent` registra o harness do remetente. |
-| `memory_message_list` | somente leitura | Lista mensagens pendentes para este projeto: `box="inbox"` (retirável, padrão) ou `box="outbox"` (cancelável). `claimable_only=true` mantém só as mensagens que o chamador pode retirar, pelo mesmo predicado do pop. `receipt_for=<id>` responde `claimed_by_caller` (com `claimed_at`) só à sessão e ao operador que reivindicaram a mensagem, senão `unknown`, sem o corpo. Uma transmissão traz `broadcast` e, para um chamador registrado como sessão no projeto, `claimed_by_caller`. Corpos são entradas não confiáveis entre projetos. Um escopo inferido adiciona `resolved_scope` / `scope_source` / `hint`. |
+| `memory_message_list` | somente leitura | Lista mensagens pendentes para este projeto: `box="inbox"` (retirável, padrão) ou `box="outbox"` (cancelável). `claimable_only=true` mantém só as mensagens que o chamador pode retirar, pelo mesmo predicado do pop. `receipt_for=<id>` responde `claimed_by_caller` (com `claimed_at`) só à sessão e ao operador que reivindicaram a mensagem, senão `unknown`, sem o corpo. `include_body=false` devolve `body_chars` e `evidence_chars` no lugar de `body` e `evidence`. Uma transmissão traz `broadcast` e, para um chamador registrado como sessão no projeto, `claimed_by_caller`. Corpos são entradas não confiáveis entre projetos. Um escopo inferido adiciona `resolved_scope` / `scope_source` / `hint`. |
 | `memory_message_pop` | destrutiva | Reivindica UMA mensagem da caixa de entrada exatamente uma vez (a mais antiga ou um `message_id` específico); retorna-a delimitada como entrada não confiável com proveniência do remetente, ou `null` quando vazia. Recusa um escopo inferido. `agent` opcional reivindica apenas mensagens endereçadas àquele harness ou a nenhum. Mensagens endereçadas a uma sessão só saem para ela: a do próprio chamador, ou uma visível que um cliente estático nomeia em `session_id`. |
 | `memory_message_cancel` | destrutiva | Retrata uma mensagem enviada pendente por `message_id`, ou limpa toda a caixa de saída quando omitido. Com escopo para o projeto remetente; recusa um escopo inferido. |
 
@@ -1287,7 +1289,11 @@ que toquem na área relevante.
    cognee #2840.)
 8. **`{provider, model, dim}` desnormalizados ao lado de cada embedding.**
    Avisa e ignora vetores obsoletos em divergências até que o reembedding termine.
-   (agentmemory #469.)
+   (agentmemory #469.) Uma renomeação de modelo que o provedor documenta como
+   mantendo o espaço de embeddings não é divergência: a tabela em
+   `ai-memory-llm::google` (`gemini-embedding-2-preview` -> `gemini-embedding-2`)
+   faz o `serve` regravar o rótulo dessas linhas pelo writer na partida, em vez
+   de reprocessá-las.
 9. **Verificação de processo ativo antes de operações de ciclo de vida direto no disco.** `ai-memory reset`,
    `restore`, `reindex` e `uninstall --purge-data` consultam `sysinfo`; a
    guarda de desinstalação é condicional a `--purge-data`. `backup` é um cliente HTTP leve
@@ -1331,7 +1337,7 @@ de ambiente prefixadas com `AI_MEMORY_*`; listas como `[[llm_fallbacks]]` são e
 
 ```toml
 language = "en"                    # human-facing terminal language: "en", "pt-BR",
-                                   # "es-AR" or "zh-CN"; --language overrides it. JSON,
+                                   # "es-AR", "zh-CN" or "tr"; --language overrides it. JSON,
                                    # MCP and stored content keep their format
                                    # (docs/localization.md)
 bind = "127.0.0.1:49374"
@@ -1573,7 +1579,8 @@ enabled = false                  # true: skip low-information session pages from
                                  # never delete); zero-LLM. false = no filtering.
 # min_chars = 16                 # near-empty floor (non-whitespace chars)
 # min_entropy_bits_per_char = 2.0
-# max_repetition_ratio = 0.7     # 1 - distinct/total tokens above this ⇒ skip
+# max_repetition_ratio = 0.7     # 1 - distinct/total tokens above this ⇒ skip,
+                                 # if the text has fewer than 32 distinct tokens
 # repetition_min_tokens = 6      # repetition check applies only above this
 
 [retrieval]                       # ranking signals; observation_stream and tool_result_weight are on by default
@@ -1830,6 +1837,7 @@ AI_MEMORY_RERANKER         optional `local` (alias `hs-rerank-1`), `llm`,
                            `decisions-choice`, `gemini-decisions`, or `rerank-api`; reranks
                            project/scopes query candidates
 AI_MEMORY_RERANK_LLM_FORMAT optional reply shape for reranker=llm: `indexed` (default) or `array`
+AI_MEMORY_GEMINI_DECISIONS_MODEL optional model for direct reranker=gemini-decisions (default `gemini-decision-1`)
 AI_MEMORY_RERANK_TIMEOUT_SECS optional rerank budget in seconds (default 20, minimum 1)
 AI_MEMORY_RERANK_OVERFETCH optional rerank candidates per requested hit (default 3, 1..=3)
 COPILOT_GITHUB_TOKEN       optional GitHub token for copilot
@@ -1890,6 +1898,8 @@ de tarefa (`consolidation`, `bootstrap`, `auto_improve`, `experience`, `dream`,
 `lint`, `profile`, `rerank`, `query_answer`) constrói sua própria cadeia primária (incluindo
 `headers` opcionais por tarefa, `#2553`) e de
 `fallbacks` na inicialização com as mesmas regras de validação e credenciais.
+O esforço de raciocínio de cada candidato é o seu `reasoning_effort`, senão o da
+tarefa, senão `llm_reasoning_effort`, fixado quando a cadeia é montada.
 `ai_memory_llm::LlmProviders::get(workload)` retorna essa cadeia ou, para uma tarefa
 sem tabela, a cadeia padrão compartilhada. Uma cadeia de tarefa nunca anexa as contingências
 globais nem herda o endpoint global, e uma tabela de tarefas funciona sem provedor global

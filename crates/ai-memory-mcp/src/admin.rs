@@ -30,6 +30,7 @@
 //! - `POST /admin/purge-session`  — delete one session and what it derived.
 //! - `POST /admin/messages/purge` — delete finished (claimed or cancelled)
 //!   agent messages older than a cutoff; a preview unless `confirm` is set.
+//! - `POST /admin/sessions/consolidate-backfill` — queue selected heuristic summaries.
 //! - `POST /admin/sessions/backfill-summaries` — preview or backfill ended session summaries.
 //! - `POST /admin/repair-session-times` — correct `started_at`/`ended_at` of
 //!   already-imported sessions from caller-supplied candidate times (the CLI
@@ -80,8 +81,8 @@ use ai_memory_consolidate::{
     run_embedding_backfill, run_lint,
 };
 use ai_memory_core::{
-    ActiveProject, AgentKind, AutoImproveProposalId, Capability, DEFAULT_PROJECT_NAME,
-    DEFAULT_WORKSPACE_NAME, PageId, PagePath, ProjectId, SessionId, Tier, WorkspaceId,
+    ActiveProject, AutoImproveProposalId, Capability, DEFAULT_PROJECT_NAME, DEFAULT_WORKSPACE_NAME,
+    PageId, PagePath, ProjectId, SessionId, Tier, WorkspaceId,
 };
 use ai_memory_llm::{
     ChatRequest, Embedder, LlmProviders, LlmWorkload, ProviderHealth, ProviderHealthSnapshot,
@@ -805,7 +806,7 @@ pub fn admin_router_with_token_tool_retention(
         .route("/admin/metrics", get(handle_metrics))
         .route("/admin/projects", get(handle_list_projects))
         .route("/admin/project-coordinate", get(handle_project_coordinate))
-        .route("/admin/open-sessions", get(handle_open_sessions))
+        .route("/admin/open-sessions", get(crate::open_sessions::list))
         .route("/admin/sessions/by-agent", get(handle_sessions_by_agent))
         .route("/admin/activity/by-client", get(handle_activity_by_client))
         .route(
@@ -828,6 +829,10 @@ pub fn admin_router_with_token_tool_retention(
         .route(
             "/admin/sessions/backfill-summaries",
             post(handle_session_summary_backfill),
+        )
+        .route(
+            "/admin/sessions/consolidate-backfill",
+            post(handle_consolidate_backfill),
         )
         .route("/admin/rename-project", post(handle_rename_project))
         .route(
@@ -911,6 +916,15 @@ impl axum::extract::FromRef<Arc<AdminState>> for crate::messages::MessageState {
             reader: state.reader.clone(),
             writer: state.writer.clone(),
             wiki: state.wiki.clone(),
+            trusted_proxy_identity: state.trusted_proxy_identity,
+        }
+    }
+}
+
+impl axum::extract::FromRef<Arc<AdminState>> for crate::open_sessions::OpenSessionsState {
+    fn from_ref(state: &Arc<AdminState>) -> Self {
+        Self {
+            reader: state.reader.clone(),
             trusted_proxy_identity: state.trusted_proxy_identity,
         }
     }
@@ -1865,65 +1879,6 @@ async fn consolidation_status(
     }
 }
 
-// ---------------------------------------------------------------------
-// open-sessions
-// ---------------------------------------------------------------------
-
-/// Query string for `GET /admin/open-sessions` — open (not yet ended)
-/// sessions for one scope + agent, newest first. Backs the thin
-/// `ai-memory finalize-session` command, which posts synthetic
-/// session-end hooks for whatever this returns. An exact `session_id` plus
-/// `include_ended=true` also matches an already-ended session, for the
-/// manual re-finalize path (`finalize-session --reopen`).
-#[derive(Debug, Deserialize)]
-struct OpenSessionsQuery {
-    /// Workspace name (required).
-    workspace: String,
-    /// Project name (required).
-    project: String,
-    /// Agent kind filter, kebab-case (`codex`, `claude-code`, …).
-    agent: String,
-    /// When true, return every open session; otherwise just the newest.
-    #[serde(default)]
-    all: bool,
-    /// Include sessions belonging to OTHER operators.
-    ///
-    /// Off by default because the caller of this endpoint (`finalize-session`)
-    /// acts destructively on what it returns: it ends the session, synthesises
-    /// a page from its observations and mints a handoff carrying its raw
-    /// prompts. Picking "the newest open session in the scope" across everyone
-    /// would do all of that to a colleague's live session. Sessions with no
-    /// recorded operator stay visible either way, so a single-operator server
-    /// is unaffected.
-    #[serde(default)]
-    all_owners: bool,
-    /// When set, narrow to exactly this session id (still subject to the
-    /// owner filter above) instead of newest-first selection — lets a
-    /// caller that captured its own session id at spawn time finalize
-    /// precisely that session, even when other sessions for the same agent
-    /// are open concurrently in the same project (e.g. multiple terminal
-    /// tabs each running Kiro CLI against one repo).
-    #[serde(default)]
-    session_id: Option<SessionId>,
-    /// Also match the exact `session_id` when it already ended, instead of
-    /// reporting "no open sessions". `finalize-session --reopen` passes
-    /// this when re-closing a session that received new observations after
-    /// its first end (e.g. an Antigravity conversation continued after a
-    /// manual finalize); the server's normal session-end path then re-runs
-    /// (page supersession, handoff, consolidation). Requires `session_id`:
-    /// reopening is exact-id-only, never a bulk operation.
-    #[serde(default)]
-    include_ended: bool,
-}
-
-/// Wire shape for one open session in the `GET /admin/open-sessions`
-/// response.
-#[derive(Debug, Serialize)]
-struct OpenSessionEntry {
-    session_id: String,
-    cwd: Option<String>,
-}
-
 /// Query string for `GET /admin/activity/by-client` — MCP tool-call
 /// counts per client. Server-wide: MCP-only clients (the reason this
 /// exists) are not reliably scoped to one project per call, and the
@@ -2092,97 +2047,6 @@ async fn handle_sessions_by_agent(
                     .unwrap_or_else(|_| serde_json::json!({ "by_agent": [] })),
             ),
         ),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        ),
-    }
-}
-
-/// Parse a kebab-case agent wire string into an [`AgentKind`].
-fn parse_agent_kind(raw: &str) -> Option<AgentKind> {
-    AgentKind::ALL.into_iter().find(|kind| kind.as_str() == raw)
-}
-
-async fn handle_open_sessions(
-    State(state): State<Arc<AdminState>>,
-    actor_ext: Option<axum::Extension<ai_memory_core::ActorContext>>,
-    Query(query): Query<OpenSessionsQuery>,
-) -> impl IntoResponse {
-    if query.all && query.session_id.is_some() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": "all and session_id cannot be combined"
-            })),
-        );
-    }
-    if query.include_ended && query.session_id.is_none() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": "include_ended requires session_id"
-            })),
-        );
-    }
-    let Some(agent) = parse_agent_kind(&query.agent) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": format!("unknown agent kind: {}", query.agent)
-            })),
-        );
-    };
-    let (ws, proj) = match lookup_ws_proj_no_create(&state, &query.workspace, &query.project).await
-    {
-        Ok(ids) => ids,
-        Err(e) => return e,
-    };
-    let owner_filter = if query.all_owners {
-        ai_memory_core::OwnerFilter::Any
-    } else {
-        ai_memory_core::OwnerFilter::for_actor_context(
-            &actor_ext.map_or_else(ai_memory_core::ActorContext::anonymous, |ext| ext.0),
-        )
-    };
-    let sessions = if let Some(session_id) = query.session_id {
-        state
-            .reader
-            .open_session_for_scope_agent_by_id(
-                ws,
-                proj,
-                agent,
-                owner_filter,
-                session_id,
-                query.include_ended,
-            )
-            .await
-            .map(|session| session.into_iter().collect())
-    } else {
-        let limit = if query.all { None } else { Some(1) };
-        state
-            .reader
-            .open_sessions_for_scope_agent(ws, proj, agent, owner_filter, limit)
-            .await
-    };
-    match sessions {
-        Ok(sessions) => {
-            let sessions: Vec<OpenSessionEntry> = sessions
-                .into_iter()
-                .map(|s| OpenSessionEntry {
-                    session_id: s.session_id.to_string(),
-                    cwd: s.cwd,
-                })
-                .collect();
-            (
-                StatusCode::OK,
-                Json(
-                    serde_json::to_value(&sessions)
-                        .map(|list| serde_json::json!({ "sessions": list }))
-                        .unwrap_or_else(|_| serde_json::json!({ "sessions": [] })),
-                ),
-            )
-        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -3087,6 +2951,7 @@ async fn handle_auto_improve(
         max_rule_page_tokens: req.max_rule_page_tokens,
         max_procedure_page_tokens: req.max_procedure_page_tokens,
         eval: state.auto_improve_review_config.eval.clone(),
+        sanitizer: state.wiki.sanitizer().clone(),
         output_language: state.auto_improve_review_config.output_language.clone(),
     };
 
@@ -5088,6 +4953,19 @@ pub struct PurgeSessionReport {
     pub pages_deleted: u64,
     /// Number of auto-improvement runs deleted.
     pub auto_improve_runs_deleted: u64,
+    /// Number of messages this session sent that were deleted, in any state.
+    pub messages_deleted: u64,
+    /// Number of transcript events, imported by managed runs for this
+    /// session, whose text was cleared. The rows stay.
+    pub transcript_events_cleared: u64,
+    /// Number of transcript events of this session that keep their text:
+    /// another project imported them, or a run this purge may not reach.
+    pub transcript_events_skipped: u64,
+    /// Number of raw transcript segment files removed from disk.
+    pub transcript_segments_deleted: u64,
+    /// Raw transcript segments that could not be read or removed, relative to
+    /// `<data_dir>/raw`. They may still hold this session's text.
+    pub transcript_segments_failed: Vec<String>,
     /// Distinct wiki page paths whose database rows were deleted.
     pub removed_paths: Vec<PagePath>,
     /// `observations` rows in a **different** project, deleted collaterally
@@ -5121,6 +4999,69 @@ pub struct PurgeSessionReport {
     /// was touched, no admission webhook ran, and no audit row was written.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dry_run: bool,
+}
+
+/// Preview a project or enqueue only the session IDs explicitly confirmed.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsolidateBackfillRequest {
+    /// Exact workspace name.
+    pub workspace: String,
+    /// Exact project name.
+    pub project: String,
+    /// Minimum retained observation count.
+    pub min_observations: u32,
+    /// Maximum batch size (1 to 100).
+    pub limit: u32,
+    /// Empty for preview. Rechecked at enqueue time.
+    #[serde(default)]
+    pub confirm: Vec<SessionId>,
+}
+
+async fn handle_consolidate_backfill(
+    State(state): State<Arc<AdminState>>,
+    Json(req): Json<ConsolidateBackfillRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if req.workspace.trim().is_empty()
+        || req.project.trim().is_empty()
+        || !(1..=100).contains(&req.limit)
+        || req.min_observations == 0
+        || req.confirm.len() > req.limit as usize
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(
+                serde_json::json!({"error":"expected a workspace, project, positive min_observations and at most limit (1..100) IDs"}),
+            ),
+        ));
+    }
+    let (ws, project) = lookup_ws_proj_no_create(&state, &req.workspace, &req.project).await?;
+    let preview = req.confirm.is_empty();
+    let ids = if preview {
+        state
+            .reader
+            .heuristic_consolidation_candidates(ws, project, req.min_observations, req.limit)
+            .await
+    } else {
+        if state
+            .llm_providers
+            .get(LlmWorkload::Consolidation)
+            .is_none()
+        {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error":"no consolidation provider configured"})),
+            ));
+        }
+        state
+            .writer
+            .enqueue_heuristic(ws, project, req.min_observations, req.confirm)
+            .await
+    }
+    .map_err(|_| internal_err("could not select heuristic summaries"))?;
+    Ok(Json(
+        serde_json::json!({"preview":preview,"count":ids.len(),"session_ids":ids}),
+    ))
 }
 
 /// Request for `POST /admin/sessions/backfill-summaries`.
@@ -5339,13 +5280,7 @@ async fn handle_purge_session(
         .await
     {
         Ok(_) => {}
-        Err(e @ StoreError::NotFound(_)) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            );
-        }
-        Err(e) => return internal_err(e.to_string()),
+        Err(e) => return purge_session_err(&e),
     }
 
     // Admission runs before anything is deleted so a reject-policy webhook can
@@ -5389,12 +5324,7 @@ async fn handle_purge_session(
     {
         Ok(s) => s,
         // Absent from this scope (or already purged) is a 404, not a fault.
-        Err(WikiError::Store(e @ StoreError::NotFound(_))) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            );
-        }
+        Err(WikiError::Store(e)) => return purge_session_err(&e),
         Err(e) => return internal_err(e.to_string()),
     };
 
@@ -5402,8 +5332,10 @@ async fn handle_purge_session(
         summary,
         files_deleted,
         files_failed,
+        segments_deleted,
+        segments_failed,
     } = outcome;
-    if !files_failed.is_empty()
+    if !(files_failed.is_empty() && segments_failed.is_empty())
         && let Some(ref mut ctx) = dispatch_ctx
     {
         ctx.partial_failure = true;
@@ -5420,6 +5352,11 @@ async fn handle_purge_session(
         handoffs_deleted: summary.handoffs_deleted,
         pages_deleted: summary.pages_deleted,
         auto_improve_runs_deleted: summary.auto_improve_runs_deleted,
+        messages_deleted: summary.messages_deleted,
+        transcript_events_cleared: summary.transcript_events_cleared,
+        transcript_events_skipped: summary.transcript_events_skipped,
+        transcript_segments_deleted: segments_deleted,
+        transcript_segments_failed: segments_failed,
         removed_paths: summary.removed_paths,
         collateral_observations_deleted: summary.collateral_observations_deleted,
         collateral_handoffs_denulled: summary.collateral_handoffs_denulled,
@@ -5432,6 +5369,20 @@ async fn handle_purge_session(
     };
 
     (StatusCode::OK, Json(json_or_empty(&report)))
+}
+
+/// A session outside the scope is a 404 and one a managed run still holds is
+/// a 409, on a preview and on a confirmed purge alike.
+fn purge_session_err(error: &StoreError) -> (StatusCode, Json<serde_json::Value>) {
+    let status = match error {
+        StoreError::NotFound(_) => StatusCode::NOT_FOUND,
+        StoreError::WorkstreamBusy(_) => StatusCode::CONFLICT,
+        other => return internal_err(other.to_string()),
+    };
+    (
+        status,
+        Json(serde_json::json!({ "error": error.to_string() })),
+    )
 }
 
 /// Preview branch of `POST /admin/purge-session`: reached whenever `dry_run`
@@ -5491,12 +5442,15 @@ async fn purge_session_preview(
         Ok(s) => s,
         // Absent from this scope is a 404, not a fault — same as the
         // confirmed path.
-        Err(e @ StoreError::NotFound(_)) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            );
-        }
+        Err(e) => return purge_session_err(&e),
+    };
+
+    let segments = match state
+        .wiki
+        .session_segments(session_id, summary.transcript_runs)
+        .await
+    {
+        Ok(segments) => segments,
         Err(e) => return internal_err(e.to_string()),
     };
 
@@ -5508,6 +5462,11 @@ async fn purge_session_preview(
         handoffs_deleted: summary.handoffs_deleted,
         pages_deleted: summary.pages_deleted,
         auto_improve_runs_deleted: summary.auto_improve_runs_deleted,
+        messages_deleted: summary.messages_deleted,
+        transcript_events_cleared: summary.transcript_events_cleared,
+        transcript_events_skipped: summary.transcript_events_skipped,
+        transcript_segments_deleted: segments.owned.len() as u64,
+        transcript_segments_failed: segments.unresolved,
         removed_paths: summary.removed_paths,
         collateral_observations_deleted: summary.collateral_observations_deleted,
         collateral_handoffs_denulled: summary.collateral_handoffs_denulled,
@@ -6384,6 +6343,10 @@ pub struct CompactReport {
     pub bytes_after: u64,
     /// Bytes returned to the filesystem (saturating at zero).
     pub bytes_reclaimed: u64,
+    /// Whether the WAL checkpoint finished. Not on the wire: a redaction
+    /// reports it as its `wal_busy` code.
+    #[serde(skip)]
+    pub(crate) wal_truncated: bool,
 }
 
 /// `POST /admin/compact` — rebuild the FTS indexes and `VACUUM`, deleting
@@ -6468,6 +6431,7 @@ pub(crate) fn spawn_compaction(
                     bytes_before: summary.bytes_before,
                     bytes_after: summary.bytes_after,
                     bytes_reclaimed: summary.bytes_reclaimed(),
+                    wal_truncated: summary.wal_truncated,
                 })
             },
         )
@@ -15259,6 +15223,135 @@ mod tests {
         );
     }
 
+    // The admin handler must hand the eval gate the server's configured
+    // sanitizer, not the built-in default left in the review config (#3305).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn auto_improve_admin_scrubs_eval_reason_with_configured_sanitizer() {
+        let custom_secret = "ACME_INTERNAL_9F8E7D6C";
+        assert_eq!(Sanitizer::builtin().scrub(custom_secret), custom_secret);
+        let sanitizer = Sanitizer::new(&ai_memory_core::SanitizeConfig {
+            extra_patterns: vec![r"ACME_INTERNAL_[A-Z0-9]{8}".into()],
+            allowlist: Vec::new(),
+        })
+        .unwrap();
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_sanitizer(sanitizer.clone())
+            .with_store_reader(store.reader.clone());
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "scratch", None)
+            .await
+            .unwrap();
+        let session_id = SessionId::new();
+        store
+            .writer
+            .begin_session(NewSession {
+                occurred_at: None,
+                id: session_id,
+                workspace_id: ws,
+                project_id: proj,
+                agent_kind: AgentKind::Other,
+                cwd: None,
+                actor_user: None,
+                origin: None,
+                lineage: None,
+            })
+            .await
+            .unwrap();
+        store
+            .writer
+            .insert_observation(Sanitized::new(
+                NewObservation {
+                    occurred_at: None,
+                    session_id,
+                    workspace_id: ws,
+                    project_id: proj,
+                    kind: ObservationKind::UserPrompt,
+                    extension: None,
+                    source_event: None,
+                    title: "prompt".into(),
+                    body: "focus changed and durable lesson".into(),
+                    importance: 5,
+                    file_path: None,
+                    trust_class: None,
+                },
+                &sanitizer,
+            ))
+            .await
+            .unwrap();
+        let script = tmp.path().join("eval.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncat >/dev/null\nprintf '%s' '{{\"passed\":false,\"reason\":\"saw {custom_secret}; control ok\"}}'\n"
+            ),
+        )
+        .unwrap();
+        let mut state =
+            admin_state_for_store_with_llm(&tmp, &store, wiki, Some(Arc::new(FakeAutoImproveLlm)));
+        state.auto_improve_review_config.eval = ai_memory_consolidate::AutoImproveEvalConfig {
+            enabled: true,
+            command: format!("sh {}", script.display()),
+            builtin: String::new(),
+            timeout_secs: 10,
+            targets: vec!["notes".into()],
+            min_delta: 0.0,
+        };
+        let resp = admin_router(state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/auto-improve")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "workspace": "default",
+                            "project": "scratch",
+                            "session_id": session_id.to_string(),
+                            "min_observations": 1,
+                            "min_session_duration_secs": 0,
+                            "min_confidence": 0.75,
+                            "max_proposals_per_run": 5
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let run_id = json["run_id"]
+            .as_str()
+            .unwrap()
+            .parse::<ai_memory_core::AutoImproveRunId>()
+            .unwrap();
+        let db = rusqlite::Connection::open(store.db_path()).unwrap();
+        let config: String = db
+            .query_row(
+                "SELECT config_json FROM auto_improve_runs WHERE id = ?1",
+                rusqlite::params![run_id.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!config.contains(custom_secret), "{config}");
+        let config: serde_json::Value = serde_json::from_str(&config).unwrap();
+        assert_eq!(config["eval_results"][0]["status"], "rejected");
+        let reason = config["eval_results"][0]["reason"].as_str().unwrap();
+        assert!(reason.contains("[REDACTED:"), "{reason}");
+        assert!(reason.contains("control ok"), "{reason}");
+    }
+
     #[tokio::test]
     async fn auto_improve_require_approval_keeps_proposals_pending() {
         let tmp = TempDir::new().unwrap();
@@ -17953,6 +18046,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn consolidate_backfill_previews_without_a_provider_and_refuses_writes() {
+        let (tmp, store, router) = user_admin_dual_auth_router_with_store("root-token");
+        let (_, _, ids) = seed_summary_backfill_cursor_fixture(&store, 1).await;
+        let (status, _) = admin_call(
+            &router,
+            "POST",
+            BACKFILL_ROUTE,
+            "root-token",
+            Some(serde_json::json!({"ended_before_days": 30, "confirm": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let post = |body| {
+            admin_call(
+                &router,
+                "POST",
+                "/admin/sessions/consolidate-backfill",
+                "root-token",
+                Some(body),
+            )
+        };
+        let mut body = serde_json::json!({"workspace":"default","project":"backfill","min_observations":1,"limit":1});
+        let (status, preview) = post(body.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            preview,
+            serde_json::json!({"preview":true,"count":1,"session_ids":ids})
+        );
+        body["confirm"] = serde_json::json!(ids);
+        assert_eq!(post(body.clone()).await.0, StatusCode::SERVICE_UNAVAILABLE);
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+        let configured = admin_router(admin_state_for_store_with_llm(
+            &tmp,
+            &store,
+            wiki,
+            Some(Arc::new(FakeAutoImproveLlm)),
+        ));
+        for expected in [1, 0] {
+            let (status, result) = admin_call(
+                &configured,
+                "POST",
+                "/admin/sessions/consolidate-backfill",
+                "root-token",
+                Some(body.clone()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(result["preview"], false);
+            assert_eq!(result["count"], expected);
+        }
+        body["limit"] = 0.into();
+        assert_eq!(post(body).await.0, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn summary_backfill_cursor_crosses_a_full_lifecycle_batch_with_tied_times() {
         let (_tmp, store, router) = user_admin_dual_auth_router_with_store("root-token");
         let (ws, proj, ids) = seed_summary_backfill_cursor_fixture(&store, 23).await;
@@ -18472,6 +18620,11 @@ mod tests {
             ),
             (
                 "GET",
+                "/admin/open-sessions?workspace=default&project=scratch&agent=codex",
+                serde_json::Value::Null,
+            ),
+            (
+                "GET",
                 "/admin/sessions/by-agent?workspace=default&project=scratch",
                 serde_json::Value::Null,
             ),
@@ -18555,6 +18708,11 @@ mod tests {
                 "POST",
                 "/admin/purge-project",
                 serde_json::json!({"workspace": "default", "project": "scratch", "confirm": true}),
+            ),
+            (
+                "POST",
+                "/admin/sessions/consolidate-backfill",
+                serde_json::json!({"workspace":"default","project":"scratch","min_observations":1,"limit":1}),
             ),
             (
                 "POST",

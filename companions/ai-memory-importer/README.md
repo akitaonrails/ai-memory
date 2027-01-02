@@ -23,6 +23,11 @@ directories. It reads only top-level `*.md` files, skips `index.md` and
 `omc/<slug>.md`. File names that share a slug because it drops their non-ASCII
 letters get a digest suffix, `omc/<slug>-<hash>.md`.
 
+When choosing a page title from the first `#` heading, both `omc-wiki` and
+`agentmemory-vault` skip code blocks (including fences inside list items)
+and raw HTML blocks such as comments and `<pre>`, as the server does. Those
+lines remain in the page body. An explicit OMC frontmatter title takes precedence.
+
 ### Generic external conversations
 
 `external-conversation` accepts one deliberately small interchange format from a
@@ -106,8 +111,16 @@ reserved family.
 Obsidian export writes: `memories/`, `lessons/`, `crystals/` and `sessions/`,
 each page with YAML frontmatter and `[[id]]` wikilinks. The generated `MOC.md`
 index is skipped. In prose, a wikilink to another imported page is rewritten to
-its new path and a link to anything else becomes plain text. Code blocks and
-inline code spans stay literal, including examples inside lists and block quotes
+its new path and a link to anything else becomes plain text. A full vault
+path takes precedence over a shortcut. For example, `[[memories/team]]`
+links to `memories/team.md` even when `memories/archive/team.md` also exists.
+In a table, `[[beta\|Beta]]` keeps the escaped pipe so the link stays in one
+cell. Rerunning the import repairs misdirected links and links reduced to
+labels if the stored body, title, tags, kind and tier still match the
+earlier output. The repair also stops if the page has extra metadata
+besides the server's type, generation stamp and, on a multi-user server,
+`last_modified_by`. Code blocks and inline
+code spans stay literal, including examples inside lists and block quotes
 and spans that cross line breaks. `--workspace` and `--project` name the one
 destination.
 
@@ -159,7 +172,13 @@ Compressed observations are dropped by default; the session summaries carry
 their value. `--replay-observations` replays each session's observations
 through `/hook/batch` as one `external-import` session (`source_event`
 `agentmemory-observation`, at most 254 per session), so the server sanitizer
-applies a second time. Graph nodes and edges, actions, signals, routines,
+applies a second time. In the manifest, each `hook_sessions` entry counts
+all acknowledgments in `accepted_events`, including any events the server
+dropped. Check `outcomes` to see how many it stored, recognized as replays,
+or dropped. The CLI prints totals across sessions and warns about drops.
+Older servers that send only a count leave `outcomes` absent.
+
+Graph nodes and edges, actions, signals, routines,
 sentinels, sketches, checkpoints, facets, access logs and any key a newer
 export adds are not imported; the manifest counts each under `dropped`. An
 export page whose `pagination.hasMore` is true needs `--allow-partial`.
@@ -262,8 +281,15 @@ self-closing tags produce the same separators.
 Paragraph tab-stop definitions are formatting and do not insert text.
 In DOCX and PPTX tables, a blank cell keeps its tab separator before
 the next value, including when the cell itself is self-closing or the
-cell contains an empty paragraph. Paragraphs and line breaks within
-cells containing text are preserved.
+cell contains an empty paragraph. This also applies to the first row
+when a document or slide starts with a table. Paragraphs and line breaks
+within cells containing text are preserved.
+If Word omits up to 32 cells at the start of a row (`w:gridBefore`),
+the importer inserts a tab for each omitted column. Larger gaps are ignored.
+A horizontally merged DOCX cell (`w:gridSpan`) keeps a separator for
+each column it spans, so the next value stays in its column. As with
+XLSX gaps, a span covering more than 32 extra columns keeps a single
+separator.
 PPTX speaker notes omit automatically generated slide numbers.
 When a DOCX or PPTX file stores several versions of a text box in
 `mc:AlternateContent`, the importer keeps the first version with text.
@@ -274,6 +300,9 @@ For DOCX text with ruby annotations, the importer keeps the base text and
 omits the pronunciation guides so words remain searchable.
 
 XLSX extraction reads the base cell text and omits pronunciation annotations.
+Carriage returns in shared strings, inline strings and cached formula text
+become spaces like other line breaks. A cell containing the literal text
+`_x000D_` keeps it when the workbook escapes the leading underscore.
 A blank cell that the workbook omitted stays in its column when the gap is
 at most 32 columns, so a later value remains under its header. A wider jump
 keeps a single separator and is not expanded into the empty rectangle.
@@ -283,7 +312,14 @@ An explicit empty row separates filled rows whether its XML tag is paired or
 self-closing.
 A boolean cell reads as `TRUE` or `FALSE`, as the spreadsheet shows it.
 A date or time cell reads as `2026-12-25`, `2026-12-25 14:30:00` or `14:30:00`,
-whatever date format the sheet uses. Durations count past 24 hours. Dates before
+whatever date format the sheet uses. Month and time formats such as
+`mmm hh:mm` and `mm hh:mm` keep the full date and time. In `hh:mm` and
+`mm:ss`, `mm` means minutes. Those formats and the time markers `AM/PM`
+and `A/P` on their own yield just the time.
+Date-only cells keep the calendar day
+even when a hidden time would round up to midnight; only a value within half a
+millisecond of midnight counts as the next day. Cells that display the
+time still round to the nearest second. Durations count past 24 hours. Dates before
 March 1900 stay the numbers the file stores, because spreadsheet applications
 disagree about them.
 A shared-string cell with no value stays blank in its column. A nonempty
@@ -296,7 +332,9 @@ Office relationship namespace, including the Transitional and Strict variants.
 PPTX imports follow the presentation's slide order when the deck contains
 PowerPoint sections. They accept the Open XML SDK's unnumbered
 `ppt/slides/slide.xml` and `ppt/notesSlides/notesSlide.xml` alongside numbered
-slide and notes parts.
+slide and notes parts. Visible slide numbers stay in the extracted text.
+A deck whose only text is automatically generated slide numbers still
+needs OCR before import.
 
 VTT/SRT files accept LF, CRLF, or CR line endings and any number of blank lines
 between cues. WebVTT skips comments, styles, and regions. When the next line
@@ -307,6 +345,9 @@ the pronunciation in `<rt>` so words remain searchable.
 WebVTT character references such as `&amp;` and `&#233;` are
 decoded once before sanitization. Escaped tags remain literal text, and SRT
 character references retain their original spelling.
+The importer removes inline timestamps from WebVTT cues. In SRT it keeps
+literal times such as `<12:15>` and drops strikethrough tags (`<s>` or `<S>`)
+while keeping the words between them.
 SRT position and style blocks that start with `{\`, such as `{\an8}` and
 `{\i1}`, are dropped; other text in braces stays in the transcript.
 

@@ -263,6 +263,7 @@ fn rewrite_wikilinks_segment(
     text: &str,
     resolve: &impl Fn(&str) -> Option<String>,
     out: &mut String,
+    escaped_pipes: bool,
 ) {
     let mut rest = text;
     while let Some(start) = rest.find("[[") {
@@ -278,16 +279,26 @@ fn rewrite_wikilinks_segment(
             rest = after;
             continue;
         }
-        let (target, alias) = match inner.split_once('|') {
-            Some((target, alias)) => (target.trim(), Some(alias.trim())),
-            None => (inner.trim(), None),
+        // In an Obsidian table the backslash belongs to the separator.
+        // Keep it on output so the label stays inside its cell (#3204).
+        let (target, separator, alias) = match inner.split_once('|') {
+            Some((target, alias)) => {
+                let (target, separator) =
+                    if escaped_pipes && let Some(path) = target.strip_suffix('\\') {
+                        (path, r"\|")
+                    } else {
+                        (target, "|")
+                    };
+                (target.trim(), separator, Some(alias.trim()))
+            }
+            None => (inner.trim(), "", None),
         };
         match resolve(target) {
             Some(path) => {
                 out.push_str("[[");
                 out.push_str(&path);
                 if let Some(alias) = alias.filter(|a| !a.is_empty()) {
-                    out.push('|');
+                    out.push_str(separator);
                     out.push_str(alias);
                 }
                 out.push_str("]]");
@@ -307,7 +318,7 @@ pub(crate) fn rewrite_wikilinks_legacy(
     resolve: impl Fn(&str) -> Option<String>,
 ) -> String {
     let mut out = String::with_capacity(text.len());
-    rewrite_wikilinks_segment(text, &resolve, &mut out);
+    rewrite_wikilinks_segment(text, &resolve, &mut out, false);
     out
 }
 
@@ -316,6 +327,14 @@ pub(crate) fn rewrite_wikilinks_legacy(
 /// imported path; any other target becomes plain text (the alias when there is
 /// one), so no link points at a page the import did not create.
 pub(crate) fn rewrite_wikilinks(text: &str, resolve: impl Fn(&str) -> Option<String>) -> String {
+    rewrite_wikilinks_outside_code(text, resolve, true)
+}
+
+fn rewrite_wikilinks_outside_code(
+    text: &str,
+    resolve: impl Fn(&str) -> Option<String>,
+    escaped_pipes: bool,
+) -> String {
     use pulldown_cmark::{Event, Parser, Tag};
 
     if !text.contains("[[") {
@@ -327,12 +346,17 @@ pub(crate) fn rewrite_wikilinks(text: &str, resolve: impl Fn(&str) -> Option<Str
     let mut copied = 0;
     for (event, range) in Parser::new(text).into_offset_iter() {
         if matches!(event, Event::Code(_) | Event::Start(Tag::CodeBlock(_))) {
-            rewrite_wikilinks_segment(&text[copied..range.start], &resolve, &mut out);
+            rewrite_wikilinks_segment(
+                &text[copied..range.start],
+                &resolve,
+                &mut out,
+                escaped_pipes,
+            );
             out.push_str(&text[range.clone()]);
             copied = range.end;
         }
     }
-    rewrite_wikilinks_segment(&text[copied..], &resolve, &mut out);
+    rewrite_wikilinks_segment(&text[copied..], &resolve, &mut out, escaped_pipes);
     out
 }
 
@@ -357,15 +381,15 @@ fn rewrite_wikilinks_by_line(text: &str, resolve: impl Fn(&str) -> Option<String
         }
         let spans = inline_code_spans(line);
         if spans.is_empty() {
-            rewrite_wikilinks_segment(line, &resolve, &mut out);
+            rewrite_wikilinks_segment(line, &resolve, &mut out, false);
         } else {
             let mut copied = 0;
             for span in spans {
-                rewrite_wikilinks_segment(&line[copied..span.start], &resolve, &mut out);
+                rewrite_wikilinks_segment(&line[copied..span.start], &resolve, &mut out, false);
                 out.push_str(&line[span.clone()]);
                 copied = span.end;
             }
-            rewrite_wikilinks_segment(&line[copied..], &resolve, &mut out);
+            rewrite_wikilinks_segment(&line[copied..], &resolve, &mut out, false);
         }
         out.push_str(eol);
     }
@@ -469,6 +493,9 @@ pub(crate) struct HookSessionEntry {
     pub(crate) project: String,
     pub(crate) planned_events: usize,
     pub(crate) accepted_events: usize,
+    /// Acknowledged events include drops. Older servers omit the breakdown.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) outcomes: BTreeMap<String, usize>,
     pub(crate) status: RunStatus,
 }
 
@@ -886,7 +913,7 @@ async fn apply_page(
                 else {
                     if current.page_id.is_some()
                         && latest != current.page_id
-                        && page.versions[index].previous_bodies.contains(&current.body)
+                        && vault::matches_previous_import(version, &current)
                     {
                         latest = current.page_id;
                         continue;

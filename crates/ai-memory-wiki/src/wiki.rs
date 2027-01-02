@@ -36,6 +36,11 @@ pub struct PurgeSessionOutcome {
     pub files_deleted: Vec<PagePath>,
     /// Paths whose file cleanup failed after the database committed.
     pub files_failed: Vec<PagePath>,
+    /// Raw transcript segments of the session removed from disk.
+    pub segments_deleted: u64,
+    /// Raw transcript segments, relative to `<data_dir>/raw`, that may still
+    /// hold the session's text: they could not be read or removed.
+    pub segments_failed: Vec<String>,
 }
 
 /// One hook event ledger (`log-YYYY-MM.md`) found in a project's wiki
@@ -3019,9 +3024,12 @@ impl Wiki {
         let git = self.git.clone();
         let sanitizer = self.sanitizer.clone();
         tokio::task::spawn_blocking(move || {
-            git.scan_history(&prefix, max_commits, |text| {
-                ai_memory_store::rescrub_text(&sanitizer, text).is_some()
-            })
+            git.scan_history(
+                &prefix,
+                max_commits,
+                |text| ai_memory_store::rescrub_text(&sanitizer, text).is_some(),
+                |name| sanitizer.mask_name(name) != name,
+            )
         })
         .await
         .map_err(|e| WikiError::Io(std::io::Error::other(e.to_string())))?
@@ -3248,11 +3256,45 @@ impl Wiki {
                 }
             }
         }
+        let segments = self
+            .session_segments(session_id, summary.transcript_runs.clone())
+            .await
+            // The rows are gone, so this must not fail the purge: say that
+            // nothing was looked through instead.
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "session purge could not list transcript segments");
+                crate::SessionSegments {
+                    owned: Vec::new(),
+                    unresolved: vec!["workstreams".into()],
+                }
+            });
+        let (segments_deleted, removal_failed) =
+            crate::segments::remove(self.data_dir(), &segments.owned);
+        let mut segments_failed = segments.unresolved;
+        segments_failed.extend(removal_failed);
         Ok(PurgeSessionOutcome {
             summary,
             files_deleted,
             files_failed,
+            segments_deleted,
+            segments_failed,
         })
+    }
+
+    /// The raw transcript segments a purge of `session_id` reaches, among
+    /// those `runs` wrote ([`PurgeSessionSummary::transcript_runs`]). Reads
+    /// only, so a preview can count them.
+    ///
+    /// # Errors
+    /// Fails only when the blocking task cannot run.
+    pub async fn session_segments(
+        &self,
+        session_id: SessionId,
+        runs: Vec<(ai_memory_core::WorkstreamId, ai_memory_core::ManagedRunId)>,
+    ) -> WikiResult<crate::SessionSegments> {
+        let data_dir = self.data_dir().to_path_buf();
+        Self::spawn_blocking_traced(move || Ok(crate::segments::find(&data_dir, session_id, &runs)))
+            .await
     }
 
     /// Dispatch non-blocking purge webhooks after the caller's purge has
@@ -4173,10 +4215,10 @@ impl Wiki {
     }
 
     /// Repair the OKF `stale_after` that builds before this one copied
-    /// verbatim from a date-only `expires_at` (docs/okf.md): the index rows
+    /// verbatim from `expires_at` (docs/okf.md): the index rows
     /// in place through the writer, then each page's file, body and
     /// `generated.at` untouched, in one git commit. Idempotent and cheap on
-    /// a repaired store (only pages with a date-only TTL are read); safe to
+    /// a repaired store (only TTLs that need normalization are checked). Safe to
     /// run on every startup. Returns `(rows, files)` repaired.
     ///
     /// # Errors
@@ -4209,7 +4251,7 @@ impl Wiki {
             }
         }
         if files > 0 {
-            self.commit_all_async("okf: repair date-only stale_after on existing pages")
+            self.commit_all_async("okf: repair copied stale_after on existing pages")
                 .await?;
         }
         Ok((repair.rows_repaired, files))
@@ -6609,7 +6651,7 @@ mod tests {
     }
 
     /// Put `notes/<name>.md` back in the state a pre-fix build left it:
-    /// `stale_after` copied verbatim from the date-only `expires_at`, in both
+    /// `stale_after` copied verbatim from `expires_at`, in both
     /// the index row and the file. Returns the row's `(id, updated_at)`.
     fn regress_to_date_only_stale_after(
         tmp: &TempDir,
@@ -6690,6 +6732,10 @@ mod tests {
                 serde_json::json!({"title": "Interrupted", "expires_at": "2099-09-01"}),
             ),
             (
+                "notes/offset.md",
+                serde_json::json!({"title": "Offset", "expires_at": "2099-10-01T12:30:00-0300"}),
+            ),
+            (
                 "notes/authored.md",
                 serde_json::json!({
                     "title": "Authored",
@@ -6713,13 +6759,14 @@ mod tests {
             false,
             true,
         );
+        regress_to_date_only_stale_after(&tmp, &wiki, ws, proj, "notes/offset.md", true, true);
         let freeze_path = wiki.project_root(ws, proj).join("notes/freeze.md");
         let before =
             crate::markdown::parse(&std::fs::read_to_string(&freeze_path).unwrap()).unwrap();
         assert_eq!(before.frontmatter["stale_after"], "2099-08-01");
         let commits = wiki.git.commit_count();
 
-        assert_eq!(wiki.repair_date_only_stale_after().await.unwrap(), (1, 2));
+        assert_eq!(wiki.repair_date_only_stale_after().await.unwrap(), (2, 3));
 
         let after =
             crate::markdown::parse(&std::fs::read_to_string(&freeze_path).unwrap()).unwrap();
@@ -6746,6 +6793,13 @@ mod tests {
             interrupted.frontmatter["stale_after"],
             "2099-09-01T23:59:59.999999Z"
         );
+        let offset = crate::markdown::parse(
+            &std::fs::read_to_string(wiki.project_root(ws, proj).join("notes/offset.md")).unwrap(),
+        )
+        .unwrap();
+        let (_, _, row) = latest_row(&tmp, "notes/offset.md");
+        assert_eq!(row["stale_after"], "2099-10-01T15:30:00Z");
+        assert_eq!(offset.frontmatter["stale_after"], row["stale_after"]);
         let (_, _, authored) = latest_row(&tmp, "notes/authored.md");
         assert_eq!(authored["stale_after"], "2099-07-01");
         assert_eq!(wiki.git.commit_count(), commits + 1);

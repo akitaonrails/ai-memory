@@ -326,6 +326,32 @@ async fn cross_project_explain_is_fts_only_and_carries_no_per_hit_trace() {
 }
 
 #[tokio::test]
+async fn search_keeps_an_explicit_limit_and_explanation_when_changing_scope() {
+    let f = fixture(false).await;
+    let app = web(&f, Recall::default());
+    let base = "/web/search?q=rotation&scope=default/alpha";
+    let (_, page) = get(&app, &format!("{base}&limit=1&explain=1"), None).await;
+    let field = r#"<input type="hidden" name="limit" value="1">"#;
+    assert!(page.contains(field));
+    let href = page
+        .split("href=\"")
+        .filter_map(|part| part.split_once('"').map(|(href, _)| href))
+        .find(|href| href.starts_with("search?q=rotation"))
+        .unwrap()
+        .replace("&amp;", "&");
+    let (status, global) = get(&app, &format!("/web/{href}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(global.contains("Cross-project search is FTS5 only"));
+    assert_eq!(hit_paths(&global).len(), 1);
+    assert!(global.contains(field));
+
+    // A project default must not override the cross-project default.
+    let (_, page) = get(&app, base, None).await;
+    assert!(!page.contains(r#"name="limit""#));
+    assert!(page.contains(r#"href="search?q=rotation""#));
+}
+
+#[tokio::test]
 async fn project_search_refuses_a_restricted_project_without_a_grant() {
     let f = fixture(true).await;
     let alice = human(&f.store, "alice").await;

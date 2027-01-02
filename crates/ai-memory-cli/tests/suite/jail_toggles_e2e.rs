@@ -2022,3 +2022,97 @@ async fn jail_reexec_disables_autowire_in_the_jailed_child() {
     );
     handle.abort();
 }
+
+/// `[run].jail_bearer_token_file` injects a dedicated least-privilege token
+/// into the `ai-jail` re-exec without needing `AI_MEMORY_AUTH_TOKEN` in the
+/// shell, while keeping `[auth].bearer_token_file` out of the jail and both
+/// secrets off argv.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jail_bearer_token_file_authenticates_jailed_launch_without_env_override() {
+    if skip_inside_ai_jail() {
+        return;
+    }
+    let fixture = Fixture::new("", true, None).with_contract(STATUS_REVIEWED);
+    let root = fixture.repo.parent().unwrap().to_path_buf();
+    let token_seen = root.join("ai-jail-auth-token-env.txt");
+    let help = root.join("ai-jail-help.txt");
+    let capabilities = root.join("ai-jail-capabilities.json");
+    let status_file = root.join("ai-jail-status.json");
+    write_script(
+        &fixture.bin.join("ai-jail"),
+        &format!(
+            "if [ \"$1\" = --help ]; then cat '{help}'; exit 0; fi\n\
+             if [ \"$1\" = --dry-run ]; then exit 0; fi\n\
+             if [ \"$1\" = capabilities ]; then cat '{caps}'; exit 0; fi\n\
+             for arg in \"$@\"; do\n\
+             [ \"$arg\" = -- ] && break\n\
+             if [ \"$arg\" = status ]; then cat '{status}'; exit 0; fi\n\
+             done\n\
+             printf '%s\\n' \"$@\" > '{argv}'\n\
+             printf '%s' \"${{AI_MEMORY_AUTH_TOKEN-unset}}\" > '{tok}'\n",
+            help = help.display(),
+            caps = capabilities.display(),
+            status = status_file.display(),
+            argv = fixture.jail_argv.display(),
+            tok = token_seen.display(),
+        ),
+    );
+
+    let (server, _requests, handle) = mock_server().await;
+    let data_dir = fixture.home.join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::write(data_dir.join("root.token"), "root-bearer-e2e\n").unwrap();
+    fs::write(data_dir.join("jail.token"), "aim_jail_e2e_token\n").unwrap();
+    let config_path = data_dir.join("config.toml");
+    fs::write(
+        &config_path,
+        format!(
+            "server_url = {:?}\n\n[auth]\nbearer_token_file = \"root.token\"\n\n[run]\njail_bearer_token_file = \"jail.token\"\n",
+            server
+        ),
+    )
+    .unwrap();
+
+    let mut cmd = command(
+        &fixture,
+        &server,
+        &[
+            "--config",
+            config_path.to_str().unwrap(),
+            "run",
+            "--no-autowire",
+            "--jail",
+            "claude",
+        ],
+    );
+    cmd.env_remove("AI_MEMORY_SERVER_URL")
+        .env_remove("AI_MEMORY_AUTH_TOKEN");
+    let output = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output())
+        .await
+        .expect("ai-memory run finished")
+        .expect("spawn ai-memory");
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let argv = fixture
+        .jail_argv()
+        .unwrap_or_else(|| panic!("ai-jail was never exec'd:\n{}", stderr(&output)));
+    let (flags, _wrapped) = split_at_separator(&argv);
+    assert!(
+        flags
+            .windows(2)
+            .any(|pair| pair == ["--env", "AI_MEMORY_AUTH_TOKEN"]),
+        "ai-jail must forward AI_MEMORY_AUTH_TOKEN by name: {flags:?}"
+    );
+    assert!(
+        !argv
+            .iter()
+            .any(|arg| arg.contains("aim_jail_e2e_token") || arg.contains("root-bearer-e2e")),
+        "token values must never appear in argv: {argv:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&token_seen).unwrap(),
+        "aim_jail_e2e_token",
+        "jailed launch must receive the dedicated jail token, never the root token"
+    );
+    handle.abort();
+}

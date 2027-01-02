@@ -241,13 +241,19 @@ pub(crate) fn plan(
                 .unwrap_or(&rel);
             let mut segments: Vec<String> = inner.split('/').map(str::to_owned).collect();
             let file = segments.pop().unwrap_or_default();
+            // Redact before slugging, as document and OMC imports do, so a
+            // credential in a vault directory or file name never reaches the
+            // wiki path or rewritten wikilinks.
             let mut path = format!("{prefix}/{folder}");
             for segment in &segments {
+                let safe = ai_memory_client::sanitize_external_text(segment);
                 path.push('/');
-                path.push_str(&slugify(segment));
+                path.push_str(&slugify(&safe));
             }
+            let file_stem = file.trim_end_matches(".md");
+            let safe_file = ai_memory_client::sanitize_external_text(file_stem);
             path.push('/');
-            path.push_str(&slugify(file.trim_end_matches(".md")));
+            path.push_str(&slugify(&safe_file));
             path.push_str(".md");
             validate_planned_path(&path, prefix)?;
             if let Some(other) = destinations.insert(path.clone(), rel.clone()) {
@@ -268,6 +274,7 @@ pub(crate) fn plan(
     // Every way the export spells a link to a page: its id, its file stem,
     // and the MOC's `<folder>/<stem>` form.
     let mut links: HashMap<String, String> = HashMap::new();
+    let mut shadowed_paths = HashMap::new();
     for page in &pages {
         let target = link_target(&page.path);
         let stem = page
@@ -294,17 +301,27 @@ pub(crate) fn plan(
         ] {
             links.entry(alias).or_insert_with(|| target.clone());
         }
+        // An earlier subfolder can claim a real path as a shortcut, e.g.
+        // memories/archive/team.md claims memories/team before team.md.
+        // Keep the old lookup intact to recognize unedited imports on rerun.
+        let source = page.rel.trim_end_matches(".md");
+        if links.get(source) != Some(&target) {
+            shadowed_paths.insert(source.to_owned(), target);
+        }
     }
 
+    let old_resolve = |target: &str| links.get(target.trim_end_matches(".md")).cloned();
     let mut planned = Vec::with_capacity(pages.len());
     for page in pages {
-        let resolve = |target: &str| links.get(target.trim_end_matches(".md")).cloned();
-        let linked = rewrite_wikilinks(&page.body, resolve);
+        let linked = rewrite_wikilinks(&page.body, |target| {
+            let name = target.trim_end_matches(".md");
+            shadowed_paths
+                .get(name)
+                .or_else(|| links.get(name))
+                .cloned()
+        });
         let body = ai_memory_client::sanitize_external_text(&linked);
-        let title = first_h1_line(&body)
-            .map(|title| one_line(title, MAX_EXPLICIT_TITLE_CHARS))
-            .filter(|title| !title.is_empty())
-            .unwrap_or_else(|| one_line(&page.id, MAX_EXPLICIT_TITLE_CHARS));
+        let title = vault_title(&body, &page.id);
         let (kind, tier, tags) = match page.record {
             "memory" => {
                 let memory_type = yaml_string(&page.frontmatter, "type").unwrap_or_default();
@@ -323,10 +340,22 @@ pub(crate) fn plan(
         let provenance = provenance_line(page.record, &page.id, version, &key);
         let body = format!("{}\n\n---\n{provenance}\n", body.trim_end());
         let mut previous_bodies = Vec::new();
+        // The previous renderer already skipped nested code, but it turned
+        // links with an escaped separator into plain text.
+        let previous = page
+            .body
+            .contains(r"\|")
+            .then(|| super::rewrite_wikilinks_outside_code(&page.body, old_resolve, false));
+        let previous_paths =
+            (!shadowed_paths.is_empty()).then(|| rewrite_wikilinks(&page.body, old_resolve));
         for legacy_linked in [
-            rewrite_wikilinks_legacy(&page.body, resolve),
-            rewrite_wikilinks_by_line(&page.body, resolve),
-        ] {
+            rewrite_wikilinks_legacy(&page.body, old_resolve),
+            rewrite_wikilinks_by_line(&page.body, old_resolve),
+        ]
+        .into_iter()
+        .chain(previous)
+        .chain(previous_paths)
+        {
             if legacy_linked == linked {
                 continue;
             }
@@ -344,7 +373,7 @@ pub(crate) fn plan(
                 key,
                 source_id: page.id,
                 version,
-                title: ai_memory_client::sanitize_external_text(&title),
+                title,
                 body,
                 kind: kind.to_owned(),
                 tier,
@@ -386,6 +415,40 @@ fn count_unexported(root: &Path, dropped: &mut BTreeMap<String, usize>) -> Resul
         *dropped.entry(reason.into()).or_default() += 1;
     }
     Ok(())
+}
+
+fn vault_title(body: &str, id: &str) -> String {
+    let title = first_h1_line(body)
+        .map(|title| one_line(title, MAX_EXPLICIT_TITLE_CHARS))
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| one_line(id, MAX_EXPLICIT_TITLE_CHARS));
+    ai_memory_client::sanitize_external_text(&title)
+}
+
+/// A link repair replaces the frontmatter too. Compare against the old body
+/// because a link in the heading can change the title in the new rendering.
+pub(super) fn matches_previous_import(
+    version: &PlannedVersion,
+    page: &crate::mcp::ReadPage,
+) -> bool {
+    if !version.previous_bodies.contains(&page.body) {
+        return false;
+    }
+    let fm = &page.frontmatter;
+    fm["title"] == vault_title(&page.body, &version.source_id)
+        && fm["tags"] == serde_json::json!(version.tags)
+        && fm["kind"] == version.kind
+        && fm["tier"] == version.tier
+        && fm.as_object().is_some_and(|fields| {
+            fields.keys().all(|key| {
+                // The server supplies the OKF type and generation stamp, and
+                // on a multi-user server the writer's `last_modified_by`.
+                matches!(
+                    key.as_str(),
+                    "title" | "tags" | "kind" | "tier" | "type" | "generated" | "last_modified_by"
+                )
+            })
+        })
 }
 
 fn string_list(map: &YamlMap, key: &str) -> Vec<String> {
@@ -822,6 +885,128 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn explicit_vault_paths_win_over_shortcuts_from_earlier_subfolders() {
+        let td = tempdir().unwrap();
+        put(
+            td.path(),
+            "memories/archive/team.md",
+            "---\nid: old-team\n---\n# Old",
+        );
+        put(
+            td.path(),
+            "memories/team.md",
+            "---\nid: live-team\n---\n# New",
+        );
+        put(
+            td.path(),
+            "memories/roster.md",
+            concat!(
+                "See [[memories/team.md|Current]], [[memories/archive/team]] and [[old-team]].\n",
+                "\n| Team |\n| --- |\n| [[memories/team\\|Today]] |\n",
+            ),
+        );
+        let plan = plan(td.path(), &dest(), "notes", None).unwrap();
+        let roster = plan
+            .pages
+            .iter()
+            .find(|p| p.path == "notes/memories/roster.md")
+            .unwrap();
+        let version = &roster.versions[0];
+        assert!(
+            version.body.starts_with(concat!(
+                "See [[notes/memories/team|Current]], [[notes/memories/archive/team]] ",
+                "and [[notes/memories/archive/team]].\n",
+                "\n| Team |\n| --- |\n| [[notes/memories/team\\|Today]] |\n",
+            )),
+            "{}",
+            version.body
+        );
+        let previous = version
+            .body
+            .replace("notes/memories/team", "notes/memories/archive/team");
+        assert!(version.previous_bodies.contains(&previous));
+    }
+
+    #[test]
+    fn previous_import_matches_the_frontmatter_a_real_server_stores() {
+        let td = tempdir().unwrap();
+        put(
+            td.path(),
+            "memories/archive/team.md",
+            "---\nid: old\n---\n# Old",
+        );
+        put(td.path(), "memories/team.md", "---\nid: live\n---\n# New");
+        put(
+            td.path(),
+            "memories/roster.md",
+            "---\nid: roster\n---\n# Roster\nSee [[memories/team]].\n",
+        );
+        let plan = plan(td.path(), &dest(), "notes", None).unwrap();
+        let version = &plan
+            .pages
+            .iter()
+            .find(|p| p.path == "notes/memories/roster.md")
+            .unwrap()
+            .versions[0];
+        let [previous] = version.previous_bodies.as_slice() else {
+            panic!("{:?}", version.previous_bodies);
+        };
+        // What ai-memory 3.8.6 stores for an import written with a DB-user
+        // token: its own OKF stamps plus the writer's attribution.
+        let stored = serde_json::json!({
+            "kind": version.kind,
+            "title": version.title,
+            "tags": version.tags,
+            "last_modified_by": {"username": "bob"},
+            "tier": version.tier,
+            "type": "Fact",
+            "generated": {"by": "process:ai-memory/3.8.6", "at": "2027-01-02T12:24:32Z"},
+        });
+        let page = |frontmatter: serde_json::Value| crate::mcp::ReadPage {
+            page_id: Some("v1".into()),
+            body: previous.clone(),
+            frontmatter,
+            truncated: false,
+            total_chars: None,
+        };
+        assert!(matches_previous_import(version, &page(stored.clone())));
+        // Metadata someone else added is still refused.
+        let mut pinned = stored;
+        pinned["pinned"] = serde_json::json!(true);
+        assert!(!matches_previous_import(version, &page(pinned)));
+    }
+
+    #[test]
+    fn table_links_keep_the_escaped_pipe_and_recognize_the_previous_body() {
+        let td = tempdir().unwrap();
+        let table = concat!(
+            "| Page | Status |\n| --- | --- |\n",
+            "| [[beta.md\\|Beta]] | active |\n| [[gone\\|Missing]] | missing |\n",
+        );
+        let prose = "See [[beta|Beta]] and `[[beta\\|Beta]]`.";
+        let code = "> ```sh\n> echo [[beta]]\n> ```";
+        put(
+            td.path(),
+            "memories/alpha.md",
+            &format!("{table}\n{prose}\n\n{code}"),
+        );
+        put(td.path(), "memories/beta.md", "# Beta");
+        let plan = plan(td.path(), &dest(), DEFAULT_DEST_PREFIX, None).unwrap();
+        let version = &plan.pages[0].versions[0];
+        let link = "[[imported/agentmemory/memories/beta\\|Beta]]";
+        assert!(version.body.contains(&format!("| {link} | active |")));
+        assert!(version.body.contains("| Missing | missing |"));
+        assert!(
+            version
+                .body
+                .contains("See [[imported/agentmemory/memories/beta|Beta]] and `[[beta\\|Beta]]`.")
+        );
+        assert!(version.body.contains(code));
+        let previous = version.body.replace(link, "Beta");
+        assert!(version.previous_bodies.contains(&previous));
+    }
+
+    #[test]
     fn nested_and_multiline_code_stays_literal_and_both_older_bodies_are_recognized() {
         let td = tempdir().unwrap();
         let code = concat!(
@@ -911,7 +1096,12 @@ pub(crate) mod tests {
             vec![crate::agentmemory::mock::StoredVersion {
                 page_id: "legacy-v1".into(),
                 body: legacy_body.clone(),
-                arguments: serde_json::Value::Null,
+                arguments: serde_json::json!({
+                    "title": alpha.versions[0].title,
+                    "tags": alpha.versions[0].tags,
+                    "kind": alpha.versions[0].kind,
+                    "tier": alpha.versions[0].tier,
+                }),
             }],
         );
         let manifest = td.path().join("manifest.json");
@@ -933,6 +1123,25 @@ pub(crate) mod tests {
                 .len(),
             2
         );
+
+        // A title or tag edit alone leaves the previous body byte-identical.
+        for (field, edit) in [
+            ("title", serde_json::json!("Edited title")),
+            ("tags", serde_json::json!(["custom"])),
+        ] {
+            let edited = MockServer::start(&[("w", "p")]);
+            let mut page = chain[0].clone();
+            page.arguments[field] = edit;
+            edited
+                .state()
+                .pages
+                .insert(("w".into(), "p".into(), alpha.path.clone()), vec![page]);
+            let error = run(args(td.path(), &edited.url, &manifest))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("did not write"), "{error:#}");
+            assert_eq!(edited.state().chain("w", "p", &alpha.path).len(), 1);
+        }
 
         // An edited earlier page is still refused.
         let server_edited = MockServer::start(&[("w", "p")]);
@@ -959,5 +1168,71 @@ pub(crate) mod tests {
                 .len(),
             1
         );
+    }
+
+    /// Credentials in vault file or subdirectory names stay out of destination
+    /// paths and rewritten wikilinks, as in document (#3269) and OMC imports;
+    /// ordinary names keep the same slugs.
+    #[test]
+    fn vault_destination_paths_redact_file_and_directory_credentials() {
+        let td = tempdir().unwrap();
+        let sk_token = concat!("sk-", "1234567890abcdefghijklmnop"); // split for secret scanners
+        let aws_key = concat!("AKIA", "FAKE0123456789AB"); // split for secret scanners
+        put(
+            td.path(),
+            &format!("memories/notes-{sk_token}.md"),
+            "---\nid: \"mem_note\"\n---\n# Secret note\n",
+        );
+        put(
+            td.path(),
+            &format!("memories/team-{aws_key}/deploy.md"),
+            "# Deploy\n\nSee [[mem_note]].\n",
+        );
+        let plain_path = "memories/team-notes/Plain Note.md";
+        let plain_src = format!(
+            "---\nid: \"mem_plain\"\n---\n# Plain\n\nSee [[deploy]] and [[notes-{sk_token}]].\n"
+        );
+        put(td.path(), plain_path, &plain_src);
+
+        let planned = plan(td.path(), &dest(), DEFAULT_DEST_PREFIX, None).unwrap();
+        assert_eq!(planned.pages.len(), 3);
+        for page in &planned.pages {
+            let lower_path = page.path.to_ascii_lowercase();
+            let lower_body = page.versions[0].body.to_ascii_lowercase();
+            for leak in ["sk-123", "1234567890", "akiafake", "0123456789ab"] {
+                assert!(!lower_path.contains(leak), "{lower_path}");
+                assert!(!lower_body.contains(leak), "{lower_body}");
+            }
+        }
+
+        let by_id = |id: &str| {
+            planned
+                .pages
+                .iter()
+                .find(|p| p.versions[0].source_id == id)
+                .unwrap()
+        };
+        let secret_note = by_id("mem_note");
+        let p = &secret_note.path;
+        assert!(p.contains("redacted"), "{p}");
+        assert!(p.ends_with(".md"), "{p}");
+
+        let deploy = by_id("deploy");
+        let p = &deploy.path;
+        assert!(p.contains("redacted"), "{p}");
+        assert!(p.ends_with("/deploy.md"), "{p}");
+        let note_link = format!("[[{}]]", link_target(&secret_note.path));
+        let body = &deploy.versions[0].body;
+        assert!(body.contains(&note_link), "{body}");
+
+        // Control: ordinary directory and file names keep their exact slugs,
+        // and wikilinks (by id and by raw stem) resolve to the redacted paths.
+        let plain = by_id("mem_plain");
+        let want = "imported/agentmemory/memories/team-notes/plain-note.md";
+        assert_eq!(plain.path, want);
+        let deploy_link = format!("[[{}]]", link_target(&deploy.path));
+        let body = &plain.versions[0].body;
+        assert!(body.contains(&deploy_link), "{body}");
+        assert!(body.contains(&note_link), "{body}");
     }
 }

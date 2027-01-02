@@ -188,7 +188,9 @@ mod launcher {
 
     impl Sandbox {
         fn new() -> Self {
-            let tmp = tempfile::tempdir().unwrap();
+            // Outside any checkout: inside one, the launcher reads
+            // `.claude/settings.local.json` from that checkout's root, not `repo`.
+            let tmp = ai_memory_test_support::tempdir_outside_any_checkout();
             let home = tmp.path().canonicalize().unwrap();
             let repo = home.join("work").join("repo");
             std::fs::create_dir_all(&repo).unwrap();

@@ -89,7 +89,10 @@ pub fn command_spec(data_dir: &Path, live_token: Option<&str>) -> io::Result<Dra
             OsString::from("hook-drain"),
         ],
         stderr_log: data_dir.join("logs").join("hook-drain.log"),
-        live_token: live_token.filter(|t| !t.is_empty()).map(OsString::from),
+        live_token: live_token
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(OsString::from),
     })
 }
 
@@ -114,8 +117,9 @@ pub enum BackfillTarget<'a> {
 /// resolves the server from config and the environment: a hook pointed at a
 /// remote server then backfilled into `127.0.0.1` whenever the agent was
 /// launched without `AI_MEMORY_SERVER_URL`. It carries no bearer on its argv
-/// or in its environment: `backfill` reads the persisted hook token, or the
-/// profile's own token, from the data dir.
+/// or in an override env entry: `backfill` reads any inherited
+/// `AI_MEMORY_AUTH_TOKEN` (for `--server-url`), else the persisted hook token,
+/// or the profile's own token from the data dir.
 pub fn backfill_command_spec(
     data_dir: &Path,
     target: BackfillTarget<'_>,
@@ -442,8 +446,9 @@ mod tests {
         assert!(default.live_token.is_none());
     }
 
-    /// An absent or empty token carries nothing, so a no-auth deployment does
-    /// not export an empty bearer into the child.
+    /// An absent, empty, or whitespace-only token carries nothing, so a
+    /// no-auth deployment does not export a blank bearer into the child; a
+    /// padded token is trimmed.
     #[test]
     fn an_absent_or_empty_token_is_not_carried() {
         let tmp = tempfile::tempdir().unwrap();
@@ -453,6 +458,19 @@ mod tests {
                 .unwrap()
                 .live_token
                 .is_none()
+        );
+        assert!(
+            command_spec(tmp.path(), Some("  \n\t "))
+                .unwrap()
+                .live_token
+                .is_none()
+        );
+        assert_eq!(
+            command_spec(tmp.path(), Some("  tok-trimmed \n"))
+                .unwrap()
+                .live_token
+                .as_deref(),
+            Some(std::ffi::OsStr::new("tok-trimmed"))
         );
     }
 

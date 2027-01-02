@@ -1,17 +1,20 @@
-//! Gemini Decisions `score` protocol, destination, usage, and stage-failure
-//! contracts.
+//! Gemini Decisions `score` protocol, destination, usage, stage-failure and
+//! fallback API key contracts.
 
 use ai_memory_llm::health::LlmWorkloadHealthSnapshot;
 use ai_memory_llm::{
-    GEMINI_DECISIONS_DEFAULT_MODEL, GeminiDecisionsReranker, LlmWorkload, ProviderAuth,
+    GEMINI_DECISIONS_DEFAULT_MODEL, GeminiDecisionsReranker, LlmError, LlmWorkload, ProviderAuth,
     ProviderHealth, RerankCandidate, RerankStage, Reranker,
 };
 use secrecy::SecretString;
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{method, path},
+    matchers::{header, method, path},
 };
 
 const SENTINEL: &str = "SYNTHETIC_GEMINI_CREDENTIAL_SENTINEL";
@@ -530,6 +533,35 @@ async fn rejects_response_larger_than_one_mebibyte() {
     );
 }
 
+/// The direct path sends whatever model the caller resolved
+/// (`gemini_decisions_model`, for example `gemini-decision-2`) in the JSON
+/// body, on the same fixed `/v1beta/decisions` path and with the same
+/// loopback credential rule as the default model.
+#[tokio::test]
+async fn direct_client_sends_the_configured_model_in_the_body() {
+    let server = MockServer::start().await;
+    mount(&server, scored_response()).await;
+    let adapter = GeminiDecisionsReranker::new(
+        ProviderAuth::required_api_key_from_env(
+            "GEMINI_API_KEY",
+            Some(SecretString::from(SENTINEL)),
+        ),
+        "gemini-decision-2",
+    )
+    .unwrap()
+    .with_base_url(server.uri());
+    assert_eq!(adapter.model(), "gemini-decision-2");
+    let scores = adapter.rerank("q", &candidates()).await.unwrap();
+    assert_eq!(scores.len(), 2);
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].url.path(), "/v1beta/decisions");
+    assert!(requests[0].headers.get("x-goog-api-key").is_none());
+    let sent: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(sent["model"], "gemini-decision-2");
+}
+
 #[tokio::test]
 async fn explicit_gateway_uses_its_path_and_named_x_goog_api_key() {
     let server = MockServer::start().await;
@@ -605,4 +637,294 @@ async fn unsafe_gateway_destinations_are_refused_before_transport() {
         .is_err()
     );
     assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+const FALLBACK_KEY_COOLDOWN: Duration = Duration::from_secs(900);
+
+/// Built at run time, so no key-shaped literal next to an API-key header
+/// trips gitleaks' `generic-api-key` rule and `.gitleaks.toml` needs no new
+/// exemption.
+fn synthetic_key(position: usize) -> String {
+    format!("SYNTHETIC_FALLBACK_KEY_{position}")
+}
+
+fn fallback_keys(positions: std::ops::Range<usize>) -> Vec<SecretString> {
+    positions
+        .map(|position| SecretString::from(synthetic_key(position)))
+        .collect()
+}
+
+/// A loopback gateway, which unlike the direct loopback origin receives
+/// credentials, with the primary key and `keys - 1` fallback keys.
+fn gateway_with_keys(server: &MockServer, keys: usize) -> GeminiDecisionsReranker {
+    gateway_with_key_cooldown(server, keys, FALLBACK_KEY_COOLDOWN)
+}
+
+fn gateway_with_key_cooldown(
+    server: &MockServer,
+    keys: usize,
+    cooldown: Duration,
+) -> GeminiDecisionsReranker {
+    GeminiDecisionsReranker::gateway(
+        gateway_auth(Some(&synthetic_key(0))),
+        GEMINI_DECISIONS_DEFAULT_MODEL,
+        &format!("{}/v1beta/decisions", server.uri()),
+    )
+    .unwrap()
+    .with_fallback_api_keys(fallback_keys(1..keys), cooldown)
+    .unwrap()
+}
+
+async fn answer_key(server: &MockServer, position: usize, response: ResponseTemplate) {
+    Mock::given(method("POST"))
+        .and(header("x-goog-api-key", synthetic_key(position)))
+        .respond_with(response)
+        .mount(server)
+        .await;
+}
+
+fn answering() -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(scored_response())
+}
+
+fn failing(status: u16) -> ResponseTemplate {
+    ResponseTemplate::new(status).set_body_json(json!({}))
+}
+
+async fn keys_sent(server: &MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|request| {
+            request
+                .headers
+                .get("x-goog-api-key")
+                .map_or_else(String::new, |key| key.to_str().unwrap().to_owned())
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn every_search_starts_with_the_primary_key() {
+    let server = MockServer::start().await;
+    mount(&server, scored_response()).await;
+    let adapter = gateway_with_keys(&server, 3);
+
+    for _ in 0..3 {
+        adapter.rerank("q", &candidates()).await.unwrap();
+    }
+
+    assert_eq!(keys_sent(&server).await, vec![synthetic_key(0); 3]);
+
+    // The key that answered last does not lead the next search: with a zero
+    // cooldown the primary's set-aside has ended by then, so it goes first
+    // again.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(header("x-goog-api-key", synthetic_key(0)))
+        .respond_with(ResponseTemplate::new(402).set_body_json(json!({"error": {"code": 402}})))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    mount(&server, scored_response()).await;
+    let adapter = gateway_with_key_cooldown(&server, 2, Duration::ZERO);
+
+    for _ in 0..2 {
+        adapter.rerank("q", &candidates()).await.unwrap();
+    }
+
+    assert_eq!(
+        keys_sent(&server).await,
+        [synthetic_key(0), synthetic_key(1), synthetic_key(0)]
+    );
+}
+
+#[tokio::test]
+async fn a_fallback_key_answers_the_search_the_primary_could_not() {
+    let server = MockServer::start().await;
+    answer_key(&server, 0, failing(429)).await;
+    answer_key(&server, 1, answering()).await;
+    let adapter = gateway_with_keys(&server, 2);
+
+    for _ in 0..2 {
+        let scores = adapter.rerank("q", &candidates()).await.unwrap();
+        assert!((scores[0].relevance - 0.2).abs() < 1e-6);
+        assert!((scores[1].relevance - 0.9).abs() < 1e-6);
+    }
+
+    // The primary stays set aside, so the second search goes straight to the
+    // key that answered the first.
+    assert_eq!(
+        keys_sent(&server).await,
+        [synthetic_key(0), synthetic_key(1), synthetic_key(1)]
+    );
+}
+
+#[tokio::test]
+async fn a_rejected_key_bad_request_or_outage_never_reaches_a_fallback_key() {
+    for status in [400, 401, 403, 500, 503] {
+        let server = MockServer::start().await;
+        answer_key(&server, 0, failing(status)).await;
+        answer_key(&server, 1, answering()).await;
+
+        let err = gateway_with_keys(&server, 2)
+            .rerank("q", &candidates())
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.http_status(), Some(status));
+        assert_eq!(
+            keys_sent(&server).await,
+            [synthetic_key(0)],
+            "status {status}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_search_always_sends_at_least_one_request() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(402).set_body_json(json!({"error": {"code": 402}})))
+        .mount(&server)
+        .await;
+    let adapter = gateway_with_keys(&server, 2);
+
+    for _ in 0..2 {
+        let err = adapter.rerank("q", &candidates()).await.unwrap_err();
+        assert_eq!(err.http_status(), Some(402));
+    }
+
+    // The second search still asks the primary.
+    assert_eq!(
+        keys_sent(&server).await,
+        [synthetic_key(0), synthetic_key(1), synthetic_key(0)]
+    );
+}
+
+#[tokio::test]
+async fn one_search_records_one_rerank_call_across_its_keys() {
+    let server = MockServer::start().await;
+    answer_key(&server, 0, failing(429)).await;
+    answer_key(&server, 1, answering()).await;
+    let health = ProviderHealth::default();
+
+    gateway_with_keys(&server, 2)
+        .with_health(health.clone())
+        .rerank("q", &candidates())
+        .await
+        .unwrap();
+
+    assert_eq!(keys_sent(&server).await.len(), 2);
+    let stats = row(&health);
+    assert_eq!((stats.calls, stats.successes, stats.errors), (1, 1, 0));
+    assert_eq!(
+        (
+            stats.reported_input_tokens,
+            stats.reported_output_tokens,
+            stats.usage_reported_calls
+        ),
+        (152, 0, 1)
+    );
+}
+
+#[tokio::test]
+async fn a_fallback_attempt_never_carries_the_upstream_body_out() {
+    let leaking = |status: u16| {
+        ResponseTemplate::new(status)
+            .set_body_json(json!({"error": {"code": status, "message": SENTINEL}}))
+    };
+    // The fallback key's own failure either moves the search on too (402)
+    // or returns at once (503); both leave through the same exit.
+    for last_status in [402, 503] {
+        let server = MockServer::start().await;
+        answer_key(&server, 0, leaking(429)).await;
+        answer_key(&server, 1, leaking(last_status)).await;
+
+        let err = gateway_with_keys(&server, 2)
+            .rerank("q", &candidates())
+            .await
+            .unwrap_err();
+
+        assert_eq!(keys_sent(&server).await.len(), 2);
+        assert_eq!(err.http_status(), Some(last_status));
+        assert!(!format!("{err:?} {err}").contains(SENTINEL), "{err:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_next_key_gets_only_the_time_left_in_the_search() {
+    let server = MockServer::start().await;
+    answer_key(
+        &server,
+        0,
+        failing(429).set_delay(Duration::from_millis(700)),
+    )
+    .await;
+    answer_key(&server, 1, answering().set_delay(Duration::from_secs(5))).await;
+    let adapter = gateway_with_keys(&server, 2).with_timeout_secs(1);
+
+    let started = Instant::now();
+    let result = adapter.rerank("q", &candidates()).await;
+    let elapsed = started.elapsed();
+
+    assert!(result.is_err());
+    assert_eq!(
+        keys_sent(&server).await,
+        [synthetic_key(0), synthetic_key(1)]
+    );
+    // The fallback key gets the ~300 ms left of the 1 s search, not a second
+    // of its own, which would end the search no sooner than 1.7 s.
+    assert!(elapsed < Duration::from_millis(1_500), "took {elapsed:?}");
+}
+
+#[test]
+fn fallback_keys_are_refused_on_a_keyless_gateway() {
+    let keyless = || {
+        GeminiDecisionsReranker::gateway(
+            gateway_auth(None),
+            GEMINI_DECISIONS_DEFAULT_MODEL,
+            "http://127.0.0.1:8080/v1beta/decisions",
+        )
+        .unwrap()
+    };
+    let err = keyless()
+        .with_fallback_api_keys(fallback_keys(1..2), FALLBACK_KEY_COOLDOWN)
+        .err()
+        .unwrap();
+    assert!(matches!(err, LlmError::NotConfigured(_)), "{err}");
+    assert!(!err.to_string().contains(&synthetic_key(1)), "{err}");
+    assert!(
+        keyless()
+            .with_fallback_api_keys(Vec::new(), FALLBACK_KEY_COOLDOWN)
+            .is_ok(),
+        "an empty list leaves a keyless loopback gateway as it was"
+    );
+}
+
+#[tokio::test]
+async fn the_direct_path_never_sends_a_fallback_key_to_loopback() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(failing(429))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    mount(&server, scored_response()).await;
+    let adapter = reranker(&server)
+        .with_fallback_api_keys(fallback_keys(1..2), FALLBACK_KEY_COOLDOWN)
+        .unwrap();
+
+    adapter.rerank("q", &candidates()).await.unwrap();
+
+    // The fallback attempt happened, and neither request carried a key.
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.headers.get("x-goog-api-key").is_none())
+    );
 }

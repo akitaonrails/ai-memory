@@ -515,6 +515,40 @@ pub const FTS_HIGHLIGHT_START: &str = "\u{1e}";
 /// Closing delimiter paired with [`FTS_HIGHLIGHT_START`].
 pub const FTS_HIGHLIGHT_END: &str = "\u{1f}";
 
+/// Estimate the term count on the normalized expression, skipping the
+/// operators inserted between bare words. Never change the MATCH text.
+fn fts_terms(query: &str) -> impl Iterator<Item = &str> {
+    query
+        .split_whitespace()
+        .filter(|word| !matches!(*word, "OR" | "AND" | "NOT"))
+}
+
+/// A lone ORDER BY rank lets FTS5 score and sort every match before the
+/// join discards old versions and out-of-scope rows. For long prompts
+/// (#3368), break ties by rowid so SQLite sorts the filtered hits instead.
+/// Keep the native rank order for shorter queries: the outer sort can
+/// build excerpts for rows that later fall out of the top candidates.
+fn filter_before_ranking(query: &str) -> bool {
+    const MIN_FILTER_FIRST_TERMS: usize = 128;
+    fts_terms(query).nth(MIN_FILTER_FIRST_TERMS - 1).is_some()
+}
+
+fn page_fts_order(query: &str) -> &'static str {
+    if filter_before_ranking(query) {
+        "pages_fts.rank, pages_fts.rowid"
+    } else {
+        "pages_fts.rank"
+    }
+}
+
+fn observation_fts_order(query: &str) -> &'static str {
+    if filter_before_ranking(query) {
+        "observations_fts.rank, observations_fts.rowid"
+    } else {
+        "observations_fts.rank"
+    }
+}
+
 /// FTS5 snippet() scores candidate windows across the matches. On a dense
 /// page that dominates the search for a whole prompt (#3225). For long
 /// queries let FTS5 mark the matches once and keep the first body window.
@@ -526,14 +560,8 @@ struct FtsSnippet {
 
 impl FtsSnippet {
     fn new(query: &str, tokens: usize) -> Self {
-        // A cheap estimate on the normalized query, excluding the ORs
-        // inserted between bare words. This only selects the excerpt.
         const MAX_BEST_WINDOW_TERMS: usize = 12;
-        let first_match = query
-            .split_whitespace()
-            .filter(|word| !matches!(*word, "OR" | "AND" | "NOT"))
-            .nth(MAX_BEST_WINDOW_TERMS)
-            .is_some();
+        let first_match = fts_terms(query).nth(MAX_BEST_WINDOW_TERMS).is_some();
         Self {
             tokens,
             first_match,
@@ -750,6 +778,17 @@ pub(crate) const OBSERVATION_ROWID_SPAN_SQL: &str = "SELECT \
       WHERE project_id = ?1), \
      (SELECT MAX(rowid) FROM observations INDEXED BY idx_observations_project \
       WHERE project_id = ?1)";
+
+fn observation_rowid_span(
+    tx: &rusqlite::Transaction<'_>,
+    project_id: ProjectId,
+) -> rusqlite::Result<Option<(i64, i64)>> {
+    tx.query_row(OBSERVATION_ROWID_SPAN_SQL, [project_id.as_bytes()], |row| {
+        let lo: Option<i64> = row.get(0)?;
+        let hi: Option<i64> = row.get(1)?;
+        Ok(lo.zip(hi))
+    })
+}
 
 #[derive(Debug, Clone, Copy)]
 struct PageAuthority {
@@ -1949,6 +1988,13 @@ pub enum ManagedRunLeaseState {
 /// reads for one briefing. Past it every session reads `unknown` rather than
 /// risk naming one run while a second, unread run shares its native id.
 pub const MANAGED_RUN_LEASE_CANDIDATES_MAX: usize = 512;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SessionOrder {
+    Started,
+    Ended,
+    Events,
+}
 
 /// One session as listed from a scope by [`ReaderPool::sessions_for_scope`]
 /// and [`ReaderPool::session_summary_scoped`].
@@ -3537,6 +3583,94 @@ pub(crate) fn message_page_sql(
     )
 }
 
+/// Session-size cutoff for the adaptive observation search route. A session
+/// with at most this many rows is probed per row through the session index;
+/// a larger session keeps the FTS-first join so a rare term does not walk
+/// every row of the session for the count and again for the page.
+const SESSION_PROBE_MAX_ROWS: i64 = 128;
+
+/// Build the source and predicate shared by the session observation count and
+/// page queries. With `probe_fts_per_row`, the correlated `EXISTS` probes keep
+/// FTS work bounded to the session's rows, and the index hint stops the
+/// planner from scanning the project when `sqlite_stat1` is absent or another
+/// session matches the term. Without it, the FTS match set drives the join
+/// first (`observations_fts` / the CJK `UNION`), which keeps a large session
+/// with a rare term proportional to the matches instead of the session size.
+fn session_observations_source_and_predicate(
+    sql_params: &mut Vec<Value>,
+    fts_query: Option<String>,
+    cjk_query: Option<String>,
+    kinds: &[&'static str],
+    probe_fts_per_row: bool,
+) -> (String, String) {
+    let mut source = if probe_fts_per_row {
+        String::from("FROM observations INDEXED BY idx_observations_session")
+    } else {
+        String::from("FROM observations")
+    };
+    let mut predicate = String::from(
+        " WHERE observations.session_id = ?1 \
+           AND observations.workspace_id = ?2 \
+           AND observations.project_id = ?3",
+    );
+    if let Some(q) = fts_query {
+        if let Some(cjk_query) = cjk_query {
+            if probe_fts_per_row {
+                predicate.push_str(
+                    " AND ( \
+                        EXISTS ( \
+                            SELECT 1 FROM observations_fts \
+                            WHERE observations_fts.rowid = observations.rowid \
+                              AND observations_fts MATCH ?4 \
+                        ) OR EXISTS ( \
+                            SELECT 1 FROM observations_cjk_fts \
+                            WHERE observations_cjk_fts.rowid = observations.rowid \
+                              AND observations_cjk_fts MATCH ?5 \
+                        ) \
+                     )",
+                );
+            } else {
+                source.push_str(
+                    " JOIN ( \
+                        SELECT rowid FROM observations_fts WHERE observations_fts MATCH ?4 \
+                        UNION \
+                        SELECT rowid FROM observations_cjk_fts \
+                          WHERE observations_cjk_fts MATCH ?5 \
+                     ) AS matched_fts ON matched_fts.rowid = observations.rowid",
+                );
+            }
+            sql_params.push(Value::Text(q));
+            sql_params.push(Value::Text(cjk_query));
+        } else if probe_fts_per_row {
+            predicate.push_str(
+                " AND EXISTS ( \
+                    SELECT 1 FROM observations_fts \
+                    WHERE observations_fts.rowid = observations.rowid \
+                      AND observations_fts MATCH ? \
+                 )",
+            );
+            sql_params.push(Value::Text(q));
+        } else {
+            source
+                .push_str(" JOIN observations_fts ON observations_fts.rowid = observations.rowid");
+            predicate.push_str(" AND observations_fts MATCH ?");
+            sql_params.push(Value::Text(q));
+        }
+    }
+    if !kinds.is_empty() {
+        predicate.push_str(" AND observations.kind IN (");
+        for (idx, kind) in kinds.iter().enumerate() {
+            if idx > 0 {
+                predicate.push_str(", ");
+            }
+            predicate.push('?');
+            sql_params.push(Value::Text((*kind).to_string()));
+        }
+        predicate.push(')');
+    }
+    (source, predicate)
+}
+
 impl ReaderPool {
     /// Fetch metadata only for page IDs already admitted by authorized retrieval.
     ///
@@ -3953,6 +4087,23 @@ impl ReaderPool {
         .await
     }
 
+    /// Whether a native session was purged from the project this workstream
+    /// belongs to, so its transcript must not be stored again.
+    pub async fn native_session_purged(
+        &self,
+        workstream_id: ai_memory_core::WorkstreamId,
+        native_session_id: String,
+    ) -> StoreResult<bool> {
+        self.with_conn(move |conn| {
+            crate::session_transcript::native_session_purged(
+                conn,
+                workstream_id.as_bytes(),
+                &native_session_id,
+            )
+        })
+        .await
+    }
+
     /// Return the unseen portable range assigned to a managed SessionStart.
     pub async fn managed_run_context(
         &self,
@@ -4084,7 +4235,7 @@ impl ReaderPool {
     ) -> StoreResult<Vec<PageHit>> {
         let caller = viewer.into();
         let fts_query = normalize_fts_query(&query, &self.fts_stopwords);
-        let cjk_query = prepare_cjk_fts5_query(&query);
+        let cjk_query = prepare_cjk_fts5_query(&query, &self.fts_stopwords);
         if fts_query.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
@@ -4095,6 +4246,7 @@ impl ReaderPool {
                 readable_repository_filter("pages.project_id", caller, 4);
             let excerpt = FtsSnippet::new(&fts_query, 24);
             let snippet_sql = excerpt.sql("pages_fts");
+            let order = page_fts_order(&fts_query);
             let sql = format!(
                 "SELECT pages.id, pages.path, pages.title, \
                         {snippet_sql} AS snip, \
@@ -4103,7 +4255,7 @@ impl ReaderPool {
                  FROM pages_fts \
                  JOIN pages ON pages.rowid = pages_fts.rowid \
                  WHERE pages_fts MATCH ?1 AND pages.is_latest = 1{not_expired}{visible} \
-                 ORDER BY pages_fts.rank \
+                 ORDER BY {order} \
                  LIMIT ?2",
                 not_expired = not_expired("pages", "?3"),
             );
@@ -4284,7 +4436,7 @@ impl ReaderPool {
     ) -> StoreResult<Vec<PageHitWithMeta>> {
         let caller = viewer.into();
         let fts_query = normalize_fts_query(&query, &self.fts_stopwords);
-        let cjk_query = prepare_cjk_fts5_query(&query);
+        let cjk_query = prepare_cjk_fts5_query(&query, &self.fts_stopwords);
         if fts_query.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
@@ -4297,6 +4449,7 @@ impl ReaderPool {
             let kind_expr = page_kind_expr("pages.path", "pages.frontmatter_json");
             let excerpt = FtsSnippet::new(&fts_query, 24);
             let snippet_sql = excerpt.sql("pages_fts");
+            let order = page_fts_order(&fts_query);
             let sql = format!(
                 "SELECT workspaces.name, projects.name, pages.path, pages.title, \
                         {snippet_sql} AS snip, \
@@ -4307,7 +4460,7 @@ impl ReaderPool {
                  JOIN projects ON projects.id = pages.project_id \
                  JOIN workspaces ON workspaces.id = pages.workspace_id \
                  WHERE pages_fts MATCH ?1 AND pages.is_latest = 1{not_expired}{visible}{kept} \
-                 ORDER BY pages_fts.rank \
+                 ORDER BY {order} \
                  LIMIT ?2",
                 not_expired = not_expired("pages", "?3"),
             );
@@ -4574,7 +4727,7 @@ impl ReaderPool {
             return Ok(Vec::new());
         }
         let fts_query = normalize_fts_query(&cleaned, &self.fts_stopwords);
-        let cjk_query = prepare_cjk_fts5_query(&cleaned);
+        let cjk_query = prepare_cjk_fts5_query(&cleaned, &self.fts_stopwords);
         if fts_query.is_empty() && cjk_query.is_none() {
             return Ok(Vec::new());
         }
@@ -4736,7 +4889,7 @@ impl ReaderPool {
         filter: PageFilter<'_>,
     ) -> StoreResult<Vec<(PageHit, PageAuthority)>> {
         let fts_query = normalize_fts_query(&query, &self.fts_stopwords);
-        let cjk_query = prepare_cjk_fts5_query(&query);
+        let cjk_query = prepare_cjk_fts5_query(&query, &self.fts_stopwords);
         if fts_query.is_empty() || candidate_limit == 0 {
             return Ok(Vec::new());
         }
@@ -4746,6 +4899,7 @@ impl ReaderPool {
             let kind_expr = page_kind_expr("pages.path", "pages.frontmatter_json");
             let excerpt = FtsSnippet::new(&fts_query, 24);
             let snippet_sql = excerpt.sql("pages_fts");
+            let order = page_fts_order(&fts_query);
             let sql = format!(
                 "SELECT pages.id, pages.path, pages.title, \
                         {snippet_sql} AS snip, \
@@ -4756,7 +4910,7 @@ impl ReaderPool {
                  WHERE pages_fts MATCH ?1 \
                    AND pages.workspace_id = ?2 \
                    AND pages.project_id = ?3{latest}{not_expired}{kept} \
-                 ORDER BY pages_fts.rank \
+                 ORDER BY {order} \
                  LIMIT ?4",
                 latest = latest_only("pages", include_superseded),
                 not_expired = not_expired("pages", "?5"),
@@ -4937,7 +5091,7 @@ impl ReaderPool {
         filter: PageFilter<'_>,
     ) -> StoreResult<Vec<(PageHit, PageAuthority)>> {
         let fts_query = normalize_fts_query(&query, &self.fts_stopwords);
-        let cjk_query = prepare_cjk_fts5_query(&query);
+        let cjk_query = prepare_cjk_fts5_query(&query, &self.fts_stopwords);
         if fts_query.is_empty() || candidate_limit == 0 {
             return Ok(Vec::new());
         }
@@ -4947,6 +5101,7 @@ impl ReaderPool {
             let limit_placeholder = 7 + kept_params.len();
             let excerpt = FtsSnippet::new(&fts_query, 24);
             let snippet_sql = excerpt.sql("pages_fts");
+            let order = page_fts_order(&fts_query);
             let sql = format!(
                 "SELECT pages.id, pages.path, pages.title, \
                         {snippet_sql} AS snip, \
@@ -4959,7 +5114,7 @@ impl ReaderPool {
                    AND pages.project_id = ?3 \
                    AND pages.valid_from <= ?4 \
                    AND (pages.valid_to IS NULL OR pages.valid_to > ?5){not_expired}{kept} \
-                 ORDER BY pages_fts.rank \
+                 ORDER BY {order} \
                  LIMIT ?{limit_placeholder}",
                 not_expired = not_expired("pages", "?6"),
             );
@@ -5354,16 +5509,22 @@ impl ReaderPool {
         owner_filter: OwnerFilter,
     ) -> StoreResult<Vec<ObservationHit>> {
         let fts_query = normalize_fts_query(&query, &self.fts_stopwords);
-        let cjk_query = prepare_cjk_fts5_query(&query);
+        let cjk_query = prepare_cjk_fts5_query(&query, &self.fts_stopwords);
         if fts_query.is_empty() {
             return Ok(Vec::new());
         }
         self.with_conn(move |conn| {
+            // Keep the bounds and both FTS queries in one snapshot. Another
+            // project can write inside the span, so keep the scope predicates.
+            let tx = conn.unchecked_transaction()?;
+            let Some((first_rowid, last_rowid)) = observation_rowid_span(&tx, project_id)? else {
+                return Ok(Vec::new());
+            };
             let owner_clause = match &owner_filter {
                 OwnerFilter::Any => "",
                 OwnerFilter::User(_) => {
                     " AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = observations.session_id \
-                       AND (s.actor_user IS NULL OR s.actor_user = ?5))"
+                       AND (s.actor_user IS NULL OR s.actor_user = ?7))"
                 }
                 OwnerFilter::Unattributed => {
                     " AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = observations.session_id \
@@ -5372,24 +5533,26 @@ impl ReaderPool {
             };
             let excerpt = FtsSnippet::new(&fts_query, 24);
             let snippet_sql = excerpt.sql("observations_fts");
-            let mut stmt = conn.prepare(&format!(
+            let order = observation_fts_order(&fts_query);
+            let mut stmt = tx.prepare(&format!(
                 "SELECT observations.id, observations.session_id, observations.kind, \
                         observations.title, \
                         {snippet_sql} AS snip, \
                         observations_fts.rank, observations.created_at \
                  FROM observations_fts \
-                 JOIN observations ON observations.rowid = observations_fts.rowid \
+                 CROSS JOIN observations ON observations.rowid = observations_fts.rowid \
                  WHERE observations_fts MATCH ?1 \
+                   AND observations_fts.rowid BETWEEN ?5 AND ?6 \
                    AND observations.workspace_id = ?2 \
                    AND observations.project_id = ?3{owner_clause} \
-                 ORDER BY observations_fts.rank \
+                 ORDER BY {order} \
                  LIMIT ?4",
             ))?;
             let actor = match &owner_filter {
                 OwnerFilter::User(user) => Some(user.as_str()),
                 OwnerFilter::Any | OwnerFilter::Unattributed => None,
             };
-            let mut sql_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(5);
+            let mut sql_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(7);
             let ws_bytes = workspace_id.as_bytes();
             let proj_bytes = project_id.as_bytes();
             #[allow(clippy::cast_possible_wrap)]
@@ -5398,6 +5561,8 @@ impl ReaderPool {
             sql_params.push(&ws_bytes);
             sql_params.push(&proj_bytes);
             sql_params.push(&limit);
+            sql_params.push(&first_rowid);
+            sql_params.push(&last_rowid);
             if let Some(actor) = &actor {
                 sql_params.push(actor);
             }
@@ -5438,22 +5603,25 @@ impl ReaderPool {
             }
             let mut cjk_hits = Vec::new();
             if let Some(cjk_query) = cjk_query {
-                let mut stmt = conn.prepare(&format!(
+                let mut stmt = tx.prepare(&format!(
                     "SELECT observations.id, observations.session_id, observations.kind, \
                             observations.title, substr(observations.body, 1, 240), \
                             observations_cjk_fts.rank, observations.created_at \
                      FROM observations_cjk_fts \
-                     JOIN observations ON observations.rowid = observations_cjk_fts.rowid \
+                     CROSS JOIN observations ON observations.rowid = observations_cjk_fts.rowid \
                      WHERE observations_cjk_fts MATCH ?1 \
+                       AND observations_cjk_fts.rowid BETWEEN ?5 AND ?6 \
                        AND observations.workspace_id = ?2 \
                        AND observations.project_id = ?3{owner_clause} \
                      ORDER BY observations_cjk_fts.rank LIMIT ?4",
                 ))?;
-                let mut sql_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(5);
+                let mut sql_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(7);
                 sql_params.push(&cjk_query);
                 sql_params.push(&ws_bytes);
                 sql_params.push(&proj_bytes);
                 sql_params.push(&limit);
+                sql_params.push(&first_rowid);
+                sql_params.push(&last_rowid);
                 if let Some(actor) = &actor {
                     sql_params.push(actor);
                 }
@@ -5610,7 +5778,7 @@ impl ReaderPool {
         filter: PageFilter<'_>,
     ) -> StoreResult<Vec<ObservationVote>> {
         let fts_query = normalize_fts_query(query, &self.fts_stopwords);
-        let cjk_query = prepare_cjk_fts5_query(query);
+        let cjk_query = prepare_cjk_fts5_query(query, &self.fts_stopwords);
         let candidate_limit = authority_candidate_limit(limit);
         if fts_query.is_empty() || candidate_limit == 0 {
             return Ok(Vec::new());
@@ -5664,14 +5832,7 @@ impl ReaderPool {
             // span bounds the index scan to the stretch of the log where
             // this project wrote; the scope predicates below still decide
             // membership inside it.
-            let span: Option<(i64, i64)> = tx
-                .query_row(
-                    OBSERVATION_ROWID_SPAN_SQL,
-                    params![project_id.as_bytes()],
-                    |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
-                )
-                .map(|(lo, hi)| lo.zip(hi))?;
-            let Some((first_rowid, last_rowid)) = span else {
+            let Some((first_rowid, last_rowid)) = observation_rowid_span(&tx, project_id)? else {
                 return Ok(Vec::new());
             };
             // Best-ranked observation first, grouped by session in first-seen
@@ -6558,7 +6719,10 @@ impl ReaderPool {
         session_id: SessionId,
         page: ObservationPage,
     ) -> StoreResult<ObservationPageResult> {
-        let cjk_query = page.query.as_deref().and_then(prepare_cjk_fts5_query);
+        let cjk_query = page
+            .query
+            .as_deref()
+            .and_then(|q| prepare_cjk_fts5_query(q, &self.fts_stopwords));
         let fts_query = page
             .query
             .as_deref()
@@ -6583,43 +6747,33 @@ impl ReaderPool {
             sql_params.push(Value::Blob(session_id.as_bytes().to_vec()));
             sql_params.push(Value::Blob(workspace_id.as_bytes().to_vec()));
             sql_params.push(Value::Blob(project_id.as_bytes().to_vec()));
-            let mut source = String::from("FROM observations");
-            let mut predicate = String::from(
-                " WHERE observations.session_id = ?1 \
-                   AND observations.workspace_id = ?2 \
-                   AND observations.project_id = ?3",
+            // One index probe decides the shape for both the count and the
+            // page: a session past the cutoff keeps the FTS-first join so a
+            // rare term never walks every session row twice.
+            let oversized = tx
+                .query_row(
+                    "SELECT 1 FROM observations INDEXED BY idx_observations_session \
+                     WHERE observations.session_id = ?1 \
+                       AND observations.workspace_id = ?2 \
+                       AND observations.project_id = ?3 \
+                     LIMIT 1 OFFSET ?4",
+                    params![
+                        session_id.as_bytes(),
+                        workspace_id.as_bytes(),
+                        project_id.as_bytes(),
+                        SESSION_PROBE_MAX_ROWS
+                    ],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            let (source, predicate) = session_observations_source_and_predicate(
+                &mut sql_params,
+                fts_query,
+                cjk_query,
+                &kinds,
+                !oversized,
             );
-            if let Some(q) = fts_query {
-                if let Some(cjk_query) = cjk_query {
-                    source.push_str(
-                        " JOIN ( \
-                            SELECT rowid FROM observations_fts WHERE observations_fts MATCH ?4 \
-                            UNION \
-                            SELECT rowid FROM observations_cjk_fts \
-                              WHERE observations_cjk_fts MATCH ?5 \
-                         ) AS matched_fts ON matched_fts.rowid = observations.rowid",
-                    );
-                    sql_params.push(Value::Text(q));
-                    sql_params.push(Value::Text(cjk_query));
-                } else {
-                    source.push_str(
-                        " JOIN observations_fts ON observations_fts.rowid = observations.rowid",
-                    );
-                    predicate.push_str(" AND observations_fts MATCH ?");
-                    sql_params.push(Value::Text(q));
-                }
-            }
-            if !kinds.is_empty() {
-                predicate.push_str(" AND observations.kind IN (");
-                for (idx, kind) in kinds.iter().enumerate() {
-                    if idx > 0 {
-                        predicate.push_str(", ");
-                    }
-                    predicate.push('?');
-                    sql_params.push(Value::Text((*kind).to_string()));
-                }
-                predicate.push(')');
-            }
 
             let total: i64 = tx.query_row(
                 &format!("SELECT COUNT(*) {source}{predicate}"),
@@ -7416,9 +7570,41 @@ impl ReaderPool {
             None,
             None,
             false,
-            false,
+            SessionOrder::Started,
         )
         .await
+    }
+
+    /// Return the visible session that ended last, excluding the caller.
+    /// A resumed session can still have an end on record. Read one extra
+    /// row so the caller cannot hide the previous session.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn latest_completed_session_in_scope(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        owner_filter: OwnerFilter,
+        caller: Option<SessionId>,
+    ) -> StoreResult<Option<SessionSummary>> {
+        let sessions = self
+            .sessions_for_scope_filtered(
+                workspace_id,
+                project_id,
+                owner_filter,
+                false,
+                2,
+                0,
+                None,
+                None,
+                false,
+                SessionOrder::Ended,
+            )
+            .await?;
+        Ok(sessions
+            .into_iter()
+            .find(|session| Some(session.session_id) != caller))
     }
 
     /// List a filtered, optionally event-sorted view of a scope's sessions.
@@ -7445,7 +7631,11 @@ impl ReaderPool {
             None,
             None,
             open_only,
-            sort_events,
+            if sort_events {
+                SessionOrder::Events
+            } else {
+                SessionOrder::Started
+            },
         )
         .await
     }
@@ -7477,7 +7667,7 @@ impl ReaderPool {
                 Some(session_id),
                 None,
                 false,
-                false,
+                SessionOrder::Started,
             )
             .await?;
         Ok(sessions.pop())
@@ -7564,9 +7754,20 @@ impl ReaderPool {
                         EXISTS (SELECT 1 FROM handoffs h \
                                 WHERE h.workspace_id = :ws AND h.project_id = :proj \
                                   AND h.from_session_id = w.session_id \
-                                  AND h.created_at >= w.last_us) \
+                                  AND h.created_at >= w.last_us), \
+                        (SELECT COUNT(*) FROM ( \
+                             SELECT MAX(resumed.rowid) AS last_rowid \
+                             FROM observations resumed INDEXED BY idx_observations_session \
+                             WHERE resumed.session_id = w.session_id \
+                               AND resumed.workspace_id = :ws AND resumed.project_id = :proj \
+                               AND resumed.created_at > w.ended_at \
+                               AND resumed.kind NOT IN ('session-start', 'session-end')) newest \
+                         JOIN observations earlier INDEXED BY idx_observations_session \
+                           ON earlier.session_id = w.session_id \
+                          AND earlier.rowid <= newest.last_rowid) \
+                        > w.ended_observation_count \
                  FROM (SELECT o.session_id, MAX(o.created_at) AS last_us, \
-                              s.agent_kind, s.cwd, s.ended_at \
+                              s.agent_kind, s.cwd, s.ended_at, s.ended_observation_count \
                        FROM observations o INDEXED BY idx_observations_project_created \
                        JOIN sessions s ON s.id = o.session_id \
                        WHERE o.workspace_id = :ws AND o.project_id = :proj \
@@ -7602,11 +7803,12 @@ impl ReaderPool {
                     row.get::<_, Option<String>>(3)?,
                     row.get::<_, Option<i64>>(4)?,
                     row.get::<_, bool>(5)?,
+                    row.get::<_, bool>(6)?,
                 ))
             })?;
             let mut out = Vec::new();
             for row in rows {
-                let (id_bytes, last_us, agent_kind, cwd, ended_us, handed_off) = row?;
+                let (id_bytes, last_us, agent_kind, cwd, ended_us, handed_off, resumed) = row?;
                 out.push(SessionActivity {
                     session_id: SessionId::from_slice(&id_bytes)?,
                     agent_kind,
@@ -7615,7 +7817,7 @@ impl ReaderPool {
                         .map(|ts| ts.to_string())
                         .unwrap_or_default(),
                     last_activity_us: last_us,
-                    ended: ended_us.is_some_and(|ended| ended >= last_us),
+                    ended: ended_us.is_some() && !resumed,
                     handed_off,
                 });
             }
@@ -7737,7 +7939,7 @@ impl ReaderPool {
         exact_session_id: Option<SessionId>,
         agent: Option<String>,
         open_only: bool,
-        sort_events: bool,
+        order: SessionOrder,
     ) -> StoreResult<Vec<SessionSummary>> {
         self.with_conn(move |conn| {
             let sql = sessions_for_scope_sql(
@@ -7745,7 +7947,7 @@ impl ReaderPool {
                 &owner_filter,
                 include_open,
                 open_only,
-                sort_events,
+                order,
             );
             let sql = if agent.is_some() {
                 sql.replace("WHERE 1 = 1", "WHERE s.agent_kind = :agent")
@@ -8563,6 +8765,30 @@ impl ReaderPool {
         .await
     }
 
+    /// Preview unqueued heuristic summaries in one project, oldest first.
+    ///
+    /// # Errors
+    /// Returns a store error if selection fails.
+    pub async fn heuristic_consolidation_candidates(
+        &self,
+        ws: WorkspaceId,
+        project: ProjectId,
+        min_observations: u32,
+        limit: u32,
+    ) -> StoreResult<Vec<SessionId>> {
+        self.with_conn(move |conn| {
+            crate::session_consolidation::heuristic_candidates(
+                conn,
+                ws,
+                project,
+                min_observations,
+                limit.min(100),
+                &[],
+            )
+        })
+        .await
+    }
+
     /// Read a bounded, oldest-first batch of ended sessions missing a summary.
     ///
     /// The page precondition and observation count are from the same read
@@ -9115,12 +9341,7 @@ impl ReaderPool {
         project_id: ProjectId,
     ) -> StoreResult<Vec<DecayCandidate>> {
         self.with_conn(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, path, tier, pinned, updated_at, access_count, last_accessed_at, \
-                        frontmatter_json, expires_at, salience, compacted_at, title \
-                 FROM pages \
-                 WHERE workspace_id = ?1 AND project_id = ?2 AND is_latest = 1",
-            )?;
+            let mut stmt = conn.prepare(DECAY_CANDIDATES_SQL)?;
             let rows = stmt.query_map(
                 params![workspace_id.as_bytes(), project_id.as_bytes()],
                 row_to_decay_candidate,
@@ -9132,6 +9353,73 @@ impl ReaderPool {
             Ok(out)
         })
         .await
+    }
+
+    /// Visit current pages in path order for sweep and dream planning (#3412).
+    /// Each batch releases its reader and WAL snapshot before scoring. A path
+    /// can be seen at most once. Rewrites ahead of the cursor can be visible,
+    /// while arrivals behind it or past the initial maximum wait for the next
+    /// pass. Callers that need one snapshot should use [`Self::decay_candidates`].
+    ///
+    /// Returns the number visited across all tiers, including pinned pages.
+    ///
+    /// # Errors
+    /// Propagates read errors. Callers must discard partial plans on error.
+    pub async fn visit_decay_candidates(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        mut visit: impl FnMut(&DecayCandidate),
+    ) -> StoreResult<usize> {
+        let end: Option<String> = self
+            .with_conn(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT max(path) FROM pages \
+                     WHERE workspace_id = ?1 AND project_id = ?2 AND is_latest = 1",
+                    params![workspace_id.as_bytes(), project_id.as_bytes()],
+                    |row| row.get(0),
+                )?)
+            })
+            .await?;
+        let Some(end) = end else { return Ok(0) };
+
+        // PagePath rejects empty paths. The unique partial index on
+        // (workspace_id, project_id, path) lets each read seek past the
+        // last path even if earlier rows have disappeared in the meantime.
+        let mut after = String::new();
+        let mut visited = 0;
+        while after < end {
+            let upper = end.clone();
+            let batch = self
+                .with_conn(move |conn| {
+                    let mut stmt = conn.prepare_cached(&format!(
+                        "{DECAY_CANDIDATES_SQL} AND path > ?3 AND path <= ?4 ORDER BY path LIMIT ?5"
+                    ))?;
+                    let rows = stmt.query_map(
+                        params![
+                            workspace_id.as_bytes(),
+                            project_id.as_bytes(),
+                            after,
+                            upper,
+                            DECAY_BATCH_SIZE
+                        ],
+                        row_to_decay_candidate,
+                    )?;
+                    let mut batch = Vec::new();
+                    for row in rows {
+                        batch.push(row??);
+                    }
+                    Ok(batch)
+                })
+                .await?;
+            let Some(last) = batch.last() else { break };
+            after = last.path.as_str().to_owned();
+            visited += batch.len();
+            for candidate in &batch {
+                visit(candidate);
+            }
+        }
+        Ok(visited)
     }
 
     /// Return `(PageId, PagePath)` for every `is_latest = 1` page under a
@@ -14942,6 +15230,39 @@ impl ReaderPool {
         .await
     }
 
+    /// The path of the live page that has a version with this id, within one
+    /// project. Lets a read that used a page id in place of a path name the
+    /// right path.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn live_path_of_page_id(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        page_id: PageId,
+    ) -> StoreResult<Option<String>> {
+        self.with_conn(move |conn| {
+            let path = conn
+                .query_row(
+                    "SELECT path FROM pages AS hit \
+                     WHERE id = ?1 AND workspace_id = ?2 AND project_id = ?3 \
+                       AND EXISTS (SELECT 1 FROM pages AS live \
+                                   WHERE live.workspace_id = ?2 AND live.project_id = ?3 \
+                                     AND live.path = hit.path AND live.is_latest = 1)",
+                    params![
+                        page_id.as_bytes(),
+                        workspace_id.as_bytes(),
+                        project_id.as_bytes()
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(path)
+        })
+        .await
+    }
+
     /// Check whether restoring the original frontmatter would revive a purged
     /// session summary. This precheck does not reserve a later write.
     ///
@@ -15000,8 +15321,9 @@ impl ReaderPool {
     /// The listing reads by `(workspace_id, project_id, path)` and nothing
     /// else, so another project's rows at the same path never appear.
     /// `limit` is clamped to `1..=`[`PAGE_VERSIONS_MAX_LIMIT`]; `total` counts
-    /// every visible version at the path. Bodies are not read, only their
-    /// length. Expired versions are hidden (see `history_visible`).
+    /// every visible version at the path in the same snapshot as the list.
+    /// Bodies are not read, only their length. Expired versions are hidden
+    /// (see `history_visible`).
     ///
     /// # Errors
     /// Propagates any SQL or pool error.
@@ -15014,8 +15336,9 @@ impl ReaderPool {
         offset: usize,
     ) -> StoreResult<PageVersions> {
         self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
             let now = now_us();
-            let total: i64 = conn.query_row(
+            let total: i64 = tx.query_row(
                 &format!(
                     "SELECT COUNT(*) FROM pages pg \
                      WHERE pg.workspace_id = ?1 AND pg.project_id = ?2 AND pg.path = ?3{visible}",
@@ -15024,7 +15347,7 @@ impl ReaderPool {
                 params![workspace_id.as_bytes(), project_id.as_bytes(), path, now],
                 |row| row.get(0),
             )?;
-            let mut stmt = conn.prepare_cached(&format!(
+            let mut stmt = tx.prepare_cached(&format!(
                 "SELECT pg.id, \
                         (SELECT sp.id FROM pages sp WHERE sp.id = pg.supersedes{prev_visible}), \
                         pg.is_latest, pg.title, pg.tier, \
@@ -17735,6 +18058,31 @@ impl ReaderPool {
             .await
     }
 
+    /// Count the names (page paths, project names, harness ids and the like)
+    /// in `scope` that carry a credential, by column. A redaction (#3279)
+    /// never rewrites them.
+    ///
+    /// # Errors
+    /// Propagates SQL or pool errors.
+    pub async fn redact_names(
+        &self,
+        scope: Option<(WorkspaceId, ProjectId)>,
+        sanitizer: ai_memory_core::Sanitizer,
+    ) -> StoreResult<Vec<crate::RedactNameMatch>> {
+        self.with_conn(move |conn| crate::redact_names::scan_names(conn, scope, &sanitizer))
+            .await
+    }
+
+    /// Whether an applied redaction (#3279) still owes a compaction: its old
+    /// bytes may sit in the database file or the WAL until one finishes.
+    ///
+    /// # Errors
+    /// Propagates SQL or pool errors.
+    pub async fn redact_reclaim_pending(&self) -> StoreResult<bool> {
+        self.with_conn(crate::maintenance::redact_reclaim_pending)
+            .await
+    }
+
     /// Resolve the per-project authorization state (#708) from the read pool.
     ///
     /// An `open` project short-circuits without a grant lookup. Store failures
@@ -17956,7 +18304,17 @@ fn latest_interrupted_session_candidate_sql(
                    FROM observations work INDEXED BY idx_observations_session \
                    WHERE work.session_id = s.id \
                      AND work.workspace_id = :ws AND work.project_id = :proj \
-                     AND work.kind IN ('user-prompt','pre-tool-use','post-tool-use')) AS last_work \
+                     AND work.kind IN ('user-prompt','pre-tool-use','post-tool-use')) AS last_work, \
+                  (SELECT COUNT(*) FROM ( \
+                       SELECT MAX(resumed.rowid) AS last_rowid \
+                       FROM observations resumed INDEXED BY idx_observations_session \
+                       WHERE resumed.session_id = s.id \
+                         AND resumed.workspace_id = :ws AND resumed.project_id = :proj \
+                         AND resumed.created_at > s.ended_at \
+                         AND resumed.kind IN ('user-prompt','pre-tool-use','post-tool-use')) newest \
+                   JOIN observations earlier INDEXED BY idx_observations_session \
+                     ON earlier.session_id = s.id AND earlier.rowid <= newest.last_rowid) \
+                  > s.ended_observation_count AS resumed \
            FROM sessions s \
            WHERE s.workspace_id = :ws AND s.project_id = :proj{owner_clause}{receiver_clause}{lineage_clause} \
          ), covered AS ( \
@@ -17964,14 +18322,14 @@ fn latest_interrupted_session_candidate_sql(
            FROM handoffs \
            WHERE workspace_id = :ws AND project_id = :proj AND from_session_id IS NOT NULL \
              AND created_at >= (SELECT MIN(last_work) FROM candidates \
-                                WHERE ended_at IS NULL OR last_work > ended_at) \
+                                WHERE ended_at IS NULL OR resumed) \
            GROUP BY from_session_id \
          ) \
          SELECT c.id, c.agent_kind, c.last_activity, c.cwd \
          FROM candidates c \
          LEFT JOIN covered h ON h.from_session_id = c.id \
          WHERE c.last_work IS NOT NULL \
-           AND (c.ended_at IS NULL OR c.last_work > c.ended_at) \
+           AND (c.ended_at IS NULL OR c.resumed) \
            AND (h.last_handoff IS NULL OR h.last_handoff < c.last_work) \
          ORDER BY c.last_activity DESC, c.started_at DESC, c.id DESC \
          LIMIT 1"
@@ -17992,7 +18350,7 @@ fn sessions_for_scope_sql(
     owner_filter: &OwnerFilter,
     include_open: bool,
     open_only: bool,
-    sort_events: bool,
+    order: SessionOrder,
 ) -> String {
     // The point lookup lets the primary key narrow first so the scope
     // test is one indexed probe; the listing materializes the scope's
@@ -18018,13 +18376,20 @@ fn sessions_for_scope_sql(
     // Keep the persisted end as the writer's finalization watermark. New
     // substantive work in this scope reopens only the read view, matching
     // recent_session_activity without changing lifecycle or handoff admission.
-    let effective_end = "CASE WHEN EXISTS (\
-        SELECT 1 FROM observations resumed INDEXED BY idx_observations_session \
-        WHERE resumed.session_id = s.id \
-          AND resumed.workspace_id = :ws AND resumed.project_id = :proj \
-          AND resumed.created_at > s.ended_at \
-          AND resumed.kind NOT IN ('session-start', 'session-end')\
-        ) THEN NULL ELSE s.ended_at END";
+    // Rows the close count already covers are not new work, even when a
+    // timestamp repair moved the end before them. A row's rank grows with its
+    // rowid, so ranking only the newest qualifying row answers for all of them.
+    let effective_end = "CASE WHEN (\
+        SELECT COUNT(*) FROM (\
+            SELECT MAX(resumed.rowid) AS last_rowid \
+            FROM observations resumed INDEXED BY idx_observations_session \
+            WHERE resumed.session_id = s.id \
+              AND resumed.workspace_id = :ws AND resumed.project_id = :proj \
+              AND resumed.created_at > s.ended_at \
+              AND resumed.kind NOT IN ('session-start', 'session-end')) newest \
+        JOIN observations earlier INDEXED BY idx_observations_session \
+          ON earlier.session_id = s.id AND earlier.rowid <= newest.last_rowid\
+        ) > s.ended_observation_count THEN NULL ELSE s.ended_at END";
     let ended_clause = if open_only {
         format!(" AND ({effective_end}) IS NULL")
     } else if include_open {
@@ -18032,10 +18397,10 @@ fn sessions_for_scope_sql(
     } else {
         format!(" AND ({effective_end}) IS NOT NULL")
     };
-    let order = if sort_events {
-        "n DESC, s.started_at DESC, s.id DESC"
-    } else {
-        "s.started_at DESC, s.id DESC"
+    let order = match order {
+        SessionOrder::Started => "s.started_at DESC, s.id DESC",
+        SessionOrder::Ended => "s.ended_at DESC, s.started_at DESC, s.id DESC",
+        SessionOrder::Events => "n DESC, s.started_at DESC, s.id DESC",
     };
     format!(
         "SELECT s.id, s.cwd, s.agent_kind, s.started_at, {effective_end} AS ended_at, s.actor_user, \
@@ -19219,6 +19584,12 @@ pub struct DecayTombstone {
     pub path: PagePath,
 }
 
+const DECAY_BATCH_SIZE: usize = 1024;
+const DECAY_CANDIDATES_SQL: &str = "SELECT id, path, tier, pinned, updated_at, access_count, last_accessed_at, \
+     frontmatter_json, expires_at, salience, compacted_at, title \
+    FROM pages \
+    WHERE workspace_id = ?1 AND project_id = ?2 AND is_latest = 1";
+
 fn row_to_decay_candidate(
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<StoreResult<DecayCandidate>> {
@@ -20348,6 +20719,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn page_history_count_and_versions_share_a_snapshot() {
+        use crate::integration::scope;
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let (ws, project) = scope(&store, "local", "app").await;
+        let (_, sibling) = scope(&store, "local", "other").await;
+        let path = "notes/shared.md";
+        let first = store
+            .writer
+            .upsert_page(evidence_test_page(ws, project, path))
+            .await
+            .unwrap();
+        store
+            .writer
+            .upsert_page(evidence_test_page(ws, sibling, path))
+            .await
+            .unwrap();
+
+        // Only the listing reads the title. Publish a new version after
+        // the count and before the listing starts, without relying on timing.
+        let mut replacement = evidence_test_page(ws, project, path);
+        replacement.body = "updated".into();
+        let mut pending = Some((store.writer.clone(), replacement));
+        let runtime = tokio::runtime::Handle::current();
+        let mut reader = super::checkout(&store.reader.inner).unwrap();
+        reader
+            .0
+            .authorizer(Some(move |context: AuthContext<'_>| {
+                if let AuthAction::Read {
+                    table_name: "pages",
+                    column_name: "title",
+                } = context.action
+                    && let Some((writer, page)) = pending.take()
+                {
+                    runtime.block_on(writer.upsert_page(page)).unwrap();
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+        super::checkin(&store.reader.inner, reader);
+
+        let read = || store.reader.page_versions(ws, project, path.into(), 50, 0);
+        let before = read().await.unwrap();
+        assert_eq!((before.total, before.versions.len()), (1, 1));
+        assert_eq!(before.versions[0].id, first);
+        assert!(before.versions[0].is_latest);
+        let after = read().await.unwrap();
+        assert_eq!((after.total, after.versions.len()), (2, 2));
+        assert_eq!(after.versions[0].supersedes, Some(first));
+        assert_eq!(after.versions[1].id, first);
+    }
+
+    #[tokio::test]
     async fn token_usage_totals_and_responses_share_a_snapshot() {
         use crate::integration::{scope, session};
         use ai_memory_core::TokenCall;
@@ -20409,6 +20835,99 @@ mod tests {
         assert_eq!(totals(&before), (0, 0, 0, 0));
         assert_eq!(totals(&after), (1, 1, 160, 1));
         assert_eq!(after.calls[0].call_id, "concurrent");
+    }
+
+    /// Matches logged by other projects outside the target's rowid range
+    /// should not multiply work on a raw fallback. Count SQLite VM steps
+    /// so the test does not depend on wall time or machine load.
+    #[tokio::test]
+    async fn raw_fallback_skips_matches_outside_the_project_span() {
+        use crate::integration::{scope, session};
+        use ai_memory_core::{NewObservation, ObservationKind};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let (ws, target) = scope(&store, "default", "target").await;
+        let (_, peer) = scope(&store, "default", "peer").await;
+        let target_sid = session(&store, ws, target).await;
+        let peer_sid = session(&store, ws, peer).await;
+        let mut conn = rusqlite::Connection::open(store.db_path()).unwrap();
+        let mut insert = |project_id| {
+            let sid = if project_id == target {
+                target_sid
+            } else {
+                peer_sid
+            };
+            crate::ops::insert_observation(
+                &mut conn,
+                &NewObservation {
+                    occurred_at: None,
+                    session_id: sid,
+                    workspace_id: ws,
+                    project_id,
+                    kind: ObservationKind::UserPrompt,
+                    extension: None,
+                    source_event: None,
+                    title: "prompt".into(),
+                    body: "pangolin 银行转账".into(),
+                    importance: 5,
+                    file_path: None,
+                    trust_class: None,
+                },
+            )
+            .unwrap()
+        };
+        let first = insert(target);
+        insert(peer);
+        let last = insert(target);
+
+        let steps = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&steps);
+        let mut reader = super::checkout(&store.reader.inner).unwrap();
+        reader
+            .0
+            .progress_handler(
+                1,
+                Some(move || {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            )
+            .unwrap();
+        super::checkin(&store.reader.inner, reader);
+
+        let measure = async || {
+            steps.store(0, Ordering::Relaxed);
+            for query in ["pangolin", "行转"] {
+                let hits = store
+                    .reader
+                    .search_observations_for_project_as(
+                        ws,
+                        target,
+                        query.into(),
+                        5,
+                        super::OwnerFilter::User("user:alice".into()),
+                    )
+                    .await
+                    .unwrap();
+                let ids: Vec<_> = hits.iter().map(|hit| hit.id).collect();
+                assert_eq!(ids.len(), 2);
+                assert!(ids.contains(&first) && ids.contains(&last));
+            }
+            steps.load(Ordering::Relaxed)
+        };
+        let before = measure().await;
+        for _ in 0..128 {
+            insert(peer);
+        }
+        let after = measure().await;
+        println!("raw fallback VM steps: {before} -> {after}");
+        assert!(
+            before > 0 && after > 0 && after < 3 * before,
+            "VM steps: {before} -> {after}"
+        );
     }
 
     #[tokio::test]
@@ -20481,6 +21000,79 @@ mod tests {
             (1, 1, 1)
         );
         assert_eq!(after.records[0].body, "concurrent observation");
+    }
+
+    #[tokio::test]
+    async fn decay_walk_releases_the_reader_and_resumes_by_latest_path() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store.writer.get_or_create_workspace("local").await.unwrap();
+        let project = store
+            .writer
+            .get_or_create_project(ws, "app", None)
+            .await
+            .unwrap();
+        let other = store
+            .writer
+            .get_or_create_project(ws, "other", None)
+            .await
+            .unwrap();
+        let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+        let reader = super::ReaderPool::new(store.db_path(), 1).unwrap();
+        let count = super::DECAY_BATCH_SIZE + 1;
+        let insert = "INSERT INTO pages (id,workspace_id,project_id,path,title,tier,body,body_sha256,created_at,updated_at,is_latest) \
+                      VALUES (randomblob(16),?1,?2,?3,'title','episodic','',zeroblob(32),1,1,?4)";
+        let tx = conn.unchecked_transaction().unwrap();
+        let mut expected = Vec::new();
+        for n in 0..count {
+            let path = format!("notes/{n:05}.md");
+            tx.execute(
+                insert,
+                rusqlite::params![ws.as_bytes(), project.as_bytes(), path, 1],
+            )
+            .unwrap();
+            expected.push(path);
+        }
+        for path in ["a.md", "zz.md"] {
+            tx.execute(
+                insert,
+                rusqlite::params![ws.as_bytes(), other.as_bytes(), path, 1],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+
+        let mut seen = Vec::new();
+        let visited = reader
+            .visit_decay_candidates(ws, project, |page| {
+                if seen.is_empty() {
+                    assert_eq!(reader.inner.in_flight.available_permits(), 1);
+                    // A change behind the cursor must not shift the next batch,
+                    // and appending paths must not keep extending this sweep.
+                    conn.execute(
+                        "UPDATE pages SET is_latest = 0 WHERE path = ?1",
+                        [&expected[0]],
+                    )
+                    .unwrap();
+                    conn.execute(
+                        "UPDATE pages SET title = 'changed' WHERE path = ?1",
+                        [expected.last().unwrap()],
+                    )
+                    .unwrap();
+                    conn.execute(
+                        insert,
+                        rusqlite::params![ws.as_bytes(), project.as_bytes(), "z.md", 1],
+                    )
+                    .unwrap();
+                } else if seen.len() == super::DECAY_BATCH_SIZE {
+                    assert_eq!(page.title, "changed");
+                }
+                seen.push(page.path.as_str().to_owned());
+            })
+            .await
+            .unwrap();
+        assert_eq!(seen, expected);
+        assert_eq!(visited, count);
     }
 
     #[tokio::test]
@@ -21022,6 +21614,187 @@ mod tests {
     };
 
     #[test]
+    fn long_page_prompts_sort_after_filtering_without_changing_tied_hits() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE pages(is_latest INTEGER);
+             CREATE VIRTUAL TABLE pages_fts USING fts5(body);
+             WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<60)
+             INSERT INTO pages SELECT n%2 FROM ids;
+             INSERT INTO pages_fts(rowid, body)
+             SELECT rowid, 'alpha beta' FROM pages;",
+        )
+        .unwrap();
+
+        let run = |query: &str, order: &str| {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT pages.rowid, pages_fts.rank, highlight(pages_fts, 0, '[', ']') \
+                     FROM pages_fts JOIN pages ON pages.rowid = pages_fts.rowid \
+                     WHERE pages_fts MATCH ?1 AND pages.is_latest = 1 ORDER BY {order} LIMIT 20"
+                ))
+                .unwrap();
+            let rows = stmt
+                .query_map([query], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, f64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            (rows, stmt.get_status(rusqlite::StatementStatus::Sort))
+        };
+        // A bare ORDER BY rank delegates the sort to FTS5. Only the
+        // outer SQLite sort increments this statement's sort counter.
+        // Both prompts have 128 words. The stopword and inserted ORs
+        // must not push the first query past 127 searchable terms.
+        let prefix = ["alpha"; 127].join(" ");
+        let stopwords = super::FtsStopwords::default();
+        let short = super::normalize_fts_query(&format!("{prefix} the"), &stopwords);
+        assert_eq!(run(&short, super::page_fts_order(&short)).1, 0);
+        let long = super::normalize_fts_query(&format!("{prefix} beta"), &stopwords);
+        let (expected, _) = run(&long, "pages_fts.rank");
+        let (actual, sorts) = run(&long, super::page_fts_order(&long));
+        assert_eq!(actual.len(), 20);
+        assert_eq!(actual, expected);
+        assert_eq!(sorts, 1);
+    }
+
+    #[test]
+    fn long_raw_prompts_sort_after_filtering_interleaved_projects() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE observations(project_id INTEGER);
+             CREATE VIRTUAL TABLE observations_fts USING fts5(body);
+             WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<61)
+             INSERT INTO observations SELECT n%3 FROM ids;
+             INSERT INTO observations_fts(rowid, body)
+             SELECT rowid, CASE WHEN rowid%2 = 0 THEN 'alpha beta' ELSE 'alpha' END
+             FROM observations;",
+        )
+        .unwrap();
+
+        let run = |query: &str, order: &str| {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT observations.rowid, observations_fts.rank, \
+                            highlight(observations_fts, 0, '[', ']') \
+                     FROM observations_fts \
+                     CROSS JOIN observations ON observations.rowid = observations_fts.rowid \
+                     WHERE observations_fts MATCH ?1 AND observations_fts.rowid BETWEEN 1 AND 61 \
+                       AND observations.project_id = 1 ORDER BY {order} LIMIT 7"
+                ))
+                .unwrap();
+            let rows = stmt
+                .query_map([query], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, f64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            (rows, stmt.get_status(rusqlite::StatementStatus::Sort))
+        };
+        let short = ["alpha"; 127].join(" OR ");
+        assert_eq!(run(&short, super::observation_fts_order(&short)).1, 0);
+        let long = format!("{short} OR beta");
+        let (expected, _) = run(&long, "observations_fts.rank");
+        let (actual, sorts) = run(&long, super::observation_fts_order(&long));
+        assert_eq!(actual.len(), 7);
+        assert_eq!(actual, expected);
+        assert_eq!(sorts, 1);
+    }
+
+    /// The long-prompt ordering must return the same raw fallback hits, in the
+    /// same order, as a plain `ORDER BY rank` over the production schema, when
+    /// another project's rows are interleaved and many ranks tie.
+    #[tokio::test]
+    async fn long_raw_prompt_fallback_matches_rank_only_results() {
+        use crate::integration::{scope, session};
+        use ai_memory_core::{NewObservation, ObservationKind};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let (ws, target) = scope(&store, "default", "target").await;
+        let (_, peer) = scope(&store, "default", "peer").await;
+        let target_sid = session(&store, ws, target).await;
+        let peer_sid = session(&store, ws, peer).await;
+        let mut conn = rusqlite::Connection::open(store.db_path()).unwrap();
+        let bodies = ["alpha", "alpha beta", "beta gamma", "alpha alpha gamma"];
+        for n in 0..60_usize {
+            let (project_id, session_id) = if n % 3 == 0 {
+                (target, target_sid)
+            } else {
+                (peer, peer_sid)
+            };
+            crate::ops::insert_observation(
+                &mut conn,
+                &NewObservation {
+                    occurred_at: None,
+                    session_id,
+                    workspace_id: ws,
+                    project_id,
+                    kind: ObservationKind::UserPrompt,
+                    extension: None,
+                    source_event: None,
+                    title: "prompt".into(),
+                    body: bodies[n % bodies.len()].into(),
+                    importance: 5,
+                    file_path: None,
+                    trust_class: None,
+                },
+            )
+            .unwrap();
+        }
+
+        let filler: Vec<String> = (0..130).map(|i| format!("zzfiller{i}")).collect();
+        let query = format!("alpha beta gamma {}", filler.join(" "));
+        let fts_query = super::normalize_fts_query(&query, &super::FtsStopwords::default());
+        assert!(super::filter_before_ranking(&fts_query));
+
+        for limit in [3_usize, 7, 50] {
+            let hits = store
+                .reader
+                .search_observations_for_project(ws, target, query.clone(), limit)
+                .await
+                .unwrap();
+            let actual: Vec<_> = hits.iter().map(|hit| (hit.id, hit.rank)).collect();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT observations.id, observations_fts.rank \
+                     FROM observations_fts \
+                     CROSS JOIN observations ON observations.rowid = observations_fts.rowid \
+                     WHERE observations_fts MATCH ?1 \
+                       AND observations.workspace_id = ?2 AND observations.project_id = ?3 \
+                     ORDER BY observations_fts.rank LIMIT ?4",
+                )
+                .unwrap();
+            #[allow(clippy::cast_possible_wrap)]
+            let expected: Vec<_> = stmt
+                .query_map(
+                    rusqlite::params![fts_query, ws.as_bytes(), target.as_bytes(), limit as i64],
+                    |row| {
+                        Ok((
+                            super::ObservationId::from_slice(&row.get::<_, Vec<u8>>(0)?).unwrap(),
+                            row.get::<_, f64>(1)?,
+                        ))
+                    },
+                )
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(actual.len(), limit.min(20), "limit {limit}");
+            assert_eq!(actual, expected, "limit {limit}");
+        }
+    }
+
+    #[test]
     fn named_handoff_listing_uses_owner_index_for_both_ranges() {
         let tmp = tempfile::TempDir::new().unwrap();
         let store = Store::open(tmp.path()).unwrap();
@@ -21093,7 +21866,7 @@ mod tests {
             OwnerFilter::Unattributed,
         ];
         let assert_session_bounded =
-            |label: String, sql: &str, named: &[(&str, &dyn rusqlite::ToSql)]| {
+            |label: &str, sql: &str, named: &[(&str, &dyn rusqlite::ToSql)]| {
                 let (details, probes) = observation_probe_plan(&conn, sql, named);
                 assert!(
                     !probes.is_empty()
@@ -21103,6 +21876,15 @@ mod tests {
                     "{label}: the observation probe must be bounded by session, not by \
                  project: {details:?}"
                 );
+                // No step may fall back to a full table scan either. `newest`
+                // is the one-row MAX the resumed-work rank is taken from.
+                assert!(
+                    !details
+                        .iter()
+                        .any(|detail| detail.starts_with("SCAN ") && detail != "SCAN newest"),
+                    "{label}: the plan scans a table: {details:?}"
+                );
+                (details, probes)
             };
         for owner in &owners {
             let mut base: Vec<(&str, &dyn rusqlite::ToSql)> =
@@ -21116,12 +21898,15 @@ mod tests {
                     named.push((":since", &since));
                 }
                 assert_session_bounded(
-                    format!("by-agent since={has_since} owner={owner:?}"),
+                    &format!("by-agent since={has_since} owner={owner:?}"),
                     &super::session_counts_by_agent_sql(has_since, owner),
                     &named,
                 );
             }
-            for exact in [false, true] {
+            use super::SessionOrder::{Ended, Started};
+            // The completed-session fallback lists by end time. Point
+            // lookups only use start order.
+            for (exact, order) in [(false, Started), (true, Started), (false, Ended)] {
                 for include_open in [false, true] {
                     let mut named = base.clone();
                     named.push((":limit", &limit));
@@ -21130,16 +21915,156 @@ mod tests {
                         named.push((":sid", &sid_bytes));
                     }
                     let sql =
-                        super::sessions_for_scope_sql(exact, owner, include_open, false, false);
-                    let label =
-                        format!("sessions exact={exact} open={include_open} owner={owner:?}");
+                        super::sessions_for_scope_sql(exact, owner, include_open, false, order);
+                    let label = format!(
+                        "sessions exact={exact} open={include_open} order={order:?} owner={owner:?}"
+                    );
+                    let (details, probes) = assert_session_bounded(&label, &sql, &named);
                     // The point lookup has two probes (count and membership);
                     // both must use the session index.
                     if exact {
-                        let (details, probes) = observation_probe_plan(&conn, &sql, &named);
                         assert_eq!(probes.len(), 2, "{label}: {details:?}");
                     }
-                    assert_session_bounded(label, &sql, &named);
+                    // The completed-session fallback also checks for later
+                    // activity, under a different alias, before applying LIMIT.
+                    if matches!(order, Ended) {
+                        let resumed: Vec<_> = details
+                            .iter()
+                            .filter(|step| step.split_whitespace().nth(1) == Some("resumed"))
+                            .collect();
+                        assert!(
+                            !resumed.is_empty()
+                                && resumed.iter().all(|step| {
+                                    step.starts_with("SEARCH ")
+                                        && step.contains("idx_observations_session")
+                                }),
+                            "{label}: expected indexed resume checks: {details:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn session_observation_search_plan_probes_session_index_through_correlated_exists() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+        let (ws, proj, sid) = (WorkspaceId::new(), ProjectId::new(), SessionId::new());
+        let cases: [(&str, &str, Option<&str>, &[&'static str]); 4] = [
+            ("plain", "\"orchardtoken\"", None, &[]),
+            ("plain-kinds", "\"orchardtoken\"", None, &["user-prompt"]),
+            ("cjk", "\"東京\"", Some("\"東京\""), &[]),
+            ("cjk-kinds", "\"東京\"", Some("\"東京\""), &["user-prompt"]),
+        ];
+        for probe_fts_per_row in [true, false] {
+            for &(label, fts, cjk, kinds) in &cases {
+                let mut params = vec![
+                    rusqlite::types::Value::Blob(sid.as_bytes().to_vec()),
+                    rusqlite::types::Value::Blob(ws.as_bytes().to_vec()),
+                    rusqlite::types::Value::Blob(proj.as_bytes().to_vec()),
+                ];
+                let (source, predicate) = super::session_observations_source_and_predicate(
+                    &mut params,
+                    Some(fts.to_owned()),
+                    cjk.map(str::to_owned),
+                    kinds,
+                    probe_fts_per_row,
+                );
+                let mode = if probe_fts_per_row {
+                    "probe"
+                } else {
+                    "fallback"
+                };
+                for (suffix, sql, extra) in [
+                    ("count", format!("SELECT COUNT(*) {source}{predicate}"), 0),
+                    (
+                        "page",
+                        format!(
+                            "SELECT observations.id {source}{predicate} \
+                             ORDER BY observations.created_at ASC, observations.id ASC \
+                             LIMIT ? OFFSET ?"
+                        ),
+                        2,
+                    ),
+                ] {
+                    let mut bound = params.clone();
+                    for _ in 0..extra {
+                        bound.push(rusqlite::types::Value::Integer(1));
+                    }
+                    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+                    let details = stmt
+                        .query_map(rusqlite::params_from_iter(bound.iter()), |row| {
+                            row.get::<_, String>(3)
+                        })
+                        .unwrap()
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap();
+                    let plan = details.join("\n");
+                    let context = format!("{mode} {label} {suffix}");
+                    let correlated = details
+                        .iter()
+                        .filter(|detail| detail.contains("CORRELATED SCALAR SUBQUERY"))
+                        .count();
+                    let exists_probes = details
+                        .iter()
+                        .filter(|detail| {
+                            detail.contains("EXISTS")
+                                && (detail.contains("observations_fts")
+                                    || detail.contains("observations_cjk_fts"))
+                        })
+                        .count();
+                    if probe_fts_per_row {
+                        assert!(
+                            plan.contains(
+                                "SEARCH observations USING INDEX idx_observations_session"
+                            ),
+                            "{context}: filter must walk the session index first:\n{plan}"
+                        );
+                        let required_probes = if label.starts_with("cjk") { 2 } else { 1 };
+                        assert!(
+                            correlated >= required_probes || exists_probes >= required_probes,
+                            "{context}: FTS must be probed per session row:\n{plan}"
+                        );
+                        assert!(
+                            !plan.contains("MERGE (UNION)") && !plan.contains("CO-ROUTINE"),
+                            "{context}: FTS matches must not be unioned as the outer loop:\n{plan}"
+                        );
+                        assert!(
+                            !details.iter().any(|detail| detail == "SCAN observations"
+                                || detail.starts_with("SCAN observations ")),
+                            "{context}: plan scans the observations table:\n{plan}"
+                        );
+                    } else {
+                        assert!(
+                            !plan.contains("idx_observations_session"),
+                            "{context}: fallback must not walk the session index:\n{plan}"
+                        );
+                        assert!(
+                            correlated == 0 && exists_probes == 0,
+                            "{context}: fallback must not probe FTS per session row:\n{plan}"
+                        );
+                        assert!(
+                            details[0].starts_with("SCAN observations_fts VIRTUAL TABLE")
+                                || details[0] == "CO-ROUTINE matched_fts",
+                            "{context}: FTS match set must drive the join first:\n{plan}"
+                        );
+                        if label.starts_with("cjk") {
+                            assert!(
+                                plan.contains("CO-ROUTINE matched_fts")
+                                    && plan.contains("MERGE (UNION)")
+                                    && plan.contains("SCAN observations_fts VIRTUAL TABLE")
+                                    && plan.contains("SCAN observations_cjk_fts VIRTUAL TABLE"),
+                                "{context}: CJK fallback must union both FTS sets:\n{plan}"
+                            );
+                        } else {
+                            assert!(
+                                plan.contains("SEARCH observations USING INTEGER PRIMARY KEY"),
+                                "{context}: fallback must look up matches by rowid:\n{plan}"
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -21209,11 +22134,12 @@ mod tests {
                     })
                     .collect();
                 assert!(
-                    observation_reads.len() == 2
+                    observation_reads.len() == 4
                         && observation_reads
                             .iter()
                             .all(|detail| detail.contains("idx_observations_session")),
-                    "{label}: activity and work must each be one session-bounded probe: {plan:?}"
+                    "{label}: activity, work and the resumed-work probe with its close-count \
+                     rank must each be one session-bounded probe: {plan:?}"
                 );
                 let handoff_reads: Vec<_> = plan
                     .iter()

@@ -39,19 +39,55 @@ recorre à chave do provedor padrão como fallback.
 Quando uma tarefa não possui perfil, ela compartilha a mesma instância de provedor padrão e a mesma
 cadeia de fallback. O perfil de uma tarefa substitui essa cadeia por seu próprio primário e seus
 fallbacks ordenados; fallbacks globais não são anexados. Perfis de tarefas funcionam quando
-o provedor global não está definido, sem habilitar outras tarefas. Configurações existentes de timeout,
-compatibilidade e raciocínio se aplicam globalmente, assim como
+o provedor global não está definido, sem habilitar outras tarefas. Configurações existentes de timeout
+e compatibilidade se aplicam globalmente, assim como
 `llm_quota_cooldown_secs` (veja
 [Exaustão de crédito e cota](#exaustão-de-crédito-e-cota)). `llm_headers`
 também se aplica a todos os candidatos, e um primário ou fallback de tarefa pode
 aplicar seus próprios `headers` por cima (veja
 [Cabeçalhos por candidato](#cabeçalhos-por-candidato)).
+O esforço de raciocínio pode variar por tarefa e por candidato (veja
+[Esforço de raciocínio por tarefa](#esforço-de-raciocínio-por-tarefa)).
 
 Campos escalares possuem formas aninhadas de variáveis de ambiente, como
-`AI_MEMORY_LLM__BOOTSTRAP__PROVIDER` e `AI_MEMORY_LLM__BOOTSTRAP__MODEL`.
+`AI_MEMORY_LLM__BOOTSTRAP__PROVIDER`, `AI_MEMORY_LLM__BOOTSTRAP__MODEL` e
+`AI_MEMORY_LLM__BOOTSTRAP__REASONING_EFFORT`.
 Listas de fallback são configuradas em `config.toml`, e não por meio de variáveis
 de ambiente. Para os campos obrigatórios de cada fallback, consulte
 [`config-properties.md`](config-properties.md#llm_fallbacks).
+
+### Esforço de raciocínio por tarefa
+
+`llm_reasoning_effort` vale para todas as cadeias, a menos que algo mais
+próximo defina `reasoning_effort`. O valor de um perfil de tarefa vale para o
+primário dela e para cada um dos seus fallbacks, e uma entrada de fallback
+(global ou de tarefa) pode definir o próprio valor. Cada candidato envia o
+primeiro valor que encontrar: o seu, depois o da tarefa, depois
+`llm_reasoning_effort`. Uma tarefa sem perfil mantém a cadeia padrão e o valor
+global. Os valores são os de `llm_reasoning_effort`, mapeados para o campo
+próprio de cada provedor; Bedrock, Copilot e Cursor não enviam nenhum.
+
+Assim, uma tarefa pode responder rápido enquanto as outras mantêm um esforço
+maior. Por exemplo, com um modelo que pensa muito por padrão, as respostas
+interativas podem pensar menos:
+
+```toml
+llm_provider = "openai"
+llm_model = "gpt-5.5"
+llm_reasoning_effort = "high"
+
+[llm.query_answer]
+provider = "openai"
+model = "gpt-5.5"
+reasoning_effort = "low"
+```
+
+`reasoning_effort` não cria um perfil de tarefa. `provider` continua
+obrigatório, então o perfil repete as configurações do provedor, e a cadeia da
+tarefa passa a ter só os próprios fallbacks, não os globais. `none` é um valor
+que o provedor recebe (desliga o raciocínio onde o backend permite), não
+"indefinido": enquanto `llm_reasoning_effort` estiver definido, uma tarefa não
+consegue voltar ao padrão do próprio modelo.
 
 ## Design original da cadeia
 
@@ -401,6 +437,46 @@ que não usam chave de API, e também quando `embedding_provider` não está
 definido, porque o padrão local sem chave rodaria e ignoraria as chaves. A lista fica no `config.toml`, como as outras listas de
 fallback. O log do servidor identifica uma chave só pela posição, nunca pelo
 valor.
+
+## Fallback de chave de API do Gemini Decisions
+
+Issue: #3559
+
+`reranker = "gemini-decisions"` envia cada busca com uma chave de API.
+`gemini_decisions_fallback_api_key_envs` lista variáveis de ambiente com
+chaves de fallback para ele, como `embedding_fallback_api_key_envs` faz para o
+embedder:
+
+```toml
+reranker = "gemini-decisions"
+gemini_decisions_fallback_api_key_envs = ["GEMINI_API_KEY_B", "GEMINI_API_KEY_C"]
+```
+
+Toda busca começa pela chave primária: `GEMINI_API_KEY` (ou `GOOGLE_API_KEY`)
+no caminho direto, ou a credencial que `rerank_endpoint.api_key_env` nomeia em
+um gateway `[rerank_endpoint]`. As chaves da lista vêm depois, na ordem,
+enviadas no mesmo cabeçalho para o mesmo destino. As regras são as do
+[fallback de chave de API dos embeddings](#fallback-de-chave-de-api-dos-embeddings),
+pelo mesmo código: a falha que levaria uma chamada de embedding à próxima chave
+leva a busca à próxima chave, e qualquer outra falha, como uma requisição
+malformada, uma chave recusada, uma indisponibilidade ou um timeout, encerra a
+busca na hora e mantém a ordem da fusão.
+
+As chaves que uma busca tenta dividem o slot de LLM de primeiro plano, o corpo
+da requisição, um único registro na carga `rerank` e o prazo de
+`rerank_timeout_secs` dessa busca: uma chave posterior recebe só o tempo que as
+anteriores deixaram. Qualquer que seja a chave, a requisição nunca segue
+redirecionamento e nenhum corpo de erro do provedor sai do adaptador. Uma
+origem de teste em loopback no caminho direto não recebe chave nenhuma, nem as
+da lista.
+
+Cada nome é lido uma vez do retrato do ambiente que `Config::load` tira. Uma
+variável ausente ou vazia interrompe o `ai-memory serve` ao montar o reranker,
+nomeando a variável. Uma lista não vazia é recusada com um gateway de loopback
+sem `api_key_env`, que não recebe credencial, e ignorada com um aviso na
+inicialização por qualquer outro reranker. A lista fica no `config.toml`, como
+as outras listas de fallback. O log do servidor identifica uma chave só pela
+posição, nunca pelo valor.
 
 ## Relatório de integridade
 

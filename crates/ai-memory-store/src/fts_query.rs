@@ -58,8 +58,22 @@ pub const DEFAULT_STOPWORDS: &[&str] = &[
 /// Cheap to clone (an `Arc`-shared set) so it can be threaded through a
 /// `'static` closure (e.g. `ReaderPool::with_conn`) without re-hashing the
 /// list on every search.
+#[derive(Debug, PartialEq, Eq)]
+struct FtsStopwordsInner {
+    words: HashSet<String>,
+    turkish_fold: bool,
+}
+
+/// Normalized stopword set used to filter bare natural-language FTS queries
+/// before the OR-join (see [`prepare_fts5_query`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FtsStopwords(Arc<HashSet<String>>);
+pub struct FtsStopwords(Arc<FtsStopwordsInner>);
+
+fn fold_stopword_case(s: &str) -> String {
+    // Rust's `str::to_lowercase()` turns Turkish 'İ' (U+0130) into "i\u{0307}"
+    // (i + combining dot above), which misses lowercase stopword entries like "için".
+    s.to_lowercase().replace("i\u{0307}", "i")
+}
 
 impl FtsStopwords {
     /// Build from an explicit list of words, already validated by the
@@ -73,23 +87,45 @@ impl FtsStopwords {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        Self(Arc::new(
-            words
+        Self(Arc::new(FtsStopwordsInner {
+            words: words
                 .into_iter()
-                .map(|w| w.as_ref().to_lowercase())
+                .map(|w| fold_stopword_case(w.as_ref()))
                 .collect(),
-        ))
+            turkish_fold: false,
+        }))
     }
 
     /// No filtering at all: every token survives the OR-join. This is what
     /// an explicit `stopwords = []` in `config.toml` selects.
     #[must_use]
     pub fn none() -> Self {
-        Self(Arc::new(HashSet::new()))
+        Self(Arc::new(FtsStopwordsInner {
+            words: HashSet::new(),
+            turkish_fold: false,
+        }))
+    }
+
+    /// Enable or disable bounded Turkish `ı` ↔ `i` expansion on bare FTS queries.
+    #[must_use]
+    pub fn with_turkish_fold(self, enabled: bool) -> Self {
+        if self.0.turkish_fold == enabled {
+            return self;
+        }
+        Self(Arc::new(FtsStopwordsInner {
+            words: self.0.words.clone(),
+            turkish_fold: enabled,
+        }))
+    }
+
+    /// Whether bounded Turkish `ı` ↔ `i` expansion is enabled for bare queries.
+    #[must_use]
+    pub fn turkish_fold(&self) -> bool {
+        self.0.turkish_fold
     }
 
     fn contains(&self, lowercased_token: &str) -> bool {
-        self.0.contains(lowercased_token)
+        self.0.words.contains(lowercased_token)
     }
 }
 
@@ -130,12 +166,8 @@ pub fn prepare_fts5_query(raw: &str, stopwords: &FtsStopwords) -> String {
     if let Some(query) = prepare_near_query(raw).or_else(|| prepare_grouped_column_query(raw)) {
         return query;
     }
-    let explicit_syntax = raw.contains('"')
-        || raw.contains('(')
-        || raw.contains(')')
-        || raw
-            .split_whitespace()
-            .any(|t| matches!(t, "OR" | "AND" | "NOT" | "NEAR"));
+    let explicit_syntax = has_explicit_syntax(raw);
+    let turkish_fold = stopwords.turkish_fold() && !explicit_syntax;
     let tokens: Vec<String> = fts5_column_query_tokens(raw)
         // Bare natural-language queries drop stopwords before the
         // OR-join: with no tokenizer-level stopword list, "the/of/a"
@@ -149,12 +181,12 @@ pub fn prepare_fts5_query(raw: &str, stopwords: &FtsStopwords) -> String {
         // built-in English list by default, a custom list for non-English
         // installs, or none at all. Comparison folds Unicode case (matching
         // `FtsStopwords`'s own fold) but never strips diacritics.
-        .filter(|t| explicit_syntax || !stopwords.contains(&t.to_lowercase()))
-        .flat_map(|t| prepare_fts5_token(&t))
+        .filter(|t| explicit_syntax || !stopwords.contains(&fold_stopword_case(t)))
+        .flat_map(|t| prepare_fts5_token_with_options(&t, turkish_fold))
         .collect();
     let tokens = if tokens.is_empty() && !explicit_syntax {
         raw.split_whitespace()
-            .flat_map(prepare_fts5_token)
+            .flat_map(|t| prepare_fts5_token_with_options(t, turkish_fold))
             .collect()
     } else {
         tokens
@@ -197,7 +229,7 @@ pub fn prepare_fts5_query(raw: &str, stopwords: &FtsStopwords) -> String {
         .collect();
     let content: Vec<&str> = words
         .iter()
-        .filter(|(word, quoted)| *quoted || !stopwords.contains(&word.to_lowercase()))
+        .filter(|(word, quoted)| *quoted || !stopwords.contains(&fold_stopword_case(word)))
         .map(|(word, _)| *word)
         .collect();
     let kept = if content.is_empty() {
@@ -206,9 +238,18 @@ pub fn prepare_fts5_query(raw: &str, stopwords: &FtsStopwords) -> String {
         content
     };
     kept.into_iter()
-        .map(quote_fts5_token)
+        .map(|w| quote_fts5_token_with_options(w, turkish_fold))
         .collect::<Vec<_>>()
         .join(" OR ")
+}
+
+fn has_explicit_syntax(raw: &str) -> bool {
+    raw.contains('"')
+        || raw.contains('(')
+        || raw.contains(')')
+        || raw
+            .split_whitespace()
+            .any(|t| matches!(t, "OR" | "AND" | "NOT" | "NEAR"))
 }
 
 fn prepare_near_query(raw: &str) -> Option<String> {
@@ -222,31 +263,119 @@ fn prepare_near_query(raw: &str) -> Option<String> {
         return None;
     }
 
-    // Keep the same column sets as prepare_fts5_token, including on a
-    // sibling of the NEAR group. Leave unfamiliar column syntax to the
-    // normal quoting path. Colons inside a phrase are literal text.
-    let mut query = String::new();
-    for token in fts5_column_query_tokens(raw) {
-        if !query.is_empty() {
-            query.push(' ');
-        }
+    // Reuse prepare_fts5_token's column sets, and quote operands so one bad
+    // term cannot collapse the group to the OR-join.
+    let tokens: Vec<_> = fts5_column_query_tokens(raw).collect();
+    let mut terms: Vec<(Cow<'_, str>, Cow<'_, str>, Option<usize>)> = Vec::new();
+    let mut current: Option<usize> = None;
+    let mut depth: i32 = 0;
+    let mut next_group: usize = 0;
+    for token in &tokens {
         let inner = token.trim_start_matches('(');
-        query.push_str(&token[..token.len() - inner.len()]);
-        let term = if let Some((column, term)) = inner.split_once(':')
-            && let Some(columns) = content_column_set(column)
+        let leading = &token[..token.len() - inner.len()];
+        let (prefix, term) = if let Some((column, term)) = inner.split_once(':')
+            && let Some((_, columns)) = content_column(column)
         {
-            query.push_str(columns);
-            query.push(':');
-            term
+            (
+                Cow::Owned(format!("{leading}{columns}:")),
+                Cow::Borrowed(term),
+            )
         } else {
-            inner
+            (Cow::Borrowed(leading), Cow::Borrowed(inner))
         };
-        if term.split('"').step_by(2).any(|s| s.contains(':')) {
-            return None;
+        // Track the group's parenthesis balance across tokens: `NEAR(` opens
+        // one, and the token that brings it back to zero closes it.
+        if term.starts_with("NEAR(") || depth > 0 {
+            let delta = term.matches('(').count() as i32 - term.matches(')').count() as i32;
+            if term.starts_with("NEAR(") {
+                current = Some(next_group);
+                next_group += 1;
+                depth = delta;
+            } else {
+                depth += delta;
+            }
         }
-        query.push_str(term);
+        terms.push((prefix, term, current));
+        if depth <= 0 {
+            depth = 0;
+            current = None;
+        }
     }
-    fts5_query_parses(&query).then_some(query)
+
+    let build = |peel: Peel| -> String {
+        let mut query = String::new();
+        for (prefix, term, group) in &terms {
+            if !query.is_empty() {
+                query.push(' ');
+            }
+            query.push_str(prefix);
+            let peel_distance = match peel {
+                Peel::All => true,
+                Peel::Only(target) => *group != Some(target),
+                Peel::None => false,
+            };
+            query.push_str(&quote_near_term(term, peel_distance));
+        }
+        query
+    };
+
+    let query = build(Peel::All);
+    if fts5_query_parses(&query) {
+        return Some(query);
+    }
+    // Peeling a `, K` that was not the group's distance yields invalid syntax,
+    // collapsing the group to the OR-join. Retry one group at a time with its
+    // distance kept, then fall back to keeping every distance.
+    let mut tried = vec![query];
+    for group in 0..next_group {
+        let kept = build(Peel::Only(group));
+        // A group without a `, K` renders a string already tried; skip re-parsing.
+        if tried.contains(&kept) {
+            continue;
+        }
+        if fts5_query_parses(&kept) {
+            return Some(kept);
+        }
+        tried.push(kept);
+    }
+    let kept = build(Peel::None);
+    if !tried.contains(&kept) && fts5_query_parses(&kept) {
+        return Some(kept);
+    }
+    None
+}
+
+/// Which operands have their `, K` distance peeled off as a group tail.
+#[derive(Clone, Copy)]
+enum Peel {
+    /// Peel every operand.
+    All,
+    /// Peel every operand except one group's.
+    Only(usize),
+    /// Peel no operand.
+    None,
+}
+
+/// Quote a NEAR operand FTS5 would reject bare, keeping the group tail (parens,
+/// `, K`) and trailing `*` outside the quotes; `peel_distance` peels a `, K`.
+fn quote_near_term(term: &str, peel_distance: bool) -> Cow<'_, str> {
+    if term.contains('"') {
+        return Cow::Borrowed(term);
+    }
+    let (lead, rest) = match term.strip_prefix("NEAR(") {
+        Some(rest) => ("NEAR(", rest),
+        None => ("", term),
+    };
+    let (body, suffix) = split_near_tail(rest, peel_distance);
+    let (core, prefix) = split_prefix_operator(body);
+    if needs_phrase_quoting(core) {
+        Cow::Owned(format!(
+            "{lead}{}{prefix}{suffix}",
+            near_operand_phrase(core)
+        ))
+    } else {
+        Cow::Borrowed(term)
+    }
 }
 
 /// Keep an explicit column filter on every term in the parenthesized expression.
@@ -272,7 +401,7 @@ fn prepare_grouped_column_query(raw: &str) -> Option<String> {
             let column = trimmed
                 .rsplit(|ch: char| ch == '(' || ch.is_whitespace())
                 .next()?;
-            let columns = content_column_set(&column.to_ascii_lowercase())?;
+            let (_, columns) = content_column(column)?;
             query.push_str(&before[..trimmed.len() - column.len()]);
             query.push_str(columns);
             query.push(':');
@@ -303,7 +432,7 @@ fn fts5_column_query_tokens(raw: &str) -> impl Iterator<Item = Cow<'_, str>> {
         };
         // NEAR followed by '(' starts a group even with a space between them.
         // Keep the existing fallback for lone operators and missing operands.
-        if content_column_set(column.trim_start_matches('(')).is_some()
+        if content_column(column.trim_start_matches('(')).is_some()
             && !term.is_empty()
             && !matches!(term, "OR" | "AND" | "NOT")
             && (term != "NEAR"
@@ -396,9 +525,10 @@ pub(crate) fn cjk_index_terms(raw: &str) -> String {
 /// The two names are the ones [`prepare_fts5_token`] accepts; any other bare
 /// column is left alone, because the primary stream neutralises it too.
 #[must_use]
-pub(crate) fn prepare_cjk_fts5_query(raw: &str) -> Option<String> {
+pub(crate) fn prepare_cjk_fts5_query(raw: &str, stopwords: &FtsStopwords) -> Option<String> {
     let bounded = bounded_query_text(raw);
-    if bounded.contains('"')
+    if bounded.is_ascii()
+        || bounded.contains('"')
         || prepare_near_query(&bounded).is_some()
         || prepare_grouped_column_query(&bounded).is_some()
         || bounded
@@ -413,14 +543,25 @@ pub(crate) fn prepare_cjk_fts5_query(raw: &str) -> Option<String> {
     let mut arabic_terms = Vec::new();
     let mut ascii_digit_phrases = Vec::new();
     let mut has_arabic_query = false;
+    // The auxiliary results are unioned with the primary hits. Filter before
+    // expansion so a dropped word cannot come back as bigrams or Arabic terms.
+    // A bare query made entirely of stopwords keeps them, as on the main index.
+    let filter = !has_explicit_syntax(&bounded)
+        && fts5_column_query_tokens(&bounded).any(|t| !stopwords.contains(&t.to_lowercase()));
     for token in fts5_column_query_tokens(&bounded) {
+        if filter && stopwords.contains(&token.to_lowercase()) {
+            continue;
+        }
         // Grouping must not turn `(title:term)` into an unqualified match.
         // Like prepare_fts5_token, peel opening parentheses before the column:
         // https://www.sqlite.org/fts5.html#fts5_column_filters
         let token = token.trim_start_matches('(');
-        let (column, text) = match token.split_once(':') {
-            Some((column @ ("title" | "body"), text)) => (Some(column), text),
-            _ => (None, token),
+        let (column, text) = if let Some((column, text)) = token.split_once(':')
+            && let Some((name, _)) = content_column(column)
+        {
+            (Some(name), text)
+        } else {
+            (None, token)
         };
         let mut run = Vec::new();
         for ch in text.chars() {
@@ -682,26 +823,26 @@ const MAX_FTS_QUERY_BYTES: usize = 4_096;
 /// of the token searchable. Past [`MAX_FTS_QUERY_BYTES`] the text is cut on a
 /// UTF-8 boundary; a cut that lands inside a phrase or paren leaves invalid
 /// FTS5 syntax, which [`fts5_query_parses`] already degrades to the quoted
-/// bag of words. Operators touching a parenthesis are spaced out here too (see
-/// [`space_operators`]). Borrows when none applies, so the common query path
-/// allocates nothing.
+/// bag of words. Operators touching a parenthesis or a quoted phrase
+/// are spaced out here too (see [`space_operators`]). Plain text stays borrowed.
 fn bounded_query_text(raw: &str) -> Cow<'_, str> {
     let bounded = &raw[..raw.floor_char_boundary(MAX_FTS_QUERY_BYTES)];
     let has_nul = bounded.contains('\0');
-    if !has_nul && !bounded.contains(['(', ')']) {
+    if !has_nul && !bounded.contains(['(', ')', '"']) {
         return Cow::Borrowed(bounded);
     }
     Cow::Owned(space_operators(&bounded.replace('\0', " ")))
 }
 
-/// Put a space between a boolean operator and the parenthesis it touches.
+/// Separate a boolean operator from an adjacent parenthesis or quoted phrase.
 ///
 /// FTS5 reads `alpha NOT(beta)` as `alpha NOT (beta)`, but this module splits
 /// on whitespace and would quote `NOT(beta` as a search term, turning the
 /// exclusion into an `OR`. Quoted phrases are left alone.
 fn space_operators(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
-    for (index, part) in raw.split('"').enumerate() {
+    let mut parts = raw.split('"').enumerate().peekable();
+    while let Some((index, part)) = parts.next() {
         if index > 0 {
             out.push('"');
         }
@@ -715,11 +856,13 @@ fn space_operators(raw: &str) -> String {
                 .into_iter()
                 .find(|op| piece.trim_end_matches(['(', ')']).trim_end() == *op);
             if let Some(operator) = operator {
-                if out.ends_with(')') {
+                if out.ends_with([')', '"']) {
                     out.push(' ');
                 }
                 out.push_str(operator);
-                if piece.ends_with('(') {
+                // With no trailing delimiter the operator ends this unquoted
+                // segment. A following segment starts with an opening quote.
+                if piece.ends_with('(') || (piece == operator && parts.peek().is_some()) {
                     out.push(' ');
                 }
                 out.push_str(&piece[operator.len()..]);
@@ -766,13 +909,19 @@ fn fts5_query_parses(query: &str) -> bool {
     })
 }
 
-fn prepare_fts5_token(token: &str) -> Vec<String> {
+fn prepare_fts5_token_with_options(token: &str, turkish_fold: bool) -> Vec<String> {
     // Group parens hug the token (`(title:handoff`, `body:deploy)`), so peel
     // them before the column checks below, which look at the token's start.
     let open = token.len() - token.trim_start_matches('(').len();
     let close = token.len() - token.trim_end_matches(')').len();
+    // With spaces inside a group, the parentheses can be tokens of their
+    // own. Quoting them as search terms loses the scope of AND and NOT.
+    if !token.is_empty() && (open == token.len() || close == token.len()) {
+        return vec![token.to_owned()];
+    }
     if (open > 0 || close > 0) && open + close < token.len() {
-        let mut parts = prepare_fts5_token(&token[open..token.len() - close]);
+        let mut parts =
+            prepare_fts5_token_with_options(&token[open..token.len() - close], turkish_fold);
         if let Some(first) = parts.first_mut() {
             first.insert_str(0, &token[..open]);
         }
@@ -786,7 +935,7 @@ fn prepare_fts5_token(token: &str) -> Vec<String> {
         return token
             .replace(':', " ")
             .split_whitespace()
-            .map(quote_fts5_token)
+            .map(|part| quote_fts5_token_with_options(part, turkish_fold))
             .collect();
     }
 
@@ -798,12 +947,15 @@ fn prepare_fts5_token(token: &str) -> Vec<String> {
     // rejects the whole expression, so the query degrades to the bag of words
     // — which drops the filter and searches every column for the word `title`.
     if let Some((column, term)) = token.split_once(':')
-        && let Some(columns) = content_column_set(column)
+        && let Some((_, columns)) = content_column(column)
         && !term.is_empty()
     {
-        let term = if !token.contains('"') && (should_quote_fts5_token(term) || term.contains(':'))
-        {
-            quote_fts5_token(term)
+        let term = if !token.contains('"') {
+            if needs_phrase_quoting(term) {
+                quote_fts5_token_with_options(term, turkish_fold)
+            } else {
+                expand_bare_fts5_token(term, turkish_fold)
+            }
         } else {
             term.to_owned()
         };
@@ -811,32 +963,135 @@ fn prepare_fts5_token(token: &str) -> Vec<String> {
     }
 
     if should_quote_fts5_token(token) {
-        vec![quote_fts5_token(token)]
+        vec![quote_fts5_token_with_options(token, turkish_fold)]
     } else {
-        vec![token.to_string()]
+        vec![expand_bare_fts5_token(token, turkish_fold)]
     }
 }
 
-/// The FTS5 column set a user-facing `title:` / `body:` filter searches.
+fn fts5_equiv_key(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            'I' => 'i',
+            'ı' => 'ı',
+            _ => c.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
+fn turkish_dotless_i_variants(core: &str, fold_ascii_i: bool) -> Vec<String> {
+    if !fold_ascii_i {
+        if !core.contains('ı') {
+            return vec![core.to_owned()];
+        }
+        let folded = core.replace('ı', "i");
+        return if fts5_equiv_key(&folded) == fts5_equiv_key(core) {
+            vec![core.to_owned()]
+        } else {
+            vec![core.to_owned(), folded]
+        };
+    }
+
+    let chars: Vec<char> = core.chars().collect();
+    let positions: Vec<usize> = chars
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &c)| matches!(c, 'i' | 'I' | 'ı').then_some(idx))
+        .collect();
+    if positions.is_empty() {
+        return vec![core.to_owned()];
+    }
+
+    let mut out = vec![core.to_owned()];
+    let mut seen = HashSet::new();
+    seen.insert(fts5_equiv_key(core));
+
+    let push_candidate = |out: &mut Vec<String>, seen: &mut HashSet<String>, buf: &[char]| {
+        let candidate: String = buf.iter().collect();
+        if seen.insert(fts5_equiv_key(&candidate)) {
+            out.push(candidate);
+        }
+    };
+
+    if positions.len() == 1 {
+        let mut buf = chars;
+        let idx = positions[0];
+        buf[idx] = if buf[idx] == 'ı' { 'i' } else { 'ı' };
+        push_candidate(&mut out, &mut seen, &buf);
+    } else if positions.len() == 2 {
+        for mask in 0..4u8 {
+            let mut buf = chars.clone();
+            buf[positions[0]] = if (mask & 1) == 0 { 'i' } else { 'ı' };
+            buf[positions[1]] = if (mask & 2) == 0 { 'i' } else { 'ı' };
+            push_candidate(&mut out, &mut seen, &buf);
+        }
+    } else {
+        let mut all_i = chars.clone();
+        let mut all_dotless = chars.clone();
+        for &idx in &positions {
+            all_i[idx] = 'i';
+            all_dotless[idx] = 'ı';
+        }
+        push_candidate(&mut out, &mut seen, &all_i);
+        push_candidate(&mut out, &mut seen, &all_dotless);
+
+        if positions.len() <= 5
+            && let Some(&last_pos) = positions.last()
+            && chars.len().saturating_sub(last_pos) <= 3
+        {
+            let mut suffix_flip = chars;
+            suffix_flip[last_pos] = if suffix_flip[last_pos] == 'ı' {
+                'i'
+            } else {
+                'ı'
+            };
+            push_candidate(&mut out, &mut seen, &suffix_flip);
+        }
+    }
+
+    out
+}
+
+fn expand_bare_fts5_token(token: &str, turkish_fold: bool) -> String {
+    let (core, prefix) = match token.strip_suffix('*') {
+        Some(core) if !core.is_empty() => (core, "*"),
+        _ => (token, ""),
+    };
+    let variants = turkish_dotless_i_variants(core, turkish_fold);
+    if variants.len() == 1 {
+        return token.to_owned();
+    }
+    let joined = variants
+        .into_iter()
+        .map(|variant| format!("{variant}{prefix}"))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    format!("({joined})")
+}
+
+/// FTS5 matches column names without regard to ASCII case. Return the name
+/// used in the CJK/Arabic index and the column set used in the primary index.
 ///
 /// Since V100 (#2013) each content column has a `_parts` twin that indexes
 /// the same text with `-` and `_` turned into spaces. A filter naming only the
 /// original column would miss the parts of a hyphenated word there, so
 /// `title:gateway` would not find a `my-payment-gateway` title that a bare
 /// `gateway` finds. Both `pages_fts` and `observations_fts` carry the twins.
-fn content_column_set(column: &str) -> Option<&'static str> {
-    match column {
-        "title" => Some("{title title_parts}"),
-        "body" => Some("{body body_parts}"),
-        _ => None,
+fn content_column(column: &str) -> Option<(&'static str, &'static str)> {
+    if column.eq_ignore_ascii_case("title") {
+        Some(("title", "{title title_parts}"))
+    } else if column.eq_ignore_ascii_case("body") {
+        Some(("body", "{body body_parts}"))
+    } else {
+        None
     }
 }
 
 fn has_unknown_bare_column(token: &str) -> bool {
-    token.contains(':')
-        && !token.contains('"')
-        && !token.starts_with("title:")
-        && !token.starts_with("body:")
+    !token.contains('"')
+        && token
+            .split_once(':')
+            .is_some_and(|(column, _)| content_column(column).is_none())
 }
 
 fn should_quote_fts5_token(token: &str) -> bool {
@@ -855,11 +1110,84 @@ fn should_quote_fts5_token(token: &str) -> bool {
     core.chars().any(|c| c.is_ascii_punctuation() && c != ':')
 }
 
+/// Whether a quote-free term must be quoted as one phrase. A `:` counts too:
+/// left bare FTS5 reads the text after it as a column name and rejects it.
+fn needs_phrase_quoting(term: &str) -> bool {
+    let core = term.strip_suffix('*').unwrap_or(term);
+    core.chars().any(|c| c.is_ascii_punctuation())
+}
+
+/// Quote `token` as one FTS5 phrase, doubling literal `"`.
+fn quote_fts5_phrase(token: &str) -> String {
+    format!("\"{}\"", token.replace('"', "\"\""))
+}
+
+/// The phrase a NEAR operand is quoted with. `-` and `_` stay inside indexed
+/// content tokens, so their split form also reaches the `*_parts` twin.
+fn near_operand_phrase(token: &str) -> String {
+    let split = token.contains(['-', '_']).then(|| punctuation_split(token));
+    let body = split.as_deref().filter(|s| !s.is_empty()).unwrap_or(token);
+    quote_fts5_phrase(body)
+}
+
+/// Peel the group tail: closing parens, and — with `peel_distance` — a trailing
+/// `, K`. A comma not followed by digits stays in the operand, and parens are
+/// peeled only while the operand's own stay balanced (`foo()` plus the group's `)`).
+fn split_near_tail(rest: &str, peel_distance: bool) -> (&str, &str) {
+    let mut end = rest.len();
+    if rest.ends_with(')') {
+        let opens = rest.matches('(').count();
+        let mut closes = rest.matches(')').count();
+        while end > 0 && rest.as_bytes()[end - 1] == b')' {
+            // Stop once the operand's own `(` outnumbers the remaining closers,
+            // so the group's `)` is peeled but the operand's own parens are not.
+            if opens > closes - 1 {
+                break;
+            }
+            closes -= 1;
+            end -= 1;
+        }
+    }
+    let (before_paren, tail) = rest.split_at(end);
+    if peel_distance
+        && let Some((head, dist)) = before_paren.rsplit_once(',')
+        && dist.trim().bytes().all(|b| b.is_ascii_digit())
+    {
+        return (head, &rest[head.len()..]);
+    }
+    (before_paren, tail)
+}
+
+/// Split a trailing `*` prefix operator off a token; a bare `*` stays intact.
+fn split_prefix_operator(token: &str) -> (&str, &str) {
+    match token.strip_suffix('*') {
+        Some(core) if core.chars().any(char::is_alphanumeric) => (core, "*"),
+        _ => (token, ""),
+    }
+}
+
+/// `token` with every ASCII punctuation character replaced by a space,
+/// whitespace-collapsed. Empty when the token is punctuation only.
+fn punctuation_split(token: &str) -> String {
+    token
+        .chars()
+        .map(|c| if c.is_ascii_punctuation() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
 fn quote_fts5_token(token: &str) -> String {
+    quote_fts5_token_with_options(token, false)
+}
+
+fn quote_fts5_token_with_options(token: &str, turkish_fold: bool) -> String {
     // FTS5 escapes `"` by doubling it. A token carrying a literal quote is an
     // explicit-phrase fragment — keep the simple escaped form (don't expand it).
     if token.contains('"') {
-        return format!("\"{}\"", token.replace('"', "\"\""));
+        return quote_fts5_phrase(token);
     }
     // Otherwise emit BOTH the whole token and a punctuation-stripped sub-token
     // phrase, OR'd, because the content tokenizer and the path index disagree
@@ -887,19 +1215,48 @@ fn quote_fts5_token(token: &str) -> String {
     // only a separator, so it moves outside each closing quote instead:
     // `ai-mem*` becomes `("ai-mem"* OR "ai mem"*)`, which FTS5 reads as a
     // prefix match on the phrase's last token.
-    let (token, prefix) = match token.strip_suffix('*') {
-        Some(core) if core.chars().any(char::is_alphanumeric) => (core, "*"),
-        _ => (token, ""),
-    };
-    let split = token
-        .chars()
-        .map(|c| if c.is_ascii_punctuation() { ' ' } else { c })
-        .collect::<String>();
-    let split = split.split_whitespace().collect::<Vec<_>>().join(" ");
-    if split.is_empty() || split == token {
-        format!("\"{token}\"{prefix}")
+    let (token, prefix) = split_prefix_operator(token);
+    let split = punctuation_split(token);
+    let mut candidates = vec![token.to_owned()];
+    if !split.is_empty() && split != token {
+        candidates.push(split.clone());
+    }
+    if turkish_fold || token.contains('ı') {
+        let base = if split.is_empty() { token } else { &split };
+        let all_i = base.replace('ı', "i");
+        if !candidates.contains(&all_i) {
+            candidates.push(all_i);
+        }
+        if turkish_fold {
+            // Prefer per-word Turkish suffix-aware folding (e.g. `tarim politikasi` ->
+            // `tarım politikası`) before brute-force all-dotless (`tarım polıtıkası`).
+            let smart_phrase = base
+                .split_whitespace()
+                .map(|word| {
+                    let variants = turkish_dotless_i_variants(word, true);
+                    variants.last().cloned().unwrap_or_else(|| word.to_owned())
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !smart_phrase.is_empty() && !candidates.contains(&smart_phrase) {
+                candidates.push(smart_phrase);
+            }
+            let all_dotless = base.replace(['i', 'I'], "ı");
+            if !candidates.contains(&all_dotless) {
+                candidates.push(all_dotless);
+            }
+        }
+    }
+    if candidates.len() == 1 {
+        format!("\"{}\"{prefix}", candidates[0])
     } else {
-        format!("(\"{token}\"{prefix} OR \"{split}\"{prefix})")
+        let joined = candidates
+            .into_iter()
+            .take(4)
+            .map(|phrase| format!("\"{phrase}\"{prefix}"))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        format!("({joined})")
     }
 }
 
@@ -913,6 +1270,10 @@ mod tests {
     /// behaviour exactly).
     fn prepare_fts5_query(raw: &str) -> String {
         super::prepare_fts5_query(raw, &FtsStopwords::default())
+    }
+
+    fn prepare_cjk_fts5_query(raw: &str) -> Option<String> {
+        super::prepare_cjk_fts5_query(raw, &FtsStopwords::default())
     }
 
     /// `NOT(beta)` is valid FTS5, so it has to exclude like `NOT (beta)` does.
@@ -939,8 +1300,32 @@ mod tests {
             ("\"alpha\" NOT(beta)", vec![2]),
             ("alpha AND(beta)", vec![1]),
             ("alpha OR(beta)", vec![1, 2, 3]),
+            ("alpha NOT ( gamma OR beta )", vec![2]),
+            ("alpha NOT ( gamma OR beta)", vec![2]),
+            ("alpha NOT (gamma OR beta )", vec![2]),
+            ("alpha AND (( body:gamma OR body:beta ))", vec![1]),
         ] {
             assert_eq!(hits(raw), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn boolean_operators_can_touch_quoted_phrases() {
+        for (raw, spaced) in [
+            (r#"alpha NOT"beta""#, r#"alpha NOT "beta""#),
+            (r#""alpha"NOT beta"#, r#""alpha" NOT beta"#),
+            (r#""alpha"AND"beta gamma""#, r#""alpha" AND "beta gamma""#),
+            (r#"alpha OR"be"*"#, r#"alpha OR "be"*"#),
+            (r#"body:"alpha"NOT beta"#, r#"body:"alpha" NOT beta"#),
+        ] {
+            assert_eq!(prepare_fts5_query(raw), prepare_fts5_query(spaced), "{raw}");
+        }
+        for raw in [
+            r#""alpha NOT beta""#,
+            r#""alpha ""NOT"" beta""#,
+            r#"KNOT"x""#,
+        ] {
+            assert_eq!(space_operators(raw), raw);
         }
     }
 
@@ -1041,13 +1426,100 @@ mod tests {
             prepare_fts5_query("title : alpha OR body : NEAR(alpha beta, 0)"),
             "{title title_parts}:alpha OR {body body_parts}:NEAR(alpha beta, 0)"
         );
-        assert!(super::prepare_near_query("BODY:NEAR(alpha beta)").is_none());
+        assert_eq!(
+            prepare_fts5_query("BODY:NEAR(alpha beta)"),
+            "{body body_parts}:NEAR(alpha beta)"
+        );
+        assert!(super::prepare_near_query("SUBTITLE:NEAR(alpha beta)").is_none());
         assert_eq!(
             prepare_fts5_query("title:\"a NEAR(b)\""),
             "{title title_parts}:\"a NEAR(b)\""
         );
         assert_eq!(prepare_cjk_fts5_query("NEAR(大阪"), Some("\"大阪\"".into()));
         assert_parses(&prepare_fts5_query("NEAR(大阪"));
+    }
+
+    /// Regression: a bare NEAR operand with literal punctuation made FTS5
+    /// reject the group, collapsing it to a bag-of-words OR-join.
+    #[test]
+    fn near_group_with_literal_punctuation_term_keeps_the_near_constraint() {
+        for (raw, expected) in [
+            ("NEAR(current.md beta)", r#"NEAR("current.md" beta)"#),
+            // `-`/`_` stay in indexed tokens; the split form reaches the `*_parts` twin.
+            ("NEAR(ui-refresh scroll)", r#"NEAR("ui refresh" scroll)"#),
+            ("NEAR(ui_refresh scroll)", r#"NEAR("ui refresh" scroll)"#),
+            ("NEAR(a/b c)", r#"NEAR("a/b" c)"#),
+            ("NEAR(alpha:beta gamma)", r#"NEAR("alpha:beta" gamma)"#),
+            (
+                "NEAR(handoff.md deploy, 0)",
+                r#"NEAR("handoff.md" deploy, 0)"#,
+            ),
+            // A glued distance (`b,2)`) stays outside the quotes.
+            ("NEAR(a b,2)", "NEAR(a b,2)"),
+            (
+                "NEAR(ui-refresh scroll,3)",
+                r#"NEAR("ui refresh" scroll,3)"#,
+            ),
+            (
+                "title:NEAR(current.md beta)",
+                r#"{title title_parts}:NEAR("current.md" beta)"#,
+            ),
+            // An operand's own parens are not the group's tail; they stay quoted.
+            ("NEAR(foo() bar)", r#"NEAR("foo()" bar)"#),
+            ("NEAR(foo())", r#"NEAR("foo()")"#),
+            // A `, K` that is not the group's distance stays inside the quotes.
+            ("NEAR(v1.2,3 beta)", r#"NEAR("v1.2,3" beta)"#),
+            // A `, K` wrong in one group must not force the others' genuine
+            // distances back inside the quotes: only the ambiguous group is retried.
+            (
+                "NEAR(a b,2) NEAR(v1.2,3 x)",
+                r#"NEAR(a b,2) NEAR("v1.2,3" x)"#,
+            ),
+            // Every group's `, K` misplaced: no single-group retry parses, so all stay quoted.
+            (
+                "NEAR(v1.2,3 x) NEAR(w4.5,6 y)",
+                r#"NEAR("v1.2,3" x) NEAR("w4.5,6" y)"#,
+            ),
+        ] {
+            let prepared = prepare_fts5_query(raw);
+            assert_eq!(prepared, expected, "{raw}");
+            assert_parses(&prepared);
+        }
+
+        // The production tokenizer keeps `-`/`_` in tokens and indexes the `*_parts`
+        // twins, so both spellings match and the proximity constraint holds — only
+        // rows holding both terms match, unlike the old OR-join.
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE fts USING fts5(title, body, title_parts, body_parts,
+                 tokenize=\"unicode61 remove_diacritics 2 tokenchars '_-'\");
+             INSERT INTO fts VALUES ('', 'current.md and beta together', '', 'current md and beta together');
+             INSERT INTO fts VALUES ('', 'current.md only', '', 'current md only');
+             INSERT INTO fts VALUES ('', 'beta only', '', 'beta only');
+             INSERT INTO fts VALUES ('', 'ui refresh scroll', '', 'ui refresh scroll');
+             INSERT INTO fts VALUES ('', 'ui-refresh scroll', '', 'ui refresh scroll');
+             INSERT INTO fts VALUES ('', 'scroll only', '', 'scroll only');",
+        )
+        .unwrap();
+        let mut stmt = conn
+            .prepare("SELECT rowid FROM fts WHERE fts MATCH ?1 ORDER BY rowid")
+            .unwrap();
+        let mut matches = |query: String| {
+            stmt.query_map([query], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<Vec<i64>, _>>()
+                .unwrap()
+        };
+        assert_eq!(
+            matches(prepare_fts5_query("NEAR(current.md beta)")),
+            [1],
+            "NEAR must keep the proximity constraint"
+        );
+        assert_eq!(
+            matches(prepare_fts5_query("NEAR(ui-refresh scroll)")),
+            [4, 5],
+            "NEAR must keep the proximity constraint and reach both spellings"
+        );
     }
 
     #[test]
@@ -1577,7 +2049,32 @@ mod tests {
     }
 
     #[test]
-    fn spaced_column_filter_matches_only_the_requested_column() {
+    fn column_names_ignore_ascii_case_in_both_search_indexes() {
+        for (raw, expected) in [
+            ("TITLE:Alpha", "title:Alpha"),
+            ("Body : alpha", "body:alpha"),
+            (r#"Title:"Alpha beta""#, r#"title:"Alpha beta""#),
+            ("TITLE:alpha NOT bOdY:beta", "title:alpha NOT body:beta"),
+            ("(Title : 東京)", "(title:東京)"),
+            ("BODY:أحمد", "body:أحمد"),
+        ] {
+            assert_eq!(
+                prepare_fts5_query(raw),
+                prepare_fts5_query(expected),
+                "{raw}"
+            );
+            assert_eq!(
+                prepare_cjk_fts5_query(raw),
+                prepare_cjk_fts5_query(expected),
+                "{raw}"
+            );
+        }
+        assert_eq!(prepare_fts5_query(r#""TITLE:Alpha""#), r#""TITLE:Alpha""#);
+        assert_eq!(prepare_fts5_query("SUBTITLE:x"), r#""SUBTITLE" OR "x""#);
+    }
+
+    #[test]
+    fn column_filter_matches_only_the_requested_column() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE VIRTUAL TABLE fts USING fts5(title, body, title_parts, body_parts);
@@ -1586,11 +2083,13 @@ mod tests {
              INSERT INTO fts VALUES ('title', '', 'title', '');",
         )
         .unwrap();
-        for expression in [
-            "title: alpha",
-            "title :alpha",
-            "title : alpha",
-            "body: alpha",
+        for (expression, expected) in [
+            ("title: alpha", 1),
+            ("title :alpha", 1),
+            ("title : alpha", 1),
+            ("body: alpha", 2),
+            ("TITLE:alpha", 1),
+            ("Body : alpha", 2),
         ] {
             let query = prepare_fts5_query(expression);
             let mut stmt = conn
@@ -1601,11 +2100,6 @@ mod tests {
                 .unwrap()
                 .collect::<Result<_, _>>()
                 .unwrap();
-            let expected = if expression.starts_with("title") {
-                1
-            } else {
-                2
-            };
             assert_eq!(matches, [expected], "{expression}");
         }
     }
@@ -1856,5 +2350,134 @@ mod tests {
         // "e" (no accent) is a different token entirely and is not filtered
         // by an "é" entry — diacritics are never stripped, only case is folded.
         assert_eq!(super::prepare_fts5_query("e teste", &pt), "e OR teste");
+    }
+
+    #[test]
+    fn turkish_dotted_capital_i_stopwords_match_lowercase() {
+        let tr = FtsStopwords::new(["için", "ile", "ise"]);
+        assert_eq!(
+            super::prepare_fts5_query("İçin İle İse arama", &tr),
+            "arama"
+        );
+        let fallback = super::prepare_fts5_query("İçin (arama", &tr);
+        assert_parses(&fallback);
+        assert_eq!(fallback, "\"arama\"");
+    }
+
+    #[test]
+    fn turkish_dotless_i_in_query_always_expands_without_affecting_ascii() {
+        let default = FtsStopwords::default();
+        assert_eq!(
+            super::prepare_fts5_query("tarım", &default),
+            "(tarım OR tarim)"
+        );
+        assert_eq!(
+            super::prepare_fts5_query("tarı*", &default),
+            "(tarı* OR tari*)"
+        );
+        assert_eq!(
+            super::prepare_fts5_query("title:tarım", &default),
+            "{title title_parts}:(tarım OR tarim)"
+        );
+        assert_eq!(super::prepare_fts5_query("tarim", &default), "tarim");
+        assert_eq!(
+            super::prepare_fts5_query("pick: handoff ai-memory", &default),
+            "\"pick\" OR handoff OR (\"ai-memory\" OR \"ai memory\")"
+        );
+        for raw in ["tarım", "tarı*", "title:tarım", "tarım-politikası"] {
+            assert_parses(&super::prepare_fts5_query(raw, &default));
+        }
+    }
+
+    #[test]
+    fn turkish_fold_matches_all_dotless_i_combinations_in_real_fts5() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE docs (
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                title_parts TEXT GENERATED ALWAYS AS (replace(replace(title, '-', ' '), '_', ' ')) VIRTUAL,
+                body_parts  TEXT GENERATED ALWAYS AS (replace(replace(body, '-', ' '), '_', ' ')) VIRTUAL
+             );
+             CREATE VIRTUAL TABLE docs_fts USING fts5(
+                title, body, title_parts, body_parts,
+                content='docs', content_rowid='rowid',
+                tokenize=\"unicode61 remove_diacritics 2 tokenchars '_-'\"
+             );
+             CREATE TRIGGER docs_ai AFTER INSERT ON docs BEGIN
+                INSERT INTO docs_fts(rowid, title, body, title_parts, body_parts)
+                VALUES (new.rowid, new.title, new.body, new.title_parts, new.body_parts);
+             END;",
+        )
+        .unwrap();
+
+        let corpus = [
+            "tarım",
+            "TARIM",
+            "Çalışma",
+            "Işık",
+            "ışık",
+            "kitaplık",
+            "kırmızı",
+            "bilgisayarcı",
+            "İstanbul",
+            "Öğrenci",
+            "Şirket",
+            "Ağaç",
+            "tarım-politikası",
+        ];
+        for (idx, word) in corpus.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO docs(rowid, title, body) VALUES (?1, ?2, ?2)",
+                rusqlite::params![(idx + 1) as i64, word],
+            )
+            .unwrap();
+        }
+
+        let tr_fold = FtsStopwords::none().with_turkish_fold(true);
+        for (query, expected_word) in [
+            ("tarim", "tarım"),
+            ("calisma", "Çalışma"),
+            ("isik", "Işık"),
+            ("isik", "ışık"),
+            ("kitaplik", "kitaplık"),
+            ("kirmizi", "kırmızı"),
+            ("bilgisayarci", "bilgisayarcı"),
+            ("istanbul", "İstanbul"),
+            ("ogrenci", "Öğrenci"),
+            ("sirket", "Şirket"),
+            ("agac", "Ağaç"),
+            ("tarim-politikasi", "tarım-politikası"),
+            ("tarım", "TARIM"),
+            ("Işık", "ışık"),
+            ("ışık", "Işık"),
+            ("Çalışma", "Çalışma"),
+        ] {
+            let prepared = super::prepare_fts5_query(query, &tr_fold);
+            assert_parses(&prepared);
+            let mut stmt = conn
+                .prepare("SELECT docs.title FROM docs_fts JOIN docs ON docs.rowid = docs_fts.rowid WHERE docs_fts MATCH ?1")
+                .unwrap();
+            let hits: Vec<String> = stmt
+                .query_map([&prepared], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert!(
+                hits.iter().any(|h| h == expected_word),
+                "query={query:?} -> prepared={prepared:?} missed {expected_word:?}, got {hits:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn turkish_fold_is_bounded_on_long_ascii_words() {
+        let tr_fold = FtsStopwords::none().with_turkish_fold(true);
+        let prepared = super::prepare_fts5_query("indivisibility", &tr_fold);
+        assert_parses(&prepared);
+        assert!(
+            prepared.split(" OR ").count() <= 4,
+            "too many variants: {prepared}"
+        );
     }
 }

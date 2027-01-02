@@ -125,7 +125,12 @@ async fn documentation_changelog_separates_unreleased_tagged_and_archived_entrie
             .starts_with("## [3.2.2]")
     );
     assert!(!value["markdown"].as_str().unwrap().contains("## [3.2.1]"));
+    let release_url = "https://github.com/akitaonrails/ai-memory/releases/tag/v3.2.2";
+    let (_, _, selected_raw) = get(&web, "/docs/changelog.md?release=3.2.2").await;
+    assert_eq!(value["markdown"], selected_raw);
+    assert!(selected_raw.contains(&format!("\n[3.2.2]: {release_url}\n")));
     let (_, _, html) = get(&web, "/docs/changelog?release=3.2.2").await;
+    assert!(html.contains(&format!("href=\"{release_url}\">3.2.2</a>")));
     assert!(html.contains("docs/changelog.md?release=3.2.2"));
     assert!(
         html.contains("docs/changelog?release=3.2.2#"),
@@ -248,7 +253,7 @@ async fn documentation_translated_links_resolve_like_the_english_guides() {
 #[tokio::test]
 async fn installation_guide_links_reach_their_rendered_headings() {
     let (_tmp, web, _) = setup();
-    for language in ["en", "pt-BR", "es-AR", "zh-CN"] {
+    for language in ["en", "pt-BR", "es-AR", "zh-CN", "tr"] {
         let (status, html) = get_in(&web, "/docs/install", language).await;
         assert_eq!(status, StatusCode::OK, "{language}");
         assert!(html.contains(r#"id="nix-nixos""#), "{language}");

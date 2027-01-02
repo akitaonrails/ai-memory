@@ -49,7 +49,9 @@ mod slow {
 
     impl Install {
         fn new() -> Self {
-            let tmp = tempfile::tempdir().unwrap();
+            // Outside any checkout: inside one, wiring Swival writes its
+            // project `.swival/mcp.json` at that checkout's root.
+            let tmp = ai_memory_test_support::tempdir_outside_any_checkout();
             let root = tmp.path().to_path_buf();
             let home = root.join("home");
             let repo = home.join("work").join("repo");

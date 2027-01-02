@@ -1025,14 +1025,21 @@ Entradas bem-sucedidas são removidas, enquanto entradas com falha permanecem co
 e limitado. Cada requisição do diário e toda a passagem do diário possuem orçamentos
 de tempo. Uma passagem de spool que descarte algo é relatada como incompleta e mantém todas
 as entradas do diário; entradas correlacionadas são colocadas em quarentena antes dessa passagem e só
-podem ser excluídas após uma passagem limpa posterior e reprodução exata da transcrição. Se o
-servidor ainda estiver inacessível, o `recover` sai com sucesso
+podem ser excluídas após uma passagem limpa posterior e reprodução exata da transcrição. Por padrão,
+se o servidor ainda estiver inacessível, o `recover` sai com sucesso
 e imprime as contagens restantes do spool/diário e orientações de inicialização.
 Quando o servidor está acessível mas o diário está ilegível, o `recover` ainda drena o
 spool de hooks, preserva o diário para reparo, relata seu erro junto às contagens do
 spool e encerra com código de saída 1.
 
-Para restaurar o comportamento estrito (falhar com o diagnóstico habitual de "não foi possível alcançar …"
+Antes de descartar uma máquina efêmera, execute `ai-memory recover --strict`.
+O comando retorna 1 se o servidor estiver inacessível, a drenagem do spool
+ficar incompleta, alguma sessão falhar, o diário estiver ilegível ou ainda
+houver entradas no diário. A opção só altera o código de saída. Com `--json`,
+o relatório continua igual.
+
+Para exigir que o servidor esteja acessível ao executar `ai-memory run`
+(falhar com o diagnóstico habitual de "não foi possível alcançar …"
 e nunca iniciar o agente), passe `--require-server`, defina
 `run.require_server = true` no `config.toml`, ou exporte
 `AI_MEMORY_RUN_REQUIRE_SERVER=true`.

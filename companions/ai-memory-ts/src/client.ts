@@ -23,6 +23,7 @@ import {
   handoffMetadata,
   list,
   message,
+  messageSummary,
   nullableStr,
   num,
   observationHit,
@@ -41,7 +42,7 @@ import {
 } from "./decode.js";
 import { ArgumentError, ProtocolError, ScopeError } from "./errors.js";
 import { validateScope, validateScopes, type Scope } from "./scope.js";
-import { Transport, type CallOptions, type ConnectionOptions } from "./transport.js";
+import { Transport, validateCallOptions, type CallOptions, type ConnectionOptions } from "./transport.js";
 import type {
   AcceptHandoffArgs,
   AcceptHandoffResult,
@@ -65,6 +66,7 @@ import type {
   ListHandoffsArgs,
   ListHandoffsResult,
   ListMessagesArgs,
+  ListMessageSummariesResult,
   ListMessagesResult,
   MessageReceipt,
   MessageReceiptArgs,
@@ -207,6 +209,10 @@ function metadataFromFrontmatter(frontmatter: Raw, change: PageChange): PageMeta
         checkOmission("relations", targets);
       }
     }
+    // A write accepts only the known relation names; an extra one would be lost.
+    for (const [name, targets] of Object.entries(relations)) {
+      if (!(RELATIONS as readonly string[]).includes(name)) checkOmission("relations", targets);
+    }
     if (Object.keys(kept).length > 0) meta.relations = kept;
   } else {
     checkOmission("relations", relations);
@@ -219,7 +225,11 @@ function metadataFromFrontmatter(frontmatter: Raw, change: PageChange): PageMeta
         item !== null &&
         typeof item === "object" &&
         typeof (item as Raw)["path"] === "string" &&
-        typeof (item as Raw)["commit"] === "string",
+        typeof (item as Raw)["commit"] === "string" &&
+        // A write takes only path and commit; any other key would be lost.
+        Object.entries(item as Raw).every(
+          ([key, value]) => key === "path" || key === "commit" || value === undefined || value === null,
+        ),
     )
   ) {
     meta.sourceFiles = (sourceFiles as Raw[]).map((item) => ({
@@ -292,6 +302,12 @@ export class PagesNamespace {
       if (typeof item.body !== "string") {
         throw new ArgumentError(`${itemWhere}: body must be a string`);
       }
+      // A reused single-page object can satisfy BatchWritePage with extra
+      // fields. Omitting those fields on a whole-page write clears them.
+      const metadata: PageMetadata = item;
+      if (metadata.appliesTo !== undefined || metadata.enforcedBy !== undefined) {
+        throw new ArgumentError(`${itemWhere}: use pages.write for appliesTo or enforcedBy`);
+      }
       if ((item.expectedPageId === undefined) === (item.createOnly !== true)) {
         throw new ArgumentError(`${itemWhere}: pass exactly one of expectedPageId or createOnly`);
       }
@@ -355,6 +371,9 @@ export class PagesNamespace {
     const scope = this.#core.scope(a.scope, where);
     requireText(a.path, "path", where);
     if (typeof a.body !== "string") throw new ArgumentError(`${where}: body must be a string`);
+    if (a.createOnly !== undefined && typeof a.createOnly !== "boolean") {
+      throw new ArgumentError(`${where}: createOnly must be a boolean`);
+    }
     if (a.expectedPageId !== undefined && a.createOnly === true) {
       throw new ArgumentError(`${where}: expectedPageId and createOnly cannot be combined`);
     }
@@ -577,7 +596,10 @@ export class PagesNamespace {
    *
    * If the first body is truncated and fits within 64,000 characters, read
    * it once more with that cap. A body that still cannot be read in full
-   * causes {@link ProtocolError} before `change` is called.
+   * causes {@link ProtocolError} before `change` is called. The same applies
+   * when the page has scalar or list frontmatter instead of a YAML mapping,
+   * or carries `consolidated_by: "agent"` (an agent-curated session summary
+   * whose marker `pages.write` cannot preserve; use `pages.patch` instead).
    *
    * Calls `memory_read_page`, then `memory_write_page`.
    */
@@ -604,6 +626,25 @@ export class PagesNamespace {
           "pages.update requires a complete page body. memory_read_page can return at most 64,000 characters.",
         );
       }
+    }
+    // read exposes an empty mapping for both missing and non-mapping YAML.
+    // Writing the latter back would discard the entire frontmatter block.
+    const frontmatter = current.raw["frontmatter"];
+    if (
+      frontmatter !== undefined &&
+      frontmatter !== null &&
+      (typeof frontmatter !== "object" || Array.isArray(frontmatter))
+    ) {
+      throw new ProtocolError("pages.update cannot preserve scalar or list frontmatter. Use a YAML mapping.");
+    }
+    // An agent-curated session summary carries `consolidated_by: "agent"`,
+    // which keeps automatic SessionEnd consolidation from overwriting it.
+    // `pages.write` cannot preserve that marker, so refuse before calling
+    // `change` and point the caller to `pages.patch`.
+    if (current.frontmatter["consolidated_by"] === "agent") {
+      throw new ProtocolError(
+        "pages.update cannot preserve consolidated_by: agent on an agent-curated session summary. Use pages.patch instead.",
+      );
     }
     const delta = await change(current);
     if (delta === null || typeof delta !== "object" || Array.isArray(delta)) {
@@ -710,6 +751,9 @@ export class HandoffsNamespace {
   ): Promise<Raw> {
     const a = argsObject(args, where);
     const scope = this.#core.scope(a.scope, where);
+    if ("allOwners" in a && a.allOwners === true && a.anyOwner !== true) {
+      throw new ArgumentError(`${where}: use anyOwner to list every operator's handoffs`);
+    }
     const decoded = await this.#core.invoke(
       "memory_handoff_list",
       wire({
@@ -861,7 +905,32 @@ export class MessagesNamespace {
 
   /** List pending messages in the inbox (default) or outbox. Calls `memory_message_list`. */
   async list(args?: ListMessagesArgs, options?: CallOptions): Promise<ListMessagesResult> {
-    const where = "messages.list";
+    const o = await this.#list(args, options, "messages.list", true);
+    return { messages: requiredList(o, "messages", "memory_message_list", message), raw: o };
+  }
+
+  /**
+   * List the same messages as {@link MessagesNamespace.list} without their
+   * bodies and evidence, with their lengths instead, so polling an inbox does
+   * not pull every body. Calls `memory_message_list` with `include_body=false`.
+   */
+  async listSummaries(
+    args?: ListMessagesArgs,
+    options?: CallOptions,
+  ): Promise<ListMessageSummariesResult> {
+    const o = await this.#list(args, options, "messages.listSummaries", false);
+    return {
+      messages: requiredList(o, "messages", "memory_message_list", messageSummary),
+      raw: o,
+    };
+  }
+
+  async #list(
+    args: ListMessagesArgs | undefined,
+    options: CallOptions | undefined,
+    where: string,
+    includeBody: boolean,
+  ): Promise<Raw> {
     const a = argsObject(args, where);
     const scope = this.#core.scope(a.scope, where);
     if (a.box !== undefined && a.box !== "inbox" && a.box !== "outbox") {
@@ -891,12 +960,12 @@ export class MessagesNamespace {
         agent: a.agent,
         session_id: a.sessionId,
         environment: a.environment,
+        include_body: includeBody ? undefined : false,
       }),
       false,
       options,
     );
-    const o = record(decoded, "memory_message_list");
-    return { messages: requiredList(o, "messages", "memory_message_list", message), raw: o };
+    return record(decoded, "memory_message_list");
   }
 
   /**
@@ -1053,6 +1122,8 @@ export class AiMemoryClient {
    */
   async capabilities(options: CapabilitiesOptions = {}): Promise<ServerCapabilities> {
     const { refresh, ...callOptions } = options;
+    // A rejected refresh must not make other callers repeat the handshake.
+    validateCallOptions(callOptions);
     if (refresh === true) {
       this.#core.forgetToolIndex();
       this.#capabilityCache = {};

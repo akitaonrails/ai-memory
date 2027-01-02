@@ -59,6 +59,10 @@ pub struct WorkstreamState {
     pub trusted_proxy_identity: bool,
     #[cfg(test)]
     finish_barrier: Option<std::sync::Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
+    /// Holds a finish after its segment is on disk and before the database
+    /// write, where a purge can still commit.
+    #[cfg(test)]
+    segment_barrier: Option<std::sync::Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
 }
 
 pub(crate) async fn managed_run_owner_stamp(
@@ -1565,7 +1569,21 @@ async fn finish_run_inner(
             &mut request,
         );
     }
-    let segment_path = if status.state == "finished" {
+    // The session was purged: neither the raw segment nor the database may
+    // take its transcript again. The run itself still finishes, so the
+    // launcher does not retry for ever.
+    let purged = match state
+        .reader
+        .native_session_purged(status.workstream_id, native_session_id)
+        .await
+    {
+        Ok(purged) => purged,
+        Err(failure) => return error(StatusCode::INTERNAL_SERVER_ERROR, failure.to_string()),
+    };
+    if purged {
+        request.events.clear();
+    }
+    let segment_path = if purged || status.state == "finished" {
         None
     } else {
         match write_segment(
@@ -1581,6 +1599,11 @@ async fn finish_run_inner(
             }
         }
     };
+    #[cfg(test)]
+    if let Some(barrier) = &state.segment_barrier {
+        barrier.0.notify_one();
+        barrier.1.notified().await;
+    }
     let input = FinishWorkstreamRun {
         sanitizer: state.sanitizer.clone(),
         run_id,
@@ -1588,7 +1611,7 @@ async fn finish_run_inner(
         source_cursor: request.source_cursor,
         events: request.events,
         complete: request.complete,
-        segment_path,
+        segment_path: segment_path.clone(),
         exit_code: request.exit_code,
     };
     let result = if recover_expired {
@@ -1600,11 +1623,23 @@ async fn finish_run_inner(
         state.writer.finish_workstream_run(authority, input).await
     };
     match result {
-        Ok(result) => Json(FinishManagedRunResponse {
-            imported_events: result.imported_events,
-            latest_sequence: result.latest_sequence,
-        })
-        .into_response(),
+        Ok(result) => {
+            // The purge committed after the check above and may have listed
+            // the segments before this one was written.
+            if result.session_purged
+                && let Some(path) = segment_path
+                && let Err(failure) = std::fs::remove_file(state.data_dir.join("raw").join(path))
+                && failure.kind() != std::io::ErrorKind::NotFound
+            {
+                warn!(error = %failure, run = %run_id, "segment of a purged session was not removed");
+                return error(StatusCode::INTERNAL_SERVER_ERROR, failure.to_string());
+            }
+            Json(FinishManagedRunResponse {
+                imported_events: result.imported_events,
+                latest_sequence: result.latest_sequence,
+            })
+            .into_response()
+        }
         Err(failure) => store_error_response(failure),
     }
 }
@@ -1895,6 +1930,7 @@ mod tests {
             home_dir: None,
             trusted_proxy_identity: false,
             finish_barrier: None,
+            segment_barrier: None,
         }
     }
 
@@ -2493,6 +2529,181 @@ mod tests {
                 .as_deref(),
             Some("acme-api")
         );
+    }
+
+    /// A run that resumes a purged session still finishes, but leaves no text
+    /// of it, in the database or in a raw segment (#3279).
+    #[tokio::test]
+    async fn a_purged_session_writes_no_segment_when_a_run_syncs_it_again() {
+        let temp = TempDir::new().unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        let state = test_state(&store, temp.path());
+        let (workspace_id, project_id) = seed_scope(&store).await;
+        let session_id = ai_memory_core::SessionId::from_native("native-1");
+        store
+            .writer
+            .begin_session(ai_memory_core::NewSession {
+                occurred_at: None,
+                id: session_id,
+                workspace_id,
+                project_id,
+                agent_kind: AgentKind::Codex,
+                cwd: None,
+                actor_user: None,
+                origin: None,
+                lineage: None,
+            })
+            .await
+            .unwrap();
+        let sync = async |native: &str| {
+            let run = store
+                .writer
+                .prepare_workstream_run(prepare_input(
+                    workspace_id,
+                    project_id,
+                    AgentKind::Codex,
+                    "launcher",
+                ))
+                .await
+                .unwrap();
+            let response = finish_run(
+                State(state.clone()),
+                None,
+                None,
+                None,
+                None,
+                AxumPath(run.run_id.to_string()),
+                Json(FinishManagedRunRequest {
+                    native_session_id: Some(native.into()),
+                    source_cursor: None,
+                    events: vec![NewWorkstreamEvent {
+                        event_id: format!("event-{}", run.run_id),
+                        agent: AgentKind::Codex,
+                        native_session_id: native.into(),
+                        source_record_id: None,
+                        kind: WorkstreamEventKind::Message,
+                        role: None,
+                        content: "zebracorn".into(),
+                        occurred_at: None,
+                        metadata: serde_json::json!({}),
+                    }],
+                    complete: true,
+                    checkpoint: Default::default(),
+                    exit_code: Some(0),
+                    losses: Vec::new(),
+                }),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            temp.path()
+                .join("raw/workstreams")
+                .join(run.workstream_id.to_string())
+                .join("segments")
+        };
+        let segments = sync("native-1").await;
+        let count = || std::fs::read_dir(&segments).unwrap().count();
+        assert_eq!(count(), 1);
+        let purged = state
+            .wiki
+            .purge_session(
+                workspace_id,
+                project_id,
+                session_id,
+                None,
+                ai_memory_store::Compaction::Skip,
+            )
+            .await
+            .unwrap();
+        assert_eq!(purged.segments_deleted, 1);
+        assert_eq!(purged.segments_failed, Vec::<String>::new());
+        assert_eq!(count(), 0);
+
+        sync("native-1").await;
+        assert_eq!(count(), 0, "a later sync must not write the transcript");
+        sync("native-2").await;
+        assert_eq!(count(), 1, "another session of the workstream still syncs");
+    }
+
+    /// A purge that commits after the segment is on disk and before the
+    /// database write has already listed the segments, so the finish has to
+    /// remove its own.
+    #[tokio::test]
+    async fn a_purge_during_the_upload_leaves_no_segment() {
+        let temp = TempDir::new().unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        let mut state = test_state(&store, temp.path());
+        let (workspace_id, project_id) = seed_scope(&store).await;
+        let session_id = ai_memory_core::SessionId::from_native("native-1");
+        store
+            .writer
+            .begin_session(ai_memory_core::NewSession {
+                occurred_at: None,
+                id: session_id,
+                workspace_id,
+                project_id,
+                agent_kind: AgentKind::Codex,
+                cwd: None,
+                actor_user: None,
+                origin: None,
+                lineage: None,
+            })
+            .await
+            .unwrap();
+        let run = store
+            .writer
+            .prepare_workstream_run(prepare_input(
+                workspace_id,
+                project_id,
+                AgentKind::Codex,
+                "launcher",
+            ))
+            .await
+            .unwrap();
+        let barrier = std::sync::Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+        state.segment_barrier = Some(barrier.clone());
+        let segments = temp
+            .path()
+            .join("raw/workstreams")
+            .join(run.workstream_id.to_string())
+            .join("segments");
+        let count = || std::fs::read_dir(&segments).unwrap().count();
+        let request = serde_json::from_value(serde_json::json!({
+            "native_session_id": "native-1", "checkpoint": {}, "complete": true,
+            "events": [{"event_id": "late", "agent": "codex", "native_session_id": "native-1",
+                "kind": "message", "content": "zebracorn", "metadata": {}}]
+        }))
+        .unwrap();
+        let (response, ()) = tokio::join!(
+            finish_run(
+                State(state),
+                None,
+                None,
+                None,
+                None,
+                AxumPath(run.run_id.to_string()),
+                Json(request)
+            ),
+            async {
+                barrier.0.notified().await;
+                assert_eq!(count(), 1, "control: the segment is on disk");
+                // The store purge alone: the file listing already happened.
+                store
+                    .writer
+                    .purge_session(
+                        workspace_id,
+                        project_id,
+                        session_id,
+                        None,
+                        ai_memory_store::Compaction::Skip,
+                        ai_memory_store::PurgeMode::Commit,
+                    )
+                    .await
+                    .unwrap();
+                barrier.1.notify_one();
+            }
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(count(), 0, "the finish removes the segment it wrote");
     }
 
     #[tokio::test]

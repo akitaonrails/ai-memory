@@ -50,3 +50,40 @@ pub fn record_success(conn: &Connection, job: MaintenanceJob) -> StoreResult<()>
     )?;
     Ok(())
 }
+
+/// Key of the row that says removed text still owes a reclaim. It shares the
+/// scheduler's table because it is the same kind of fact: maintenance state
+/// that must survive a restart. Its time is when the debt was last incurred.
+const REDACT_RECLAIM_PENDING: &str = "redact_reclaim_pending";
+
+/// Record that stored text was rewritten or deleted while its old bytes are
+/// still in free pages and FTS segments. Every redaction, purge, page delete
+/// and retention sweep calls it, in the transaction that removes the rows, so
+/// a crash cannot lose the debt.
+pub(crate) fn owe_redact_reclaim(conn: &Connection) -> StoreResult<()> {
+    conn.execute(
+        "INSERT INTO maintenance_scheduler_state (job, last_success_at) VALUES (?1, ?2) \
+         ON CONFLICT(job) DO UPDATE SET last_success_at = excluded.last_success_at",
+        params![REDACT_RECLAIM_PENDING, Timestamp::now().as_microsecond()],
+    )?;
+    Ok(())
+}
+
+/// Forget the debt, once an FTS rebuild, a `VACUUM` and a WAL checkpoint have
+/// all finished. Returns whether there was one.
+pub(crate) fn clear_redact_reclaim(conn: &Connection) -> StoreResult<bool> {
+    let cleared = conn.execute(
+        "DELETE FROM maintenance_scheduler_state WHERE job = ?1",
+        params![REDACT_RECLAIM_PENDING],
+    )?;
+    Ok(cleared > 0)
+}
+
+/// Whether removed text may still sit in the database file.
+pub(crate) fn redact_reclaim_pending(conn: &Connection) -> StoreResult<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM maintenance_scheduler_state WHERE job = ?1)",
+        params![REDACT_RECLAIM_PENDING],
+        |row| row.get(0),
+    )?)
+}

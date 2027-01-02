@@ -71,6 +71,9 @@ ai-memory removes those limits.
   default path uses **zero LLM calls**: capture, search, and handoffs all
   work with no API key.
 
+  If you add a provider later, [preview older summaries](docs/lifecycle-ops.md#consolidate-backfill)
+  and choose which sessions to send for consolidation.
+
 - **It ages memory without an LLM.** Memory decays on a schedule you can
   tune per tier, and memory you use decays *slower*: opening a page,
   searching it, or reaching it through a link counts as use. When episodic
@@ -441,6 +444,10 @@ mode before an event reaches the spool or network. Set
 compatibility path; the installer warns that path cannot enforce capture
 policy v1.
 
+If a worker kills background processes when hooks exit, set
+[`AI_MEMORY_HOOK_EPHEMERAL_DRAIN=1`](docs/install.md#cloud-threads-in-claude-projects)
+to give the native hook up to 750 ms to send queued events at turn and session end.
+
 The examples use `docker`; replace it with `podman` on a Podman host. The
 wrapper automatically uses Podman when Docker is not installed. Set
 `AI_MEMORY_DOCKER=podman` to force Podman when both engines are available.
@@ -480,10 +487,13 @@ ai-memory hooks + MCP if they are missing (so capture and recall work without
 a separate `install-hooks`/`install-mcp` step to forget), it wires the right
 project scope by construction, and it adds cross-harness *session* continuity on
 top of shared memory. Everything is idempotent and one-time per harness and
-config home. If the server is unreachable, `run` warns and launches anyway
-with local capture spooling; run `ai-memory recover` after the server returns
-(see [Degraded offline launches](docs/managed-workstreams.md#degraded-offline-launches)).
-Pass `--require-server` to fail closed instead.
+config home. A name-based launch can continue offline with local capture
+spooling. Run `ai-memory recover` after the server returns. A launch using an
+explicit project ID or a cached checkout binding requires a reachable server.
+Pass `--require-server` to require one for name-based launches too. See
+[Degraded offline launches](docs/managed-workstreams.md#degraded-offline-launches).
+Before discarding an ephemeral machine, run `ai-memory recover --strict` and
+require exit status 0.
 
 ```bash
 ai-memory run claude
@@ -689,7 +699,7 @@ Search modes, entities, feedback, briefings, and the web API are covered in [`do
 ### Interface language
 
 Use `ai-memory --language pt-BR status` or set `AI_MEMORY_LANGUAGE=pt-BR`
-for Brazilian Portuguese, `es-AR` for Argentine Spanish, and `zh-CN` for Simplified Chinese. The web interface follows the browser's language
+for Brazilian Portuguese, `es-AR` for Argentine Spanish, `zh-CN` for Simplified Chinese, and `tr` for Turkish. The web interface follows the browser's language
 and offers an independent language selector. See [interface languages](docs/localization.md)
 for configuration, translation boundaries and contributor instructions.
 
@@ -768,7 +778,8 @@ and optional post-fusion reranking via zero-API local cross-encoder
 (`reranker = "local"`, alias `"hs-rerank-1"`), `llm`, the native OpenAI
 Decisions Choice backend (`reranker = "decisions-choice"`, optionally through an
 explicit gateway), Google's Gemini Decisions API (`reranker = "gemini-decisions"`,
-direct `gemini-decision-1` or an explicit gateway), or any Cohere-style `/rerank`
+direct `gemini-decision-1`, another model via `gemini_decisions_model`, or an
+explicit gateway), or any Cohere-style `/rerank`
 endpoint (`reranker = "rerank-api"`). Configuration lives
 in [`docs/llm-providers.md`](docs/llm-providers.md).
 

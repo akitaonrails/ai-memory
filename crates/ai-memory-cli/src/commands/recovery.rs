@@ -46,7 +46,7 @@ use crate::cli::RecoverArgs;
 use crate::commands::hook_spool::{self, DrainLockWait, MaxAttempts, RestoreOutcome};
 use crate::commands::transcript_capture::TranscriptCapture;
 use crate::config::Config;
-use crate::http_client::{ServerEndpoint, ServerProbe, probe_server};
+use crate::http_client::{ServerEndpoint, ServerProbe, probe_server_quietly};
 
 /// Journal file name inside the data dir.
 const JOURNAL_FILE: &str = "recovery-journal.json";
@@ -503,6 +503,18 @@ struct RecoverReport {
 }
 
 impl RecoverReport {
+    fn exit_code(&self, strict: bool) -> i32 {
+        if !self.reachable {
+            return i32::from(strict);
+        }
+        i32::from(
+            self.spool_incomplete
+                || self.failures() > 0
+                || self.journal_error.is_some()
+                || (strict && self.journal_remaining > 0),
+        )
+    }
+
     fn failures(&self) -> usize {
         self.sessions
             .iter()
@@ -527,10 +539,7 @@ pub async fn run(config: &Config, args: RecoverArgs) -> Result<i32> {
     } else {
         print_report(i18n, &report);
     }
-    Ok(i32::from(
-        report.reachable
-            && (report.spool_incomplete || report.failures() > 0 || report.journal_error.is_some()),
-    ))
+    Ok(report.exit_code(args.strict))
 }
 
 async fn recover(config: &Config, budgets: &RecoverBudgets) -> Result<RecoverReport> {
@@ -549,7 +558,7 @@ async fn recover(config: &Config, budgets: &RecoverBudgets) -> Result<RecoverRep
         .count();
     let journal_finish_failed = journal.len() - journal_degraded;
 
-    if let ServerProbe::Unreachable(_) = probe_server(&endpoint).await {
+    if let ServerProbe::Unreachable(_) = probe_server_quietly(&endpoint).await {
         return Ok(RecoverReport {
             server: endpoint.url.clone(),
             reachable: false,
@@ -1682,6 +1691,7 @@ mod tests {
         assert!(!report.spool_incomplete);
         assert_eq!(hook_spool::spool_len(&spool), 0);
         assert!(report.journal_error.is_some());
+        assert_eq!(report.exit_code(true), 1);
         assert!(report.sessions.is_empty());
         assert_eq!(fs::read(&journal).unwrap(), malformed);
     }
@@ -1809,7 +1819,16 @@ mod tests {
         );
         assert_eq!(report.sessions[0].outcome, "recovered-via-spool");
         assert_eq!(report.journal_remaining, 0);
+        assert_eq!(report.exit_code(true), 0);
         assert!(load_journal(temp.path()).unwrap().is_empty());
+
+        // Another run can append an entry while this pass is draining.
+        let pending = RecoverReport {
+            journal_remaining: 1,
+            ..report
+        };
+        assert_eq!(pending.exit_code(false), 0);
+        assert_eq!(pending.exit_code(true), 1);
         server.abort();
     }
 
@@ -1943,6 +1962,7 @@ mod tests {
         assert_eq!(rerun.failures(), 0);
         assert_eq!(rerun.journal_remaining, 0);
         assert!(rerun.spool_incomplete);
+        assert_eq!(rerun.exit_code(true), 1);
         assert!(
             load_journal(temp.path()).unwrap().is_empty(),
             "the rerun must clear the journal"
@@ -2288,8 +2308,18 @@ mod tests {
             server_url: format!("http://{address}"),
             ..Config::default()
         };
-        let code = run(&config, RecoverArgs { json: false }).await.unwrap();
-        assert_eq!(code, 1);
+        for strict in [false, true] {
+            let code = run(
+                &config,
+                RecoverArgs {
+                    strict,
+                    json: false,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(code, 1);
+        }
         assert_eq!(load_journal(temp.path()).unwrap().len(), 1);
         server.abort();
     }

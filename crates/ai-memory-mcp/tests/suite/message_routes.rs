@@ -962,3 +962,73 @@ async fn send_scrubs_with_the_configured_sanitizer() {
         assert!(!text.contains(&token), "{text}");
     }
 }
+
+#[tokio::test]
+async fn listing_without_bodies_keeps_metadata_and_pop_returns_the_body() {
+    let f = fixture(false).await;
+    let mut first = send_body("open-a", "open-b");
+    first["body"] = json!("Olá 界 😀");
+    first["subject"] = json!("first");
+    first["evidence"] = json!("evidência");
+    let (status, sent) = f.post(Some(ROOT), "/messages/send", first).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    let (status, sent) = f
+        .post(Some(ROOT), "/messages/send", send_body("open-a", "open-b"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+
+    let get = |query: String| {
+        let app = f.app.clone();
+        async move {
+            let req = Request::builder()
+                .uri(format!("/messages?workspace=w&{query}"))
+                .header("authorization", format!("Bearer {ROOT}"))
+                .body(Body::empty())
+                .unwrap();
+            reply(app, req).await
+        }
+    };
+
+    for query in [
+        "project=open-b&box=inbox",
+        "project=open-a&box=outbox",
+        "project=open-b&box=inbox&claimable_only=true&agent=codex",
+        "project=open-b&box=inbox&limit=1",
+    ] {
+        let (status, full) = get(query.to_owned()).await;
+        assert_eq!(status, StatusCode::OK, "{full}");
+        assert!(!full["messages"].as_array().unwrap().is_empty(), "{full}");
+        let (_, explicit) = get(format!("{query}&include_body=true")).await;
+        assert_eq!(full, explicit);
+
+        let (status, summary) = get(format!("{query}&include_body=false")).await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        let mut expected = full.clone();
+        for m in expected["messages"].as_array_mut().unwrap() {
+            let obj = m.as_object_mut().unwrap();
+            let body = obj.remove("body").unwrap();
+            obj.insert(
+                "body_chars".into(),
+                json!(body.as_str().unwrap().chars().count()),
+            );
+            let evidence = obj.remove("evidence").unwrap();
+            if let Some(text) = evidence.as_str() {
+                obj.insert("evidence_chars".into(), json!(text.chars().count()));
+            }
+        }
+        assert_eq!(summary, expected, "{query}");
+    }
+
+    let (_, summary) = get("project=open-b&include_body=false".into()).await;
+    assert_eq!(summary["messages"][0]["body_chars"], 7);
+    assert_eq!(summary["messages"][0]["evidence_chars"], 9);
+    assert!(summary["messages"][1].get("evidence_chars").is_none());
+
+    let (status, _) = get("project=open-b&include_body=invalid".into()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, popped) = f.post(Some(ROOT), "/messages/pop", scope("open-b")).await;
+    assert_eq!(status, StatusCode::OK, "{popped}");
+    assert_eq!(popped["message"]["body"], "Olá 界 😀");
+    assert_eq!(popped["message"]["evidence"], "evidência");
+}

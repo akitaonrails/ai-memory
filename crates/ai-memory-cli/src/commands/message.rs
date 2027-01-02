@@ -42,6 +42,10 @@ struct AgentMessage {
     nature: ai_memory_core::MessageNature,
     #[serde(default)]
     evidence: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    body_chars: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    evidence_chars: Option<usize>,
     /// Sender-declared intent (#2986); `None` when the sender did not say or
     /// the server predates the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -352,6 +356,34 @@ async fn get_message_list<T: DeserializeOwned>(
     }
 }
 
+/// Prepare a summary listing for the CLI's message type. An older server ignores
+/// `include_body=false` and returns the full content, which is removed here too.
+fn prepare_summary_list(mut value: serde_json::Value) -> Result<serde_json::Value> {
+    let messages = value
+        .get_mut("messages")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or_else(|| anyhow::anyhow!("invalid message list response"))?;
+    for message in messages {
+        let obj = message
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("invalid message list response"))?;
+        for (field, count) in [("body", "body_chars"), ("evidence", "evidence_chars")] {
+            if let Some(content) = obj.remove(field) {
+                if let Some(text) = content.as_str() {
+                    obj.insert(count.to_owned(), serde_json::json!(text.chars().count()));
+                } else if field == "body" {
+                    anyhow::bail!("invalid message list response");
+                }
+            }
+        }
+        if !obj.get("body_chars").is_some_and(serde_json::Value::is_u64) {
+            anyhow::bail!("invalid message list response");
+        }
+        obj.insert("body".to_owned(), serde_json::Value::String(String::new()));
+    }
+    Ok(value)
+}
+
 async fn list(config: &Config, args: MessageListArgs) -> Result<()> {
     let i18n = &config.i18n;
     let (workspace, project) =
@@ -385,7 +417,15 @@ async fn list(config: &Config, args: MessageListArgs) -> Result<()> {
             query.push(("environment", environment.as_str()));
         }
     }
-    let response: ListMessagesResponse = get_message_list(&endpoint, &query).await?;
+    if args.omit_body {
+        query.push(("include_body", "false"));
+    }
+    let response: ListMessagesResponse = if args.omit_body {
+        let value: serde_json::Value = get_message_list(&endpoint, &query).await?;
+        serde_json::from_value(prepare_summary_list(value)?)?
+    } else {
+        get_message_list(&endpoint, &query).await?
+    };
     if args.claimable_only && !response.claimable_only {
         anyhow::bail!(
             "{}",
@@ -394,7 +434,22 @@ async fn list(config: &Config, args: MessageListArgs) -> Result<()> {
     }
 
     if args.json {
-        outln!("{}", serde_json::to_string_pretty(&response.messages)?)?;
+        let output = if args.omit_body {
+            let mut value = serde_json::to_value(&response.messages)?;
+            if let Some(messages) = value.as_array_mut() {
+                for obj in messages
+                    .iter_mut()
+                    .filter_map(serde_json::Value::as_object_mut)
+                {
+                    obj.remove("body");
+                    obj.remove("evidence");
+                }
+            }
+            serde_json::to_string_pretty(&value)?
+        } else {
+            serde_json::to_string_pretty(&response.messages)?
+        };
+        outln!("{}", output)?;
         return Ok(());
     }
 
@@ -504,6 +559,14 @@ async fn list(config: &Config, args: MessageListArgs) -> Result<()> {
                 )
             )?;
         }
+        if args.omit_body
+            && let Some(count) = m.body_chars
+        {
+            outln!(
+                "{}",
+                i18n.format("cli-message-body-chars", &[("value0", count.to_string())])
+            )?;
+        }
         if m.broadcast {
             let key = if m.claimed_by_caller == Some(true) {
                 "cli-message-broadcast-claimed"
@@ -576,12 +639,14 @@ async fn pop(config: &Config, args: MessagePopArgs) -> Result<()> {
                 .unwrap_or(ai_memory_core::UNTRUSTED_MESSAGE_NOTICE),
         )
     };
-    if crate::terminal::deliver_stdout(&output)? {
-        return Ok(());
-    }
+    let stdout_error = match crate::terminal::deliver_stdout(&output) {
+        Ok(true) => return Ok(()),
+        Ok(false) => None,
+        Err(error) => Some(error),
+    };
     // The server has already claimed the message and there is no unclaim, so
-    // this output is the only copy (#3292). Keep it on stderr and fail, so a
-    // reader that closed stdout learns the claim happened.
+    // this output is the only copy (#3292, #3476). Keep it on stderr and fail,
+    // so a caller whose stdout closed or failed learns the claim happened.
     let mut stderr = std::io::stderr().lock();
     let copied = stderr
         .write_all(output.as_bytes())
@@ -592,18 +657,28 @@ async fn pop(config: &Config, args: MessagePopArgs) -> Result<()> {
         ("value1", workspace.to_string()),
         ("value2", project.to_string()),
     ];
-    anyhow::bail!(
-        "{}",
-        if copied {
-            crate::localization::format(
-                i18n,
-                "cli-message-pop-stdout-closed-copied-to-stderr",
-                &values,
-            )
-        } else {
-            crate::localization::format(i18n, "cli-message-pop-stdout-closed", &values)
+    match stdout_error {
+        None => anyhow::bail!(
+            "{}",
+            if copied {
+                crate::localization::format(
+                    i18n,
+                    "cli-message-pop-stdout-closed-copied-to-stderr",
+                    &values,
+                )
+            } else {
+                crate::localization::format(i18n, "cli-message-pop-stdout-closed", &values)
+            }
+        ),
+        Some(error) => {
+            let key = if copied {
+                "cli-message-pop-stdout-failed-copied-to-stderr"
+            } else {
+                "cli-message-pop-stdout-failed"
+            };
+            Err(anyhow::Error::new(error).context(crate::localization::format(i18n, key, &values)))
         }
-    )
+    }
 }
 
 /// The environment label a `list --claimable-only` or `pop` declares (#3008):
@@ -1127,6 +1202,8 @@ mod tests {
     fn message(subject: Option<&str>, body: &str) -> AgentMessage {
         AgentMessage {
             id: "01JA".to_owned(),
+            body_chars: None,
+            evidence_chars: None,
             to_workspace_id: "ws".to_owned(),
             to_project_id: "recipient".to_owned(),
             from_workspace_id: "ws".to_owned(),
@@ -1748,5 +1825,25 @@ mod tests {
             error.to_string().contains("--id was passed empty"),
             "unexpected error: {error}"
         );
+    }
+}
+
+#[cfg(test)]
+mod summary_list_tests {
+    use super::*;
+
+    #[test]
+    fn summary_lists_accept_new_and_older_servers() {
+        for message in [
+            serde_json::json!({"id": "1", "body": "á界", "evidence": "ab"}),
+            serde_json::json!({"id": "1", "body_chars": 2, "evidence_chars": 2}),
+        ] {
+            let result = prepare_summary_list(serde_json::json!({"messages": [message]})).unwrap();
+            assert_eq!(
+                result["messages"][0],
+                serde_json::json!({"id": "1", "body": "", "body_chars": 2, "evidence_chars": 2})
+            );
+        }
+        assert!(prepare_summary_list(serde_json::json!({"messages": [{"id": "1"}]})).is_err());
     }
 }

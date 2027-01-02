@@ -99,4 +99,4 @@ common-error-admin = Admin access required
 common-error-password-length = Use at least 12 characters.
 common-error-scope-pair = Both workspace and project are required
 common-error-session-required = Session ID required
-common-error-files-remain = Database deletion completed, but some wiki files could not be removed. Ask an Admin to check the server logs.
+common-error-files-remain = Database deletion completed, but some files could not be removed. Ask an Admin to check the server logs.

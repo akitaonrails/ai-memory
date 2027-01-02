@@ -502,3 +502,68 @@ async fn a_managed_run_query_is_refused() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+/// An empty `workspace` is no override: the capture stores the session in the
+/// default workspace, and `/scope` names that project instead of a 404.
+#[tokio::test]
+async fn an_empty_workspace_reads_like_the_capture() {
+    let f = fixture().await;
+    let dir = f.checkout("empty-ws");
+    let params = [("cwd", dir.as_str()), ("workspace", "")];
+    let landed = f.capture(&params).await;
+
+    let answer = f.scope_ok(&params).await;
+    assert_scope(&answer, "empty-ws", landed);
+}
+
+/// A `project_src` without a `project` describes no override, so the capture
+/// routes by the identity; `/scope` follows it to the same project.
+#[tokio::test]
+async fn a_project_src_without_a_project_reads_like_the_capture() {
+    let f = fixture().await;
+    let first = f.git_checkout("acme-first");
+    let second = f.git_checkout("acme-second");
+    let identity = [
+        ("identity", "github.com/acme/shared"),
+        ("identity_src", "git_remote"),
+    ];
+    let first_landed = f
+        .capture(&[[("cwd", first.as_str())].as_slice(), &identity].concat())
+        .await;
+    let params = [
+        [("cwd", second.as_str()), ("project_src", "marker")].as_slice(),
+        &identity,
+    ]
+    .concat();
+    let landed = f.capture(&params).await;
+    assert_eq!(landed, first_landed);
+
+    let answer = f.scope_ok(&params).await;
+    assert_scope(&answer, "acme-first", landed);
+}
+
+/// Marker aliases the capture drops are a client error, not a server failure,
+/// and the lookup creates nothing.
+#[tokio::test]
+async fn invalid_marker_aliases_are_a_bad_request() {
+    let f = fixture().await;
+    let dir = f.git_checkout("aliased");
+    let before = f.project_count().await;
+    for aliases in ["[\"../foreign\"]", "not json"] {
+        let (status, body) = f
+            .scope(
+                &[
+                    ("cwd", dir.as_str()),
+                    ("project", "aliased"),
+                    ("project_src", "marker"),
+                    ("identity", "github.com/acme/aliased"),
+                    ("identity_src", "git_remote"),
+                    ("aliases", aliases),
+                ],
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{aliases}: {body}");
+    }
+    assert_eq!(f.project_count().await, before);
+}

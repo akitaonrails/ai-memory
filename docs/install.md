@@ -485,6 +485,15 @@ in the same worker. If both pass, the hook ran. If the marker is missing,
 check plugin loading, both flags, worker changes and write access to
 `$HOME`. Remove the plugin and flag, then discard the worker.
 
+**Deliver queued events before the worker exits.** If the worker kills
+background processes when a hook returns, set `AI_MEMORY_HOOK_EPHEMERAL_DRAIN=1`
+in the worker environment inherited by `ai-memory hook`. Only the literal
+`1` enables it. Native hooks then drain the shared spool in the hook process
+on `stop` and `session-end`, including equivalent events such as `AfterAgent`.
+The 750 ms budget covers waiting for the spool lock and sending requests.
+Tool calls keep their usual behavior. If the server is offline, the hook
+still succeeds. Pending events can be retried only while the spool survives.
+
 ### Codex
 
 ```sh
@@ -1355,7 +1364,7 @@ TypeScript drains leave native OIDC entries untouched for `ai-memory hook-drain`
 to resolve or refresh credentials from `auth.json`. They continue with other
 eligible entries within the same bounded scan. Session start
 does a short bounded cleanup drain before fetching a handoff; cancellation-prone
-boundary events (`stop`, `pre-compact`, and `session-end`) start a detached
+boundary events (`stop`, `pre-compact`, and `session-end`) normally start a detached
 `hook-drain` helper so delivery does not depend on one shutdown hook surviving.
 The script bundles assign one idempotency key before their initial POST and
 keep that key if the event enters the spool. A server that processed an event
@@ -1379,6 +1388,12 @@ prompts and bounded tool and lifecycle metadata are always available. The latest
 assistant status appears only when Claude Code assistant capture was enabled as
 described above. Use `finalize-session` later, once you know the abandoned
 source is no longer live.
+
+On [ephemeral workers](#cloud-threads-in-claude-projects),
+`AI_MEMORY_HOOK_EPHEMERAL_DRAIN=1` replaces the detached helper at `stop` and
+`session-end` with a fixed 750 ms in-process drain. The minute-based overrides
+below cannot extend this budget. Zero already drains in-process at session end
+and keeps its longer budget unless you enable this option.
 
 On Unix, the helper uses a trusted `setsid` launcher when available and falls
 back to a separate process group otherwise; Windows uses detached/breakaway
@@ -3034,6 +3049,20 @@ The Pi and OMP extensions use distinct filenames (`ai-memory-pi.ts` and
 `ai-memory-omp.ts`) so installing one never overwrites the other. They are
 not interchangeable: only Pi's bridges MCP tools.
 
+T3 Code runs Pi on a copy of the thread to suggest the next prompt. When T3
+sets `T3_PI_CACHE_SESSION_ID` to the live session ID, the copy registers the
+same MCP tools as the live session so the tool list can match the cached
+prompt. The prediction skips capture and leaves pending handoffs for the live
+conversation. If T3 omits the ID, the extension treats the copy as a regular
+Pi session. After upgrading, regenerate the extension with
+`ai-memory install-hooks --agent pi --apply` and reload Pi.
+
+When `install-hooks --apply` rewrites either extension, it keeps the previous
+copy in `<data dir>/backups/agent-extensions/`, not in the extensions
+directory, because Pi and OMP report every non-source file there as a skipped
+extension. The same run moves any `.bak-<timestamp>` copies an older release
+left beside the extension into that directory.
+
 If ai-memory tools are missing, check the extension's startup warning. Discovery
 runs when the extension loads; a failed `initialize` or `tools/list` request does
 not stop lifecycle capture, but leaves the tools unavailable. Start or restore
@@ -3694,7 +3723,7 @@ ai-memory works in three intensity tiers:
 | **+ Cursor subscription** | Same LLM features using the logged-in Cursor Agent CLI. Read-only `--mode ask`; does not pass `--yolo` | `AI_MEMORY_LLM_PROVIDER=cursor` + `agent` on `PATH` (or `AI_MEMORY_CURSOR_AGENT`) | Uses your Cursor subscription |
 | **+ Google Cloud credits** | Same LLM features with Gemini through Vertex AI, billed to a Google Cloud project so Cloud credits pay for it | `AI_MEMORY_LLM_PROVIDER=vertex` + `gcloud auth application-default login` (or `GOOGLE_APPLICATION_CREDENTIALS`) + `GOOGLE_CLOUD_PROJECT` | Billed to your Google Cloud project |
 | **+ AWS credits** | Same LLM features with any Bedrock chat model (Claude, Nova, Llama, Mistral, …), billed to an AWS account so AWS credits pay for it | `AI_MEMORY_LLM_PROVIDER=bedrock` + `AWS_BEARER_TOKEN_BEDROCK` (a Bedrock API key) + `AWS_REGION` | Billed to your AWS account |
-| **+ LLM reranking** | At most one relevance pass over up to 30 bounded project/scopes search candidates; normal order is preserved on invalid, failed, timed-out, or concurrency-saturated responses | `AI_MEMORY_RERANKER=llm` + any configured LLM provider, or `AI_MEMORY_RERANKER=decisions-choice` + `OPENAI_API_KEY` + `llm_model` (direct OpenAI Decisions, or a `[rerank_endpoint]` gateway), or `AI_MEMORY_RERANKER=gemini-decisions` + `GEMINI_API_KEY`/`GOOGLE_API_KEY` (direct Gemini Decisions `gemini-decision-1`, or a `[rerank_endpoint]` gateway), or `AI_MEMORY_RERANKER=rerank-api` + `[rerank_endpoint]` (Cohere-style `/rerank`) | One provider call per eligible query, at most four concurrently |
+| **+ LLM reranking** | At most one relevance pass over up to 30 bounded project/scopes search candidates; normal order is preserved on invalid, failed, timed-out, or concurrency-saturated responses | `AI_MEMORY_RERANKER=llm` + any configured LLM provider, or `AI_MEMORY_RERANKER=decisions-choice` + `OPENAI_API_KEY` + `llm_model` (direct OpenAI Decisions, or a `[rerank_endpoint]` gateway), or `AI_MEMORY_RERANKER=gemini-decisions` + `GEMINI_API_KEY`/`GOOGLE_API_KEY` (direct Gemini Decisions `gemini-decision-1` or `gemini_decisions_model`, or a `[rerank_endpoint]` gateway), or `AI_MEMORY_RERANKER=rerank-api` + `[rerank_endpoint]` (Cohere-style `/rerank`) | One provider call per eligible query, at most four concurrently |
 | **+ Hybrid retrieval** | Adds vector cosine similarity to FTS5 + entity + graph RRF. Better recall on paraphrased queries | `AI_MEMORY_EMBEDDING_PROVIDER=openai` + `OPENAI_API_KEY` (or `EMBEDDING_API_KEY`) | ~$0.0001 / page on backfill |
 
 ### Recommended models (chosen as defaults)
@@ -3868,8 +3897,10 @@ Use `ai-memory auth status` to check whether a token is present and
 > do not set `AI_MEMORY_LLM_MODEL` for this backend. Consolidation / lint /
 > explore are summarisation tasks, so if the default reasoning is too heavy set
 > `AI_MEMORY_LLM_REASONING_EFFORT=none` or `low` instead, so hidden thought
-> tokens do not eat the JSON budget. Reserve high-effort reasoning for your
-> coding agent.
+> tokens do not eat the JSON budget. To change it for one task only, set
+> `reasoning_effort` in that task's `[llm.<task>]` profile
+> ([per-task reasoning effort](llm-provider-fallback.md#per-task-reasoning-effort)).
+> Reserve high-effort reasoning for your coding agent.
 
 ### Codex credential reuse
 
@@ -4286,7 +4317,7 @@ remote or uses a custom host/port.
 | `CLAUDE.md` / `AGENTS.md` (project rules) | never dropped |
 | `README.md` at the repo root | very-late |
 | `docs/**/*.md` | late |
-| Substantive git commits (body >120 chars OR conventional-commit prefix) | mid |
+| Substantive Git commits (at least 120 bytes of summary and body combined, or a recognized conventional commit prefix) | mid, oldest first |
 | Module-level `//!` doc-comments in `**/*.rs` | first to drop |
 
 **Flags:**
@@ -4313,7 +4344,14 @@ remote or uses a custom host/port.
 --exclude-code             (skip Rust module headers)
 --dry-run                  (collect + estimate but don't call LLM or write)
 --force                    (re-bootstrap, overwrites the prior manifest)
+--resume                   (reuse completed chunks of an interrupted run)
 ```
+
+Bootstrap orders docs and Rust module headers by relative path within each
+group before applying the budget. Recreating the same files in a different
+order therefore keeps the same chunk plan. If the sources or the plan change,
+`--resume` starts fresh. This can happen once when resuming a run made by
+an older version that read files in directory order.
 
 **Budgets and the estimate.** Bootstrap estimates tokens as bytes ÷ 4, which
 undercounts non-English text and code, so it fills only 80% of

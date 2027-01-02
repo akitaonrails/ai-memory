@@ -1163,8 +1163,11 @@ impl GitAdapter {
             .ok_or_else(|| WikiError::Io(std::io::Error::other("file has no parent")))?;
         let source = std::fs::File::open(&path)?; // lgtm [rust/path-injection]
         let mut reader = std::io::BufReader::new(source);
+        // The reserved prefix `is_in_flight_write` skips: a process killed
+        // before the rename leaves this copy behind, and the next walk must
+        // not commit it.
         let mut tmp = tempfile::Builder::new()
-            .prefix(".ai-memory-tmp-")
+            .prefix(".ai-memory-tmp.")
             .tempfile_in(parent)?;
         let mut changed = 0_u64;
         let mut line = Vec::new();
@@ -1217,8 +1220,9 @@ pub struct HistoryScan {
     pub commits: u64,
     /// Distinct file versions read.
     pub blobs: u64,
-    /// Paths (relative to the wiki root, `/`-separated) with at least one
-    /// version that matched, sorted.
+    /// Paths (relative to the wiki root, `/`-separated) that matched, in
+    /// their name or in at least one version, then `commit <id>` for each
+    /// commit whose message matched. Sorted.
     pub paths: Vec<String>,
     /// Whether the walk stopped at its commit limit before the first commit.
     pub truncated: bool,
@@ -1231,6 +1235,10 @@ impl GitAdapter {
     /// some version. Read-only. Each version is read once however many
     /// commits carry it; bytes that are not UTF-8 are read lossily.
     ///
+    /// Git keeps names too, so `names` is asked about every path, and about
+    /// the message of every commit that changed something under `prefix`:
+    /// checkpoint messages repeat page paths and project names.
+    ///
     /// # Errors
     /// Propagates any underlying libgit2 error.
     pub fn scan_history(
@@ -1238,6 +1246,7 @@ impl GitAdapter {
         prefix: &Path,
         max_commits: usize,
         mut matches: impl FnMut(&str) -> bool,
+        names: impl Fn(&str) -> bool,
     ) -> WikiResult<HistoryScan> {
         let repo = open_validated_repository(&self.root).map_err(|error| match error {
             OpenRepositoryError::Git(error) => map_git_err(error),
@@ -1249,8 +1258,24 @@ impl GitAdapter {
             return Ok(scan);
         }
         let prefix_text = slash_path(prefix);
-        let mut seen = std::collections::HashSet::new();
+        // Whether each version read so far matched. Git gives equal contents one
+        // id, so a renamed or copied file meets its blob again at another path.
+        let mut seen = std::collections::HashMap::<git2::Oid, bool>::new();
+        let mut seen_dirs = std::collections::HashSet::new();
+        let mut seen_paths = std::collections::HashSet::new();
         let mut paths = BTreeSet::new();
+        let mut messages = Vec::new();
+        let subtree = |commit: &git2::Commit<'_>| -> Result<Option<git2::Oid>, git2::Error> {
+            let tree = commit.tree()?;
+            if prefix_text.is_empty() {
+                return Ok(Some(tree.id()));
+            }
+            Ok(tree
+                .get_path(prefix)
+                .ok()
+                .filter(|entry| entry.kind() == Some(ObjectType::Tree))
+                .map(|entry| entry.id()))
+        };
         for oid in walk {
             if scan.commits as usize >= max_commits {
                 scan.truncated = true;
@@ -1258,42 +1283,69 @@ impl GitAdapter {
             }
             let oid = oid.map_err(map_git_err)?;
             scan.commits += 1;
-            let tree = repo
-                .find_commit(oid)
-                .and_then(|commit| commit.tree())
-                .map_err(map_git_err)?;
-            let tree = if prefix_text.is_empty() {
-                tree
-            } else {
-                match tree.get_path(prefix) {
-                    Ok(entry) if entry.kind() == Some(ObjectType::Tree) => {
-                        repo.find_tree(entry.id()).map_err(map_git_err)?
-                    }
-                    _ => continue,
-                }
+            let commit = repo.find_commit(oid).map_err(map_git_err)?;
+            let tree = subtree(&commit).map_err(map_git_err)?;
+            let before = match commit.parent(0) {
+                Ok(parent) => subtree(&parent).map_err(map_git_err)?,
+                Err(_) => None,
             };
+            if (prefix_text.is_empty() || tree != before)
+                && names(&String::from_utf8_lossy(commit.message_bytes()))
+            {
+                messages.push(format!("commit {oid}"));
+            }
+            let Some(tree) = tree else { continue };
+            let tree = repo.find_tree(tree).map_err(map_git_err)?;
             let mut failed = None;
             tree.walk(git2::TreeWalkMode::PreOrder, |dir, entry| {
-                if entry.kind() != Some(ObjectType::Blob) || !seen.insert(entry.id()) {
-                    return git2::TreeWalkResult::Ok;
-                }
-                let blob = match repo.find_blob(entry.id()) {
-                    Ok(blob) => blob,
-                    Err(error) => {
-                        failed = Some(error);
-                        return git2::TreeWalkResult::Abort;
+                match entry.kind() {
+                    Some(ObjectType::Blob) => {}
+                    // The same directory at the same place in another commit:
+                    // nothing new. A renamed one keeps its id, so the place
+                    // counts too.
+                    Some(ObjectType::Tree)
+                        if !seen_dirs.insert((
+                            format!("{dir}{}", String::from_utf8_lossy(entry.name_bytes())),
+                            entry.id(),
+                        )) =>
+                    {
+                        return git2::TreeWalkResult::Skip;
                     }
-                };
-                scan.blobs += 1;
-                // Lossy: a version with a stray invalid byte must not hide
-                // the credential beside it.
-                if matches(&String::from_utf8_lossy(blob.content())) {
-                    let name = entry.name().unwrap_or("?");
-                    let path = if prefix_text.is_empty() {
+                    _ => return git2::TreeWalkResult::Ok,
+                }
+                let path = {
+                    let name = String::from_utf8_lossy(entry.name_bytes());
+                    if prefix_text.is_empty() {
                         format!("{dir}{name}")
                     } else {
                         format!("{prefix_text}/{dir}{name}")
-                    };
+                    }
+                };
+                if !seen_paths.contains(&path) {
+                    if names(&path) {
+                        paths.insert(path.clone());
+                    }
+                    seen_paths.insert(path.clone());
+                }
+                let matched = match seen.get(&entry.id()) {
+                    Some(&matched) => matched,
+                    None => {
+                        let blob = match repo.find_blob(entry.id()) {
+                            Ok(blob) => blob,
+                            Err(error) => {
+                                failed = Some(error);
+                                return git2::TreeWalkResult::Abort;
+                            }
+                        };
+                        scan.blobs += 1;
+                        // Lossy: a version with a stray invalid byte must not
+                        // hide the credential beside it.
+                        let matched = matches(&String::from_utf8_lossy(blob.content()));
+                        seen.insert(entry.id(), matched);
+                        matched
+                    }
+                };
+                if matched {
                     paths.insert(path);
                 }
                 git2::TreeWalkResult::Ok
@@ -1303,7 +1355,8 @@ impl GitAdapter {
                 return Err(map_git_err(error));
             }
         }
-        scan.paths = paths.into_iter().collect();
+        messages.sort();
+        scan.paths = paths.into_iter().chain(messages).collect();
         Ok(scan)
     }
 }
@@ -2791,6 +2844,43 @@ mod tests {
         for rel in parked {
             assert_eq!(head_blob(&adapter, rel), None, "{rel} was committed");
         }
+    }
+
+    /// A process killed during a ledger rewrite leaves the staging copy on
+    /// disk. The name is taken from a real rewrite, so this fails when the
+    /// rewrite stops using a prefix the walk skips (#3527).
+    #[test]
+    fn a_staging_copy_left_by_a_ledger_rewrite_is_never_staged() {
+        let (_tmp, root, adapter) = committed(&[("ws/proj/a.md", "a")]);
+        write(&root, "ws/proj/log-2026-09.md", LEDGER_BODY);
+        let ledger = root.join("ws/proj/log-2026-09.md");
+        let staging_names = || -> Vec<String> {
+            std::fs::read_dir(root.join("ws/proj"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .filter(|name| !name.ends_with(".md"))
+                .collect()
+        };
+        let mut during = Vec::new();
+        let rewrite = |line: &str| {
+            during = staging_names();
+            Some(format!("{line}, rewritten"))
+        };
+        let changed = adapter
+            .rewrite_lines_checked(&ledger, |_| true, rewrite)
+            .unwrap();
+        assert_eq!(changed, Some(1));
+        assert_eq!(during.len(), 1, "one staging copy: {during:?}");
+        assert!(staging_names().is_empty(), "the rename consumed it");
+
+        let left = format!("ws/proj/{}", during[0]);
+        write(&root, &left, "a ledger half rewritten");
+        write(&root, "ws/proj/c.md", "c");
+        adapter.age_last_walk();
+        adapter.commit_all("walk after a killed rewrite").unwrap();
+
+        assert_eq!(head_blob(&adapter, "ws/proj/c.md").as_deref(), Some("c"));
+        assert_eq!(head_blob(&adapter, &left), None, "{left} was committed");
     }
 
     #[test]

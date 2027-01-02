@@ -1524,6 +1524,8 @@ pub(crate) async fn post_workstream_finish(
     request: &ai_memory_core::FinishManagedRunRequest,
 ) -> bool {
     let mut attempt = 0_u8;
+    #[cfg(test)]
+    let mut failures = Vec::new();
     loop {
         let mut req = client
             .post(url)
@@ -1533,6 +1535,8 @@ pub(crate) async fn post_workstream_finish(
         if let Some(t) = token {
             req = req.bearer_auth(t);
         }
+        #[cfg(test)]
+        let started = std::time::Instant::now();
         let result = req.send().await;
         let success = result.as_ref().is_ok_and(|resp| resp.status().is_success());
         if success {
@@ -1548,15 +1552,12 @@ pub(crate) async fn post_workstream_finish(
             Err(err) => err.is_timeout() && !err.is_connect(),
         };
         let will_retry = retryable && attempt == 0;
-        if will_retry {
-            attempt = 1;
-            tokio::time::sleep(WORKSTREAM_FINISH_RETRY_BACKOFF).await;
-            continue;
-        }
-        // A short catch-up in CI otherwise shows only the event count (#2890).
+        // A timeout on replay can hide a different first refusal (#2890).
+        // Report both attempts only when the batch fails.
         // Keep URLs, session IDs and transcript contents out of test output.
         #[cfg(test)]
         {
+            let elapsed_ms = started.elapsed().as_millis();
             let reason = match &result {
                 Ok(resp) => format!("HTTP {}", resp.status()),
                 Err(err) => format!(
@@ -1565,13 +1566,25 @@ pub(crate) async fn post_workstream_finish(
                     err.is_connect()
                 ),
             };
-            eprintln!(
-                "workstream finish failed: {reason}; events={}, has_cursor={}, complete={}",
-                request.events.len(),
-                request.source_cursor.is_some(),
-                request.complete
-            );
+            failures.push(format!(
+                "attempt {}: {reason} ({elapsed_ms} ms)",
+                attempt + 1
+            ));
         }
+        if will_retry {
+            attempt = 1;
+            tokio::time::sleep(WORKSTREAM_FINISH_RETRY_BACKOFF).await;
+            continue;
+        }
+        #[cfg(test)]
+        eprintln!(
+            "workstream finish failed: {}; timeout_ms={}; events={}, has_cursor={}, complete={}",
+            failures.join("; "),
+            timeout.as_millis(),
+            request.events.len(),
+            request.source_cursor.is_some(),
+            request.complete
+        );
         return false;
     }
 }
@@ -1689,13 +1702,19 @@ mod tests {
         };
         let client = reqwest::Client::new();
         let timeout = Duration::from_secs(5);
-        let cases: [(&'static [&'static str], bool, usize); 7] = [
+        let cases: [(&'static [&'static str], bool, usize); 8] = [
             (&["200 OK"], true, 1),
             (&["429 Too Many Requests", "200 OK"], true, 2),
             (&["503 Service Unavailable", "200 OK"], true, 2),
             (&["408 Request Timeout", "200 OK"], true, 2),
             (
                 &["429 Too Many Requests", "429 Too Many Requests", "200 OK"],
+                false,
+                2,
+            ),
+            // The first refusal and the failed replay can have different causes.
+            (
+                &["429 Too Many Requests", "503 Service Unavailable", "200 OK"],
                 false,
                 2,
             ),
@@ -3413,7 +3432,7 @@ drop_subagent_captures = "true"
 
     #[test]
     fn marker_query_suffix_repo_root_non_git_keeps_project_implicit() {
-        let tmp = tempfile::TempDir::new().unwrap();
+        let tmp = ai_memory_test_support::tempdir_outside_any_checkout();
         let child = tmp.path().join("plain-dir");
         std::fs::create_dir_all(&child).unwrap();
         std::fs::write(
@@ -3511,7 +3530,7 @@ drop_subagent_captures = "true"
     fn marker_query_suffix_default_repo_root_non_git_keeps_project_implicit() {
         // Baked repo-root default, no marker, not a git tree: the strategy is
         // forwarded but no project is derived (server falls back to basename).
-        let tmp = tempfile::TempDir::new().unwrap();
+        let tmp = ai_memory_test_support::tempdir_outside_any_checkout();
         let child = tmp.path().join("plain-dir");
         std::fs::create_dir_all(&child).unwrap();
         let qs = marker_query_suffix(child.to_str().unwrap(), Some("repo-root"));

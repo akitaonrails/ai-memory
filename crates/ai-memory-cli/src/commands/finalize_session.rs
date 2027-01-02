@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use super::show::{terminal_body, terminal_text};
 use crate::cli::FinalizeSessionArgs;
 use crate::config::Config;
-use crate::http_client::{ServerEndpoint, ServerResponseError, get_json, http_client};
+use crate::http_client::{
+    ServerEndpoint, ServerResponseError, get_json, http_client, is_missing_route,
+};
 
 #[derive(Debug, Serialize)]
 struct SessionEndPayload<'a> {
@@ -36,13 +38,13 @@ struct HookBatchResult {
     outcome: String,
 }
 
-/// Response shape of `GET /admin/open-sessions` on the server.
+/// Response shape of `GET /open-sessions` (and legacy `GET /admin/open-sessions`).
 #[derive(Debug, Deserialize)]
 struct OpenSessionsResponse {
     sessions: Vec<OpenSessionEntry>,
 }
 
-/// One open session as reported by `GET /admin/open-sessions`.
+/// One open session as reported by `GET /open-sessions`.
 #[derive(Debug, Deserialize)]
 struct OpenSessionEntry {
     session_id: String,
@@ -238,7 +240,12 @@ async fn fetch_open_sessions(
     if let Some(sid) = session_id.as_deref() {
         query.push(("session_id", sid));
     }
-    let result = get_json::<OpenSessionsResponse>(endpoint, "/admin/open-sessions", &query).await;
+    let result = match get_json::<OpenSessionsResponse>(endpoint, "/open-sessions", &query).await {
+        Err(error) if is_missing_route(&error) => {
+            get_json::<OpenSessionsResponse>(endpoint, "/admin/open-sessions", &query).await
+        }
+        result => result,
+    };
     match result {
         Ok(response) => Ok(response.sessions),
         Err(e) => {
@@ -838,5 +845,167 @@ mod tests {
                 "unexpected error: {error}"
             );
         }
+    }
+
+    async fn serve_mock(app: axum::Router) -> (ServerEndpoint, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = ServerEndpoint::from_pair(
+            Some(format!("http://{}", listener.local_addr().unwrap())),
+            None,
+        );
+        let handle = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (endpoint, handle)
+    }
+
+    #[tokio::test]
+    async fn fetch_open_sessions_uses_user_route_first() {
+        use axum::routing::get;
+        use axum::{Json, Router};
+        use serde_json::json;
+
+        let expected = SessionId::new();
+        let (endpoint, handle) = serve_mock(
+            Router::new()
+                .route(
+                    "/open-sessions",
+                    get(move || async move {
+                        Json(json!({
+                            "sessions": [{"session_id": expected, "cwd": "/tmp/work"}]
+                        }))
+                    }),
+                )
+                .route(
+                    "/admin/open-sessions",
+                    get(|| async {
+                        panic!("must not hit /admin/open-sessions when /open-sessions exists")
+                            as axum::http::StatusCode
+                    }),
+                ),
+        )
+        .await;
+
+        let sessions = fetch_open_sessions(
+            &endpoint,
+            "default",
+            "project",
+            AgentKind::AntigravityCli,
+            false,
+            false,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].session_id, expected.to_string());
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn fetch_open_sessions_falls_back_to_admin_only_on_missing_route() {
+        use axum::http::StatusCode;
+        use axum::routing::get;
+        use axum::{Json, Router};
+        use serde_json::json;
+
+        // Older server without /open-sessions (bare 404) falls back to /admin/open-sessions.
+        let legacy = SessionId::new();
+        let (endpoint, handle) = serve_mock(Router::new().route(
+            "/admin/open-sessions",
+            get(move || async move {
+                Json(json!({ "sessions": [{"session_id": legacy, "cwd": null}] }))
+            }),
+        ))
+        .await;
+        let sessions = fetch_open_sessions(
+            &endpoint,
+            "default",
+            "project",
+            AgentKind::AntigravityCli,
+            false,
+            false,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].session_id, legacy.to_string());
+        handle.abort();
+
+        // A JSON 404 (unknown project) does not fall back and yields an empty list.
+        let (endpoint, handle) = serve_mock(
+            Router::new()
+                .route(
+                    "/open-sessions",
+                    get(|| async {
+                        (
+                            StatusCode::NOT_FOUND,
+                            Json(json!({ "error": "project not found" })),
+                        )
+                    }),
+                )
+                .route(
+                    "/admin/open-sessions",
+                    get(|| async {
+                        panic!("a JSON 404 must not fall back to /admin/open-sessions")
+                            as StatusCode
+                    }),
+                ),
+        )
+        .await;
+        let sessions = fetch_open_sessions(
+            &endpoint,
+            "default",
+            "ghost",
+            AgentKind::AntigravityCli,
+            false,
+            false,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(sessions.is_empty());
+        handle.abort();
+
+        // A 403 refusal on /open-sessions surfaces directly without falling back.
+        let (endpoint, handle) = serve_mock(
+            Router::new()
+                .route(
+                    "/open-sessions",
+                    get(|| async {
+                        (
+                            StatusCode::FORBIDDEN,
+                            Json(json!({ "error": "admin operation is root-only in multi-user mode" })),
+                        )
+                    }),
+                )
+                .route(
+                    "/admin/open-sessions",
+                    get(|| async {
+                        panic!("a 403 refusal must not fall back to /admin/open-sessions")
+                            as StatusCode
+                    }),
+                ),
+        )
+        .await;
+        let error = fetch_open_sessions(
+            &endpoint,
+            "default",
+            "project",
+            AgentKind::AntigravityCli,
+            false,
+            true,
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("403"),
+            "expected 403 refusal, got: {error:#}"
+        );
+        handle.abort();
     }
 }

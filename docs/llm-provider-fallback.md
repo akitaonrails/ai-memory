@@ -39,18 +39,53 @@ back to the default provider's key.
 When a task has no profile, it shares the same default provider instance and
 fallback chain. A task profile replaces that chain with its own primary and
 ordered fallbacks; global fallbacks are not appended. Task profiles work when
-the global provider is unset, without enabling other tasks. Existing timeout,
-compatibility and reasoning settings apply globally, and so does
+the global provider is unset, without enabling other tasks. Existing timeout
+and compatibility settings apply globally, and so does
 `llm_quota_cooldown_secs` (see
 [Credit and quota exhaustion](#credit-and-quota-exhaustion)). `llm_headers`
 also applies to every candidate, and a task primary or fallback can layer its
 own `headers` on top (see [Per-candidate headers](#per-candidate-headers)).
+Reasoning effort can differ per task and per candidate (see
+[Per-task reasoning effort](#per-task-reasoning-effort)).
 
 Scalar fields have nested environment forms, such as
-`AI_MEMORY_LLM__BOOTSTRAP__PROVIDER` and `AI_MEMORY_LLM__BOOTSTRAP__MODEL`.
+`AI_MEMORY_LLM__BOOTSTRAP__PROVIDER`, `AI_MEMORY_LLM__BOOTSTRAP__MODEL` and
+`AI_MEMORY_LLM__BOOTSTRAP__REASONING_EFFORT`.
 Fallback lists are configured in `config.toml`, not through environment
 variables. For each fallback's required fields, see
 [`config-properties.md`](config-properties.md#llm_fallbacks).
+
+### Per-task reasoning effort
+
+`llm_reasoning_effort` applies to every chain unless something closer sets
+`reasoning_effort`. A task profile's value applies to its primary and to each
+of its fallbacks, and a fallback entry (global or task) can set its own value.
+Each candidate sends the first value it finds: its own, then the task's, then
+`llm_reasoning_effort`. A task without a profile keeps the default chain and
+the global value. The values are those of `llm_reasoning_effort`, mapped to
+each provider's own field; Bedrock, Copilot and Cursor send none.
+
+This lets one task answer quickly while the others keep a deeper setting.
+For example, with a model that thinks hard by default, interactive answers can
+think less:
+
+```toml
+llm_provider = "openai"
+llm_model = "gpt-5.5"
+llm_reasoning_effort = "high"
+
+[llm.query_answer]
+provider = "openai"
+model = "gpt-5.5"
+reasoning_effort = "low"
+```
+
+`reasoning_effort` does not create a task profile. `provider` is still
+required, so the profile repeats the provider settings, and the task chain
+then holds only its own fallbacks, not the global ones. `none` is a value the
+provider receives (it turns thinking off where the backend allows it), not
+"unset": while `llm_reasoning_effort` is set, a task cannot fall back to the
+model's own default.
 
 ## Original chain design
 
@@ -105,7 +140,9 @@ api_key_env = "GEMINI_API_KEY"
 `api_key_env` is optional when the provider already has a native credential
 source, such as OpenAI OAuth or Copilot. The loader validates every profile and
 resolves all credential material once. An invalid provider or malformed profile
-fails every command at load. A credential whose `api_key_env` variable is absent
+fails every command at load. A key the entry does not recognise, such as a
+misspelt `api_key_env`, is ignored and logged as a warning when a command
+starts. A credential whose `api_key_env` variable is absent
 fails `ai-memory serve` at startup, rather than leaving a latent fallback that
 only fails under an outage, but does not stop other commands: `ai-memory
 status` and the other thin clients never build the chain, so the variable only
@@ -397,6 +434,44 @@ naming the variable. A non-empty list is refused for `local` and `copilot`,
 which use no API key, and also when `embedding_provider` is unset, because the
 keyless local default would otherwise run and ignore the keys. The list lives
 in `config.toml`, like the other fallback lists. The server log names a key only by its position, never by its value.
+
+## Gemini Decisions API key fallback
+
+Issue: #3559
+
+`reranker = "gemini-decisions"` sends each search with one API key.
+`gemini_decisions_fallback_api_key_envs` lists environment variables that hold
+fallback keys for it, the way `embedding_fallback_api_key_envs` does for the
+embedder:
+
+```toml
+reranker = "gemini-decisions"
+gemini_decisions_fallback_api_key_envs = ["GEMINI_API_KEY_B", "GEMINI_API_KEY_C"]
+```
+
+Every search starts with the primary key: `GEMINI_API_KEY` (or
+`GOOGLE_API_KEY`) on the direct path, or the credential
+`rerank_endpoint.api_key_env` names on a `[rerank_endpoint]` gateway. The
+listed keys follow in order, sent in the same header to the same destination.
+The rules are those of the [embedding API key fallback](#embedding-api-key-fallback),
+through the same code: a failure that would move an embedding call to its next
+key moves the search to the next key, and any other failure, such as a bad
+request, a rejected key, an outage or a timeout, ends the search at once and
+keeps the fused order.
+
+The keys one search tries share its foreground LLM slot, its request body, one
+`rerank` workload record and the `rerank_timeout_secs` budget: a later key gets
+only the time the earlier ones left. Whichever key sends it, the request never
+follows a redirect and no upstream error body leaves the adapter. A loopback
+test origin on the direct path gets no key, the listed ones included.
+
+Each name is read once from the environment snapshot `Config::load` takes. A
+missing or empty variable stops `ai-memory serve` when it builds the reranker,
+naming the variable. A non-empty list is refused with a loopback gateway that
+has no `api_key_env`, since that gateway gets no credential, and ignored with a
+startup warning under any other reranker. The list lives in `config.toml`, like
+the other fallback lists. The server log names a key only by its position,
+never by its value.
 
 ## Health reporting
 

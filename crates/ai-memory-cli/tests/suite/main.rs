@@ -24,6 +24,7 @@ mod cross_origin_e2e;
 mod disconnect_profile;
 mod doctor_e2e;
 mod e2e_support;
+mod extension_backup;
 mod external_capture;
 mod external_capture_powershell;
 mod external_capture_ts;

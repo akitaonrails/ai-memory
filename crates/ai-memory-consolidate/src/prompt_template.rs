@@ -1,5 +1,5 @@
 //! Compile-time prompt assembly. The `## WIKILINKS` section is shared by the
-//! single, batch and bootstrap prompts; each `.md` carries a `{{wikilinks}}`
+//! single, batch, bootstrap and auto-improve prompts; each template carries a `{{wikilinks}}`
 //! line and the fragment's `{{sources}}` and `{{basis}}` slots take the per-prompt wording.
 //! Done in const evaluation so the prompts stay `const &str`.
 

@@ -17,6 +17,7 @@ them with paths other clients report unresolved.
 
 from __future__ import annotations
 
+import bisect
 import json
 import logging
 import os
@@ -25,6 +26,9 @@ import shutil
 import subprocess
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from string import ascii_lowercase, ascii_uppercase
+
+from ._alphanumeric import RANGES as _ALPHANUMERIC_RANGES
 
 log = logging.getLogger("ai_memory_hermes")
 
@@ -135,11 +139,25 @@ def _accepted_remote(identity: str) -> bool:
     )
 
 
+_ALPHANUMERIC_STARTS = tuple(start for start, _ in _ALPHANUMERIC_RANGES)
+
+
+def _rust_alphanumeric(c: str) -> bool:
+    """Rust's ``char::is_alphanumeric``, which the server names projects with.
+
+    Not ``str.isalnum``: that rejects vowel signs such as U+093E, which Rust
+    keeps, and follows the Python build's Unicode version (#3340).
+    """
+    cp = ord(c)
+    index = bisect.bisect_right(_ALPHANUMERIC_STARTS, cp) - 1
+    return index >= 0 and cp <= _ALPHANUMERIC_RANGES[index][1]
+
+
 def path_style_name(identity: str) -> str:
     """The canonical project name: the whole repository path without its host."""
     _, _, path = identity.partition("/")
     joined = "-".join(segment for segment in (path or identity).split("/") if segment)
-    kept = "".join(c if c.isalnum() or c in "-_." else "-" for c in joined)
+    kept = "".join(c if _rust_alphanumeric(c) or c in "-_." else "-" for c in joined)
     return re.sub(r"-{2,}", "-", kept).strip("-") or "repository"
 
 
@@ -344,7 +362,9 @@ def _wire_aliases(aliases: list[str] | None) -> str | None:
     return json.dumps(aliases, separators=(",", ":")) if aliases else None
 
 
-#: A selector's root and its components; Windows roots compare without case.
+# Native PathSelector folds only ASCII on Windows. Unicode lowercasing
+# would also collapse distinct routes such as Équipe and équipe.
+_ASCII_LOWER = str.maketrans(ascii_uppercase, ascii_lowercase)
 _Selector = tuple[str, tuple[str, ...]]
 
 
@@ -358,7 +378,7 @@ def _absolute_selector(raw: str) -> _Selector:
         parts = [part for part in value.split("/") if part]
         if len(parts) < 2:
             raise InvalidHomeRoutes
-        root, rest = f"unc:{parts[0]}/{parts[1]}".lower(), parts[2:]
+        root, rest = f"unc:{parts[0]}/{parts[1]}".translate(_ASCII_LOWER), parts[2:]
     elif re.match(r"[A-Za-z]:/", value):
         root, rest = f"drive:{value[0]}".lower(), value[3:].split("/")
     elif value.startswith("/"):
@@ -370,7 +390,7 @@ def _absolute_selector(raw: str) -> _Selector:
         if part == "..":
             del components[-1:]
         elif part not in ("", "."):
-            components.append(part if root == "posix" else part.lower())
+            components.append(part if root == "posix" else part.translate(_ASCII_LOWER))
     if not components:
         raise InvalidHomeRoutes
     return root, tuple(components)

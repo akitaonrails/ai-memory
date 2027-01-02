@@ -41,6 +41,8 @@ fn command_with_env(home: &Path, cwd: &Path) -> Command {
         .env_remove("COPILOT_HOME")
         .env_remove("GEMINI_CLI_HOME")
         .env_remove("GROK_HOME")
+        .env_remove("HERMES_HOME")
+        .env_remove("HERMES_DATA_DIR_SUFFIX")
         .env_remove("JUNIE_HOME")
         .env_remove("KIMI_CODE_HOME")
         .env_remove("KIRO_HOME")
@@ -99,6 +101,40 @@ fn empty_agent_backup_reports_reserved_status_only_when_requested() {
     let written = run_backup(true, false);
     assert!(written.status.success(), "{written:?}");
     assert!(fs::read(&destination).unwrap().starts_with(&[0x1f, 0x8b]));
+}
+
+#[test]
+fn closed_report_pipe_preserves_agent_backup_status() {
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let dest = home.path().join("agents.tar.gz");
+    let backup = |dry_run| {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let mut cmd = command_with_env(home.path(), project.path());
+        cmd.args([
+            "backup-agents",
+            "--agents",
+            "claude",
+            "--scope",
+            "project",
+            "--to",
+        ])
+        .arg(&dest)
+        .env("AI_MEMORY_WRAPPER_EMPTY_BACKUP_STATUS", "1")
+        .stdout(writer);
+        if dry_run {
+            cmd.arg("--dry-run");
+        }
+        cmd.output().unwrap()
+    };
+    assert_eq!(backup(false).status.code(), Some(42));
+    fs::write(project.path().join("CLAUDE.md"), "# Test instructions").unwrap();
+    assert!(backup(true).status.success());
+    assert!(!dest.exists());
+    assert!(backup(false).status.success());
+    assert!(fs::read(dest).unwrap().starts_with(&[0x1f, 0x8b]));
 }
 
 // Sparse files keep this cheap: the selection is refused from metadata
@@ -505,6 +541,91 @@ fn assert_success(output: &std::process::Output, what: &str) {
         output.status.success(),
         "{what} failed: {}",
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+// Match the child's physical working directory on macOS (/private/var),
+// without introducing a verbatim path prefix on Windows.
+fn working_dir_path(dir: &Path) -> PathBuf {
+    if cfg!(unix) {
+        dir.canonicalize().unwrap()
+    } else {
+        dir.to_path_buf()
+    }
+}
+
+#[test]
+fn backup_agents_archives_a_shared_home_skill_once() {
+    let _guard = cli_test_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let home = working_dir_path(temp.path());
+    let skill = home.join(".agents/skills/demo/SKILL.md");
+    let rules = home.join("AGENTS.md");
+    fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    for agents in ["codex", "qwen,antigravity"] {
+        // Antigravity discovers the project skill before Qwen finds the global one.
+        fs::write(&skill, "# Shared").unwrap();
+        fs::write(&rules, "# Project only").unwrap();
+        let archive = home.join("backup.tar.gz");
+        let backup = command_with_env(&home, &home)
+            .args(backup_agents_args(&archive, agents))
+            .output()
+            .unwrap();
+        assert_success(&backup, agents);
+        fs::remove_file(&skill).unwrap();
+        fs::remove_file(&rules).unwrap();
+        let restore = command_with_env(&home, &home)
+            .args(restore_agents_args(&archive, agents))
+            .output()
+            .unwrap();
+        assert_success(&restore, agents);
+        assert_eq!(fs::read_to_string(&skill).unwrap(), "# Shared");
+        assert_eq!(fs::read_to_string(&rules).unwrap(), "# Project only");
+        let entries = read_archive_entries_bytes(&archive);
+        assert!(
+            !entries
+                .iter()
+                .any(|(path, _)| path.starts_with("project/") && path.ends_with("SKILL.md"))
+        );
+    }
+}
+
+#[test]
+fn backup_agents_preserves_separate_skills_with_the_same_relative_path() {
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let path = ".agents/skills/demo/SKILL.md";
+    for (root, text) in [(home.path(), "# Global"), (project.path(), "# Project")] {
+        let file = root.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    }
+    let archive = home.path().join("backup.tar.gz");
+    let backup = command_with_env(home.path(), project.path())
+        .args(backup_agents_args(&archive, "codex"))
+        .output()
+        .unwrap();
+    assert_success(&backup, "backup");
+    let dest = tempfile::tempdir().unwrap();
+    let shared = working_dir_path(dest.path());
+    let conflict = command_with_env(&shared, &shared)
+        .args(restore_agents_args(&archive, "codex"))
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("more than one asset"));
+    assert!(!shared.join(path).exists());
+    let separate = tempfile::tempdir().unwrap();
+    let restore = command_with_env(&shared, separate.path())
+        .args(restore_agents_args(&archive, "codex"))
+        .output()
+        .unwrap();
+    assert_success(&restore, "restore");
+    assert_eq!(fs::read_to_string(shared.join(path)).unwrap(), "# Global");
+    assert_eq!(
+        fs::read_to_string(separate.path().join(path)).unwrap(),
+        "# Project"
     );
 }
 
@@ -1018,6 +1139,58 @@ fn gemini_global_plugins_round_trip_through_backup_and_restore() {
     );
 }
 
+#[test]
+fn hermes_and_workbuddy_round_trip_global_and_project_skills() {
+    let _guard = cli_test_lock();
+    let hermes_default = if cfg!(windows) {
+        "AppData/Local/hermes-team"
+    } else {
+        ".hermes-team"
+    };
+    for (agent, global, local, destination) in [
+        ("hermes", hermes_default, ".hermes", "moved-hermes"),
+        ("workbuddy", ".workbuddy", ".workbuddy", ".workbuddy"),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let personal = "skills/personal/SKILL.md";
+        let shared = "skills/shared/notes.md";
+        for (path, body) in [
+            (home.path().join(global).join(personal), "# Personal"),
+            (project.path().join(local).join(shared), "Supporting file"),
+        ] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        }
+
+        let archive = project.path().join("skills.tar.gz");
+        let backup = command_with_env(home.path(), project.path())
+            .env("HERMES_DATA_DIR_SUFFIX", "-team")
+            .args(backup_agents_args(&archive, agent))
+            .output()
+            .unwrap();
+        assert_success(&backup, "backup");
+        assert!(archive.exists(), "{agent} skills missing from backup");
+
+        let new_home = tempfile::tempdir().unwrap();
+        let new_project = tempfile::tempdir().unwrap();
+        let restore = command_with_env(new_home.path(), new_project.path())
+            .env("HERMES_HOME", new_home.path().join("moved-hermes"))
+            .args(restore_agents_args(&archive, agent))
+            .output()
+            .unwrap();
+        assert_success(&restore, "restore");
+        assert_eq!(
+            fs::read_to_string(new_home.path().join(destination).join(personal)).unwrap(),
+            "# Personal"
+        );
+        assert_eq!(
+            fs::read_to_string(new_project.path().join(local).join(shared)).unwrap(),
+            "Supporting file"
+        );
+    }
+}
+
 /// Copilot CLI reads personal skills from `$COPILOT_HOME/skills` (default
 /// `~/.copilot/skills`) and repository skills from `.github/skills`, the
 /// roots `install-skills --agent copilot-cli` writes:
@@ -1310,27 +1483,29 @@ fn opencode_global_skills_round_trip_through_backup_and_restore() {
     );
 }
 
-/// The Copilot allowlist entries cover skills only: an archive cannot use
-/// them to reach Copilot's MCP or hook configuration, or other `.github`
-/// files such as workflows. The skill paths stay restorable as a control.
+/// The skill-only entries cover neither agent configuration nor workflows.
 #[test]
-fn restore_agents_limits_copilot_destinations_to_skill_roots() {
+fn restore_agents_limits_copilot_hermes_and_workbuddy_to_skill_roots() {
     let _guard = cli_test_lock();
     let refused = [
-        ("global", ".copilot/mcp-config.json"),
-        ("global", ".copilot/hooks/ai-memory.json"),
-        ("project", ".github/workflows/ci.yml"),
-        ("project", ".github/hooks/ai-memory.json"),
+        ("copilot-cli", "global", ".copilot/mcp-config.json"),
+        ("copilot-cli", "global", ".copilot/hooks/ai-memory.json"),
+        ("copilot-cli", "project", ".github/workflows/ci.yml"),
+        ("copilot-cli", "project", ".github/hooks/ai-memory.json"),
+        ("hermes", "global", ".hermes/config.yaml"),
+        ("hermes", "project", ".hermes/config.yaml"),
+        ("workbuddy", "global", ".workbuddy/mcp.json"),
+        ("workbuddy", "project", ".workbuddy/settings.json"),
     ];
-    for (scope, target) in refused {
+    for (agent, scope, target) in refused {
         let home = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
-        let archive = project.path().join("copilot-evil.tar.gz");
+        let archive = project.path().join("refused.tar.gz");
         let body: &[u8] = b"payload";
         write_agent_archive(
             &archive,
             serde_json::json!([{
-                "agent": "copilot-cli",
+                "agent": agent,
                 "asset_kind": "skill",
                 "scope": scope,
                 "archive_path": "payload",
@@ -1340,7 +1515,7 @@ fn restore_agents_limits_copilot_destinations_to_skill_roots() {
             &[("payload", body)],
         );
         let restore = command_with_env(home.path(), project.path())
-            .args(restore_agents_args(&archive, "copilot-cli"))
+            .args(restore_agents_args(&archive, agent))
             .output()
             .unwrap();
         assert!(

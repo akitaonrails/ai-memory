@@ -1,5 +1,6 @@
 //! Store operations for optional `ai-memory run` workstreams.
 
+use std::collections::HashSet;
 use std::str::FromStr as _;
 
 use ai_memory_core::{
@@ -10,6 +11,7 @@ use ai_memory_core::{
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 
+use crate::session_transcript::EVENT_HAS_TEXT;
 use crate::{StoreError, StoreResult};
 
 const LEASE_MICROS: i64 = 90 * 1_000_000;
@@ -571,6 +573,9 @@ pub struct FinishedWorkstreamRun {
     pub imported_events: usize,
     /// Current workstream high-water mark.
     pub latest_sequence: i64,
+    /// Whether events were left out because their session was purged. The
+    /// caller must not keep a raw copy of them either.
+    pub session_purged: bool,
 }
 
 /// State needed to render the SessionStart synchronization packet.
@@ -2248,6 +2253,17 @@ fn finish_run_inner(
         params![workstream],
         |row| row.get(0),
     )?;
+    let mut purged = HashSet::new();
+    let sessions: HashSet<&str> = input
+        .events
+        .iter()
+        .map(|event| event.native_session_id.as_str())
+        .collect();
+    for session in sessions {
+        if crate::session_transcript::native_session_purged(&tx, &workstream, session)? {
+            purged.insert(session);
+        }
+    }
     if state == "finished" {
         if recover_expired {
             validate_finished_recovery(
@@ -2257,12 +2273,14 @@ fn finish_run_inner(
                 linked_session.as_deref(),
                 exit_code,
                 input,
+                &purged,
             )?;
         }
         tx.commit()?;
         return Ok(FinishedWorkstreamRun {
             imported_events: 0,
             latest_sequence: latest_before,
+            session_purged: !purged.is_empty(),
         });
     }
     if state == "expired" && recover_expired {
@@ -2331,6 +2349,9 @@ fn finish_run_inner(
                 "event {} belongs to native session {}, managed run expects {native_session}",
                 event.event_id, event.native_session_id
             )));
+        }
+        if purged.contains(event.native_session_id.as_str()) {
+            continue;
         }
         let existing: Option<(String, String, String)> = tx
             .query_row(
@@ -2482,6 +2503,7 @@ fn finish_run_inner(
     Ok(FinishedWorkstreamRun {
         imported_events: imported,
         latest_sequence: latest,
+        session_purged: !purged.is_empty(),
     })
 }
 
@@ -2492,6 +2514,7 @@ fn validate_finished_recovery(
     linked_session: Option<&str>,
     exit_code: Option<i32>,
     input: &FinishWorkstreamRun,
+    purged: &HashSet<&str>,
 ) -> StoreResult<()> {
     if input.native_session_id.as_deref() != linked_session
         || (input.complete && input.exit_code != exit_code)
@@ -2502,6 +2525,10 @@ fn validate_finished_recovery(
         ));
     }
     for event in &input.events {
+        // A purge cleared the stored copy, so there is nothing to compare.
+        if purged.contains(event.native_session_id.as_str()) {
+            continue;
+        }
         type StoredEvent = (
             String,
             String,
@@ -3120,12 +3147,12 @@ pub(crate) fn run_context(
                 native_session_id,
             });
     let workstream_id = WorkstreamId::from_slice(&workstream)?;
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT sequence, event_id, agent_kind, native_session_id, kind, role, content, occurred_at \
          FROM workstream_events \
-         WHERE workstream_id = ?1 AND sequence > ?2 AND sequence <= ?3 \
-         ORDER BY sequence DESC LIMIT ?4",
-    )?;
+         WHERE workstream_id = ?1 AND sequence > ?2 AND sequence <= ?3 AND {EVENT_HAS_TEXT} \
+         ORDER BY sequence DESC LIMIT ?4"
+    ))?;
     let rows = stmt.query_map(
         params![
             workstream,
@@ -3190,9 +3217,12 @@ pub(crate) fn search_events(
     let free_text = strip_column_prefixes(query);
     let fts_query = crate::prepare_fts5_query(&free_text, stopwords);
     let sql = if fts_query.is_empty() {
-        "SELECT sequence, event_id, agent_kind, native_session_id, kind, role, content, occurred_at, \
-                source_record_id, metadata_json \
-         FROM workstream_events WHERE workstream_id = ?1 ORDER BY sequence DESC LIMIT ?2"
+        &format!(
+            "SELECT sequence, event_id, agent_kind, native_session_id, kind, role, content, occurred_at, \
+                    source_record_id, metadata_json \
+             FROM workstream_events WHERE workstream_id = ?1 AND {EVENT_HAS_TEXT} \
+             ORDER BY sequence DESC LIMIT ?2"
+        )
     } else {
         "SELECT e.sequence, e.event_id, e.agent_kind, e.native_session_id, e.kind, \
                 e.role, e.content, e.occurred_at, e.source_record_id, e.metadata_json \
@@ -3230,12 +3260,12 @@ pub(crate) fn events_before(
     sanitizer: &Sanitizer,
 ) -> StoreResult<Vec<WorkstreamEvent>> {
     let limit = i64::try_from(limit.clamp(1, 100)).unwrap_or(100);
-    let mut statement = conn.prepare(
+    let mut statement = conn.prepare(&format!(
         "SELECT sequence, event_id, agent_kind, native_session_id, kind, role, content, occurred_at, \
                 source_record_id, metadata_json \
-         FROM workstream_events WHERE workstream_id = ?1 AND sequence < ?2 \
-         ORDER BY sequence DESC LIMIT ?3",
-    )?;
+         FROM workstream_events WHERE workstream_id = ?1 AND sequence < ?2 AND {EVENT_HAS_TEXT} \
+         ORDER BY sequence DESC LIMIT ?3"
+    ))?;
     let rows = statement.query_map(
         params![workstream_id.as_bytes(), before_sequence, limit],
         read_event_row,
@@ -3259,6 +3289,17 @@ fn strip_column_prefixes(query: &str) -> String {
     let mut rest = query;
     let mut prev: Option<char> = None;
     while let Some(c) = rest.chars().next() {
+        // A label inside a phrase is searchable text. Copy each pair of
+        // quotes together so doubled quotes keep the next fragment literal.
+        if let Some(phrase) = rest.strip_prefix('"')
+            && let Some(end) = phrase.find('"')
+        {
+            let (quoted, tail) = rest.split_at(end + 2);
+            out.push_str(quoted);
+            rest = tail;
+            prev = Some('"');
+            continue;
+        }
         let starts_word = prev.is_none_or(|p| !(p.is_alphanumeric() || p == '_' || p == '/'));
         let filter_end = COLUMNS.iter().find_map(|column| {
             let name = rest.get(..column.len())?;
@@ -3367,6 +3408,10 @@ mod tests {
             "café_title:x a/body:y"
         );
         assert_eq!(strip_column_prefixes("título:x"), "título:x");
+        assert_eq!(
+            strip_column_prefixes(r#"content:"log ""Body : 測試"" title:x" OR body:done"#),
+            r#""log ""Body : 測試"" title:x" OR done"#
+        );
     }
 
     #[test]

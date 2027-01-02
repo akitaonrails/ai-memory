@@ -129,7 +129,7 @@ fn run_value_flags() -> Vec<String> {
 #[derive(Debug, Parser)]
 #[command(name = "ai-memory", version, about, long_about = None)]
 pub struct Cli {
-    /// Language for human output (en, pt-BR, es-AR or zh-CN).
+    /// Language for human output (en, pt-BR, es-AR, zh-CN or tr).
     #[arg(long, global = true)]
     pub language: Option<ai_memory_core::i18n::Language>,
     /// Override the data directory.
@@ -392,11 +392,14 @@ pub enum Command {
     /// Permanently delete ONE session and everything derived from it.
     ///
     /// Removes the session row, its observations, the handoffs it authored,
-    /// its derived wiki page (every version) and their embeddings — scoped
+    /// the messages it sent, the transcript managed runs imported for it, its
+    /// derived wiki page (every version) and their embeddings — scoped
     /// strictly to the named workspace and project. Handoffs this session
     /// only *accepted* are left alone: their text belongs to the session that
     /// wrote them.
     PurgeSession(PurgeSessionArgs),
+    /// Preview heuristic summaries or queue selected sessions for LLM consolidation.
+    ConsolidateBackfill(ConsolidateBackfillArgs),
     /// Preview or backfill deterministic summary pages for ended sessions.
     BackfillSessionSummaries(BackfillSessionSummariesArgs),
     /// Rename a project within its workspace. No files move on disk —
@@ -563,12 +566,12 @@ pub struct RunArgs {
     /// config.toml or `AI_MEMORY_RUN_EXIT_PROMPT=false`.
     #[arg(long)]
     pub no_exit_prompt: bool,
-    /// Refuse to launch when the ai-memory server is unreachable, restoring
-    /// the pre-degraded-launch fail-closed behavior. Without this flag an
-    /// unreachable server downgrades the launch: the harness still starts
-    /// (hooks spool locally, no workstream lease or context is delivered) and
-    /// the child's exit code is returned. Also set with `run.require_server
-    /// = true` in config.toml or `AI_MEMORY_RUN_REQUIRE_SERVER=true`.
+    /// Refuse to launch when the ai-memory server is unreachable. Launches
+    /// selected by project ID always require the server. By default, launches
+    /// selected by name can continue offline with local hook spooling, without
+    /// a workstream lease or context, and return the child's exit code. Also
+    /// set with `run.require_server = true` in config.toml or
+    /// `AI_MEMORY_RUN_REQUIRE_SERVER=true`.
     #[arg(long)]
     pub require_server: bool,
     /// Apply a named env-only launch profile from
@@ -943,6 +946,9 @@ pub struct MessageListArgs {
     /// List sent, still-cancellable mail instead of the inbox.
     #[arg(long)]
     pub outbox: bool,
+    /// Omit message bodies and evidence; report their lengths instead.
+    #[arg(long)]
+    pub omit_body: bool,
     /// Maximum messages to list.
     #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u16).range(1..=200))]
     pub limit: u16,
@@ -1820,6 +1826,26 @@ pub struct PurgeProjectArgs {
     pub compact: bool,
 }
 
+/// Arguments for `consolidate-backfill`.
+#[derive(Debug, Args)]
+pub struct ConsolidateBackfillArgs {
+    /// Workspace name.
+    #[arg(long)]
+    pub workspace: String,
+    /// Project name.
+    #[arg(long)]
+    pub project: String,
+    /// Minimum number of retained observations.
+    #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..))]
+    pub min_observations: u32,
+    /// Maximum number of sessions in this batch.
+    #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=100))]
+    pub limit: u32,
+    /// Queue this session UUID. Repeat for more sessions. Omit for a read-only preview.
+    #[arg(long)]
+    pub confirm: Vec<ai_memory_core::SessionId>,
+}
+
 /// Arguments for `backfill-session-summaries`.
 #[derive(Debug, Args)]
 pub struct BackfillSessionSummariesArgs {
@@ -2202,7 +2228,7 @@ pub struct BootstrapArgs {
     pub project: Option<String>,
     /// Maximum total tokens of source text sent to the LLM in one
     /// run. When the collected sources exceed this, lower-priority
-    /// inputs (older git commits, then code module headers, then
+    /// inputs (code module headers, then older git commits, then
     /// docs) are dropped first. Default is 150K, so the model sees as
     /// much of your project as possible; with chunking on (the
     /// default), each call carries at most `--chunk-input-tokens` of
@@ -3096,6 +3122,9 @@ fn parse_finalizable_agent(s: &str) -> Result<ai_memory_core::AgentKind, String>
 /// Arguments for `recover`.
 #[derive(Debug, Args)]
 pub struct RecoverArgs {
+    /// Exit with status 1 if the server is unreachable or recovery is incomplete.
+    #[arg(long)]
+    pub strict: bool,
     /// Print the machine-readable report as JSON on stdout.
     #[arg(long)]
     pub json: bool,
@@ -4762,6 +4791,40 @@ mod tests {
             Cli::try_parse_from(["ai-memory", "finalize-session", "--agent", "hermez"]).is_err(),
             "an unknown agent must be rejected, not silently accepted as Other"
         );
+    }
+
+    #[test]
+    fn consolidate_backfill_defaults_to_preview_and_requires_explicit_ids() {
+        let base = [
+            "ai-memory",
+            "consolidate-backfill",
+            "--workspace",
+            "default",
+            "--project",
+            "demo",
+        ];
+        let Command::ConsolidateBackfill(args) = Cli::try_parse_from(base).unwrap().command else {
+            panic!("expected consolidate-backfill")
+        };
+        assert!(args.confirm.is_empty());
+        assert_eq!((args.limit, args.min_observations), (20, 8));
+        assert!(Cli::try_parse_from(&base[..4]).is_err());
+        for args in [
+            vec!["--confirm"],
+            vec!["--confirm", "all"],
+            vec!["--min-observations", "0"],
+            vec!["--limit", "101"],
+        ] {
+            assert!(Cli::try_parse_from(base.into_iter().chain(args)).is_err());
+        }
+        let id = ai_memory_core::SessionId::new();
+        let value = id.to_string();
+        let args = base.into_iter().chain(["--confirm", value.as_str()]);
+        let Command::ConsolidateBackfill(parsed) = Cli::try_parse_from(args).unwrap().command
+        else {
+            panic!("expected consolidate-backfill")
+        };
+        assert_eq!(parsed.confirm, vec![id]);
     }
 
     #[test]

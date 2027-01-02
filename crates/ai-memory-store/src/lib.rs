@@ -41,11 +41,14 @@ pub mod query_signals;
 mod reader;
 mod redact;
 mod redact_coverage;
+mod redact_names;
 pub use redact_coverage::REDACT_EXCLUDED_COLUMNS;
+pub use redact_names::RedactNameMatch;
 mod relink;
 mod retrieval_tuning;
 mod scope;
 mod session_consolidation;
+mod session_transcript;
 pub mod users;
 pub mod web_sessions;
 mod workstream;
@@ -6151,6 +6154,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn heuristic_backfill_rechecks_scope_page_and_queue_before_enqueue() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let writer = &store.writer;
+        let ws = writer.get_or_create_workspace("default").await.unwrap();
+        let proj = writer
+            .get_or_create_project(ws, "demo", None)
+            .await
+            .unwrap();
+        let other = writer
+            .get_or_create_project(ws, "other", None)
+            .await
+            .unwrap();
+        let now = jiff::Timestamp::now().as_microsecond();
+        let mut ids = Vec::new();
+        for (project, count) in [(proj, 3), (proj, 3), (other, 3), (proj, 2), (proj, 3)] {
+            let sid = aged_open_session(&store, ws, project, now - 100, count).await;
+            let mut page = sample_page(
+                ws,
+                project,
+                &format!("sessions/{sid}.md"),
+                "Synthetic work\n\n_Synthesised by ai-memory (M3, no-LLM heuristic)._\n",
+            );
+            page.tier = Tier::Episodic;
+            page.frontmatter_json = serde_json::json!({"session_id":sid});
+            let page_id = writer.upsert_page(page).await.unwrap();
+            if ids.len() < 4 {
+                writer.end_session(sid, Some(page_id)).await.unwrap();
+            }
+            ids.push(sid);
+        }
+        let preview = || {
+            store
+                .reader
+                .heuristic_consolidation_candidates(ws, proj, 3, 10)
+        };
+        let first = preview().await.unwrap();
+        assert_eq!(first.len(), 2);
+        assert_eq!(first, preview().await.unwrap());
+        assert_eq!(
+            store
+                .reader
+                .heuristic_consolidation_candidates(ws, proj, 3, 1)
+                .await
+                .unwrap(),
+            first[..1]
+        );
+        assert!(
+            writer
+                .enqueue_heuristic(ws, proj, 3, vec![])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            writer
+                .enqueue_heuristic(ws, proj, 3, ids[2..].to_vec())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        writer
+            .upsert_page(sample_page(
+                ws,
+                proj,
+                &format!("sessions/{}.md", ids[0]),
+                "edited",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            writer
+                .enqueue_heuristic(ws, proj, 3, ids.clone())
+                .await
+                .unwrap(),
+            vec![ids[1]]
+        );
+        assert!(
+            writer
+                .enqueue_heuristic(ws, proj, 3, ids)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(preview().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn summary_backfill_unlocks_retention_and_converges() {
         let tmp = TempDir::new().unwrap();
         let store = Store::open(tmp.path()).unwrap();
@@ -10402,7 +10493,7 @@ mod tests {
     /// search for `subrendering`, and `somebody: help` lost the word
     /// `somebody`.
     #[tokio::test]
-    async fn search_events_keeps_words_that_end_in_a_column_name() {
+    async fn search_events_only_strips_unquoted_column_prefixes_at_word_starts() {
         let tmp = TempDir::new().unwrap();
         let store = Store::open(tmp.path()).unwrap();
         let (ws, proj) = open_managed_scope(&store, "managed-search-words").await;
@@ -10432,6 +10523,8 @@ mod tests {
                         ),
                         managed_event("ev-2", AgentKind::Codex, "native-x", "somebody asked"),
                         managed_event("ev-3", AgentKind::Codex, "native-x", "unrelated"),
+                        managed_event("ev-4", AgentKind::Codex, "native-x", "title: release notes"),
+                        managed_event("ev-5", AgentKind::Codex, "native-x", "release notes"),
                     ],
                 ),
             )
@@ -10461,6 +10554,9 @@ mod tests {
         assert_eq!(search("somebody:").await, ["ev-2"]);
         // A real column prefix is still stripped, including inside a group.
         assert_eq!(search("(title:somebody)").await, ["ev-2"]);
+        // Inside a phrase, "title" is part of the event text.
+        assert_eq!(search(r#""title: release notes""#).await, ["ev-4"]);
+        assert_eq!(search(r#"body:"title: release notes""#).await, ["ev-4"]);
     }
 
     #[tokio::test]

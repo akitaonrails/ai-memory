@@ -69,8 +69,19 @@ sanitizer can write (`:literal`, `EDACTED:l`, `D:api_key`). Otherwise piping
 quotes the value. `Sanitizer::with_literal` replaces it with
 `[REDACTED:literal]` after control characters are stripped and before any
 rule runs, so no allowlist entry, configured or passed with `--allow-text`,
-can keep it. The value lives only in that request's sanitizer: it is never
-logged, written to the audit log, or echoed in the report.
+can keep it. The value loses its control characters first, as stored text
+does, or it could never match. The value lives only in that request's
+sanitizer: it is never logged, written to the audit log, or echoed in the
+report.
+
+A stored copy does not always look like the value that was typed. The search
+also finds it inside one or two layers of JSON string escapes (a tool result
+kept as JSON, and JSON text quoted inside one), percent-encoded in whole or
+in part with hex in either case, and with `+` for a space. The stored bytes of
+the copy are replaced, whichever form it has. Query signals and entity
+names keep a lowercased copy of what was captured, with each run of
+whitespace collapsed to one space, so their walks also look for the value
+folded the same way. Base64, compressed and split copies are not found.
 
 ## Audit
 
@@ -94,6 +105,16 @@ retrieval history, the handoff or message id, the workstream id, the page
 path). The report never contains the matched text or the value around it,
 and the value is never accepted as an argument.
 
+A name can hold the credential itself: a page called `notes/<token>.md`, or a
+project named after one. In the report and in the server log, the path
+segments that carry it are printed as `[REDACTED:name]` and the others stay
+readable. `Sanitizer::mask_name` applies the check that refuses such a path
+for a new page, plus the piped value. A plain `scrub` would also hide
+ordinary names like `ops/.aws-setup.md`.
+
+`names` counts, by table and column, the rows whose name or key carries a
+credential (see [Names and keys](#names-and-keys)).
+
 It also lists the wiki files it read (hook ledgers and proposal sidecars),
 the copies it found but cannot rewrite, what is left after an apply, and
 the reasons a copy may remain, and it tells the operator to rotate the
@@ -109,18 +130,21 @@ list of live pages to rewrite, one small entry per matching page.
 
 A run is `complete` only when nothing this server can see still matches
 its rules or the value. It only counts what the rules can match: a copy
-stored in a form they do not recognize (base64, split across lines, escaped)
-is not detected. Otherwise `incomplete` names why, with stable codes:
+stored in a form they do not recognize (base64, compressed, split across
+lines) is not detected. The built-in rules look through one layer of JSON
+string escapes, one less than the search for a piped value. Otherwise `incomplete` names why, with stable codes:
 
 | Code | Meaning |
 |---|---|
 | `matches_found` | a preview found matches |
 | `matches_remain` | the scan after an apply still found some (a page changed or whose file was missing, a write that failed) |
 | `files_unreadable` | a project's event ledgers or proposal sidecars could not be listed or read (a confinement refusal, an unreadable directory), so the run cannot tell whether they hold a match; `files_unreadable` in the report names the workspace, project and file kind |
-| `git_history` | a wiki commit still holds a match |
+| `git_history` | a wiki commit still holds a match, in a file, a file name or its message |
 | `git_history_unscanned` | the history scan stopped at its commit cap or failed |
+| `names_match` | a path, a name or a key carries a match; `names` says which column |
 | `raw_segments` | a managed-run transcript segment holds a match |
-| `free_pages` | rows were rewritten and no compaction ran in the same request |
+| `free_pages` | old bytes of rows that a redaction rewrote, or that a purge, a page delete or a retention sweep deleted, are still in the database file, and no compaction ran in this request |
+| `wal_busy` | the compaction ran, but a reader kept the WAL from being truncated, so the old bytes may still be there |
 
 The CLI exits 0 for a complete run, 3 when a copy may remain, and 1 on an
 error (a refused scope, value or caller). An apply re-runs the full preview
@@ -129,9 +153,26 @@ after the last write, so `matches_remain` reflects the state the command
 left rather than the state it expected to leave.
 
 `--compact` (`compact: true`) runs the same rebuild-and-`VACUUM` as
-`ai-memory compact --confirm` after an apply that rewrote something, in the
-shared single-flight slot, and waits for it. Without it, or when another
-compaction holds the slot, `free_pages` is reported.
+`ai-memory compact --confirm` in the shared single-flight slot and waits for
+it. The command a preview prints includes the flag. Without it, or when
+another compaction holds the slot, `free_pages` is reported.
+
+The store remembers that a compaction is owed. Each batch that rewrites rows
+sets the row `redact_reclaim_pending` in `maintenance_scheduler_state` in the
+same transaction. So does every session, project, workspace and message purge,
+every page delete, and every retention sweep that deletes rows. Migration V132
+sets it once on a store upgraded with data in it, because nothing recorded
+the rows deleted before then. Only an FTS rebuild, a `VACUUM` and a WAL checkpoint
+that no reader blocked clears it. Any compaction counts, not only one that
+`redact` started. While the row is set, every run reports `free_pages`,
+previews included. Otherwise a second run would find no matches and
+call the store complete while the old bytes were still in the file.
+
+An apply that reports `names_match` sets the row too, after its own
+compaction: renaming or deleting what the name points at frees those bytes
+later. An apply with `--compact` always compacts, even when it finds nothing to
+rewrite, because rows deleted by a version older than 3.9 left bytes that
+nothing recorded.
 
 ## Stores covered
 
@@ -144,8 +185,8 @@ compaction holds the slot, `free_pages` is reported.
 | `workstreams`, `sessions` | `cwd`; `sessions.display_name` | in place, writer batch |
 | `retrieval_history`, `retrieval_history_hits`, `query_page_signals` | `query`, `notice`, `filters`; `explanation`; `query_text` | in place, writer batch |
 | `audit_log` | `detail` | in place, writer batch |
-| `profile_candidates` | `statement`, `quote`, `applies_to` | in place, writer batch |
-| `auto_improve_runs`, `_proposals`, `_proposal_events`, `_rejections`, `_scheduler_claims` | summaries, warnings, bodies, titles, rationales, evidence, patches, decision reasons, event details, last errors | in place, writer batch; `body_sha256` recomputed |
+| `profile_candidates` | `statement`, `quote`, `applies_to` | the row is deleted (below) |
+| `auto_improve_runs`, `_proposals`, `_proposal_events`, `_rejections`, `_scheduler_claims` | summaries, warnings, bodies, titles, rationales, evidence, patches, decision reasons, event details, last errors; `config_json` (JSON), which holds eval command output | in place, writer batch; `body_sha256` recomputed |
 | `session_consolidation_jobs`, `consolidation_chunk_progress`, `bootstrap_chunk_progress` | `last_error`; `extraction_json`; `pages_json`, `rationale` | in place, writer batch |
 | `page_feedback`, `page_embed_failures` | `reason`; `detail` | in place, writer batch |
 | live pages (`is_latest = 1`) | markdown file and row | `Wiki::write_page_if` |
@@ -162,8 +203,8 @@ scoped run never reaches them, nor another project's rows.
 
 `redact_coverage.rs` lists every `TEXT` or `BLOB` column the run does not
 walk, each with a reason: an id, a digest, a vector, an enum or kind, an
-actor, a key, a path, scope, provider name, a native harness id, config,
-a timestamp, or a credential hash. A store test opens a fully migrated
+actor, a key, a path, scope, provider name, a native harness id, a
+timestamp, or a credential hash. A store test opens a fully migrated
 database, enumerates every column of every table (`pragma table_info`,
 skipping SQLite's own tables, the refinery history and the FTS virtual
 tables with their shadow tables, which the triggers keep in step) and fails
@@ -184,6 +225,30 @@ a leaked name to `[REDACTED:<kind>]` could collide with another redacted
 entity, and a redacted name does not help retrieval. The row is
 deleted (its links cascade) and the next consolidation rebuilds what the
 pages still support.
+
+### Profile candidates are deleted too
+
+A candidate's `topic_key` is built from the sorted words of its statement, so
+it keeps the words of a credential after the statement is redacted. The
+candidate is deleted, and so is the `profile_entry_ledger` row with the same
+key when the match was in the statement and no other candidate has that key.
+While another project's candidate has it, the ledger row may be the record that
+a user removed the entry, and deleting it would let the next harvest write that
+statement into a page again. A ledger row whose candidate was
+already gone keeps its key, and the run cannot recognize a credential in it.
+
+### Names and keys
+
+Page paths, link targets, project and workspace names, workstream names,
+harness session ids and account names are lookup keys. Rewriting one would
+change what it points at, so the run leaves them alone. It scans them, and a
+match is counted in `names` and reported as `names_match`. To remove one,
+rename the project, or delete the page, and run it again with `--compact`. A
+page with no title or heading of its own is titled after its file name; its
+rewrite stores the redacted title in the frontmatter, or every run would find
+the page again. A scoped run reads the names
+of its own project; account names belong to no project and are read only by a
+run without a scope.
 
 ### Proposals and their sidecars
 
@@ -342,12 +407,15 @@ These copies are searched and reported, and keep the run incomplete
   by the SHA-256 of its bytes, so a rewrite would break the name it is
   addressed by. Nothing reads them back: `workstream_events` holds the
   indexed copy, which is redacted. The run scans the segments recorded for
-  the scope (only plain relative paths under `raw/`) and lists those that
-  match, so the operator can delete them.
+  the scope (only plain relative paths under `raw/`) and every other file in
+  the segment directories of its workstreams, because a repeated upload can
+  leave a segment that no event records. It lists those that match, so the
+  operator can delete them.
 
 ## Not covered
 
 - Backups, client spools, server and client logs, and any copy outside the
   data directory. The report lists them on every run.
-- A WAL that a reader holds open past the compaction. `compact` truncates
-  the WAL when it can; a strict mode that re-checks afterwards is open.
+- Copies encoded as base64, compressed or split, and a credential that sits
+  behind two layers of JSON escapes when only a rule, not a piped value, looks
+  for it.

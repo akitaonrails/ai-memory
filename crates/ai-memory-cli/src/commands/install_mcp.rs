@@ -1324,10 +1324,6 @@ pub(crate) fn copilot_home_in(env_override: Option<std::ffi::OsString>) -> Resul
 
 /// JetBrains Junie CLI's home directory: `$JUNIE_HOME` when set to a
 /// non-empty absolute path, otherwise `~/.junie`.
-pub(crate) fn junie_home() -> Result<PathBuf> {
-    junie_home_in(std::env::var_os("JUNIE_HOME"))
-}
-
 pub(crate) fn junie_home_in(env_override: Option<std::ffi::OsString>) -> Result<PathBuf> {
     if let Some(dir) = crate::commands::path_util::agent_config_home(env_override) {
         return Ok(dir);
@@ -7763,6 +7759,7 @@ mod tests {
             Language::English,
             Language::PortugueseBrazil,
             Language::SpanishArgentina,
+            Language::Turkish,
         ] {
             let i18n = Localizer::new(language);
             let text = crate::localization::format(
@@ -8106,7 +8103,7 @@ mod tests {
 
     #[test]
     fn swival_project_root_matches_git_toml_and_fallback_rules() {
-        let tmp = tempfile::TempDir::new().unwrap();
+        let tmp = ai_memory_test_support::tempdir_outside_any_checkout();
         let git_root = tmp.path().join("git-project");
         let git_nested = git_root.join("a").join("b");
         fs::create_dir_all(git_root.join(".git")).unwrap();

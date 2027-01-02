@@ -32,11 +32,13 @@ const mutations = {
   'disable-session-live-refresh': {test: 'session-live-usage', from: 'timer=setTimeout(refresh,10000);', to: 'timer=0;'},
   'steal-session-select-key': {test: 'session-scrubber-select', from: 'tag === "TEXTAREA" || tag === "SELECT" || event.metaKey', to: 'tag === "TEXTAREA" || event.metaKey'},
   'drop-usage-query': {test: 'call-history', from: 'new FormData(form).forEach(function(value,key){url.searchParams.set(key,value);});', to: 'void form;'},
+  'ignore-usage-history': {test: 'call-history', from: 'if(currentQuery!==queryKey(location))load(', to: 'if(false)load('},
+  'keep-filters-on-usage-history': {test: 'call-history', from: 'if(restore&&!timer){', to: 'if(false){'},
   'forget-theme': {test: 'themes', from: 'localStorage.setItem(key,selected)', to: 'void selected'},
   'resolve-fragments-at-mount': {test: 'fragment-navigation', from: 'link.href=currentPage+link.getAttribute("href")', to: 'link.href=document.baseURI+link.getAttribute("href")'},
   'steal-browser-shortcut': {test: 'tabs', from: 'if(event.altKey||event.ctrlKey||event.metaKey)return;', to: ''},
   'enable-send-while-pending': {test: 'delivery', from: 'button.disabled=sending||!toAgent', to: 'button.disabled=!toAgent'},
-  'enable-send-for-empty-project-after-request': {test: 'delivery', from: 'sending=false;updateSendButton();result.focus()', to: 'sending=false;button.disabled=false;result.focus()'},
+  'enable-send-for-empty-project-after-request': {test: 'delivery', from: 'sending=false;updateSendButton();', to: 'sending=false;button.disabled=false;'},
   'disable-release-auto-submit': {test: 'documentation', from: 'releaseSelect.form.requestSubmit();', to: 'void releaseSelect;'},
   'restore-stale-release-on-history': {test: 'documentation', from: 'releaseSelect.form.reset();', to: 'void releaseSelect;'},
   'show-false-inbox-alert': {test: 'mailbox-context', from: 'Inbox <span id="inbox-pending-count"', to: 'Inbox <small>NEW MESSAGE</small> <span id="inbox-pending-count"'},
@@ -333,15 +335,45 @@ async function main() {
       assert.equal(await cdp.evaluate('document.getElementById("message-access-token").value'), '');
       assert.equal(await cdp.evaluate('JSON.stringify({local:Object.entries(localStorage),session:Object.entries(sessionStorage)})'), storage);
       assert.equal(await cdp.evaluate('document.getElementById("message-body").value'), '');
+      assert.equal(await cdp.evaluate('document.getElementById("message-subject").value'), '');
+      assert.equal(await cdp.evaluate('document.getElementById("message-count").textContent'), '0 / 8,000');
       assert(await cdp.evaluate(`document.querySelector('#message-composer button[type=submit]').disabled`), 'An empty destination must remain disabled after completion');
       const messageId = (await cdp.evaluate('document.getElementById("message-result").textContent')).match(/[0-9a-f]{8}-[0-9a-f-]{27,}/i)?.[0];assert(messageId);
       const sent = await cdp.evaluate('document.querySelector("#message-result a").href');
       await cdp.goto(sent, '.mail-row');assert(await cdp.evaluate(`document.querySelector('.mail-row').textContent.includes('Review <script>window.fixtureXss=true</script>')&&!window.fixtureXss`));
-      const pop = agent => {
-        const result = spawnSync(binary, ['message','pop','--workspace','other','--project','app','--agent',agent,'--id',messageId,'--json'], {env: {...env, AI_MEMORY_SERVER_URL: base, AI_MEMORY_DATA_DIR: path.join(artifacts, 'client')}, encoding: 'utf8', timeout: 15000});
+      const pop = (agent, id = messageId) => {
+        const result = spawnSync(binary, ['message','pop','--workspace','other','--project','app','--agent',agent,'--id',id,'--json'], {env: {...env, AI_MEMORY_SERVER_URL: base, AI_MEMORY_DATA_DIR: path.join(artifacts, 'client')}, encoding: 'utf8', timeout: 15000});
         assert.equal(result.status, 0, 'Native message pop failed');return JSON.parse(result.stdout).message;
       };
       assert.equal(pop('codex'), null);const delivered = pop('gemini-cli');assert.equal(delivered.id, messageId);assert.equal(delivered.body, body);assert.equal(pop('gemini-cli'), null);
+
+      // Edit one field while the submitted copy is in flight. Both fields
+      // belong to the draft, including edits that still need shortening.
+      await cdp.goto(base + '/web/inbox?workspace=team&project=other', '#message-composer');
+      await changeScope('message-to-project', 'other', 'app');await chooseAgent('gemini-cli');
+      for (const field of ['message-subject', 'message-body']) {
+        await cdp.evaluate(`document.getElementById('message-access-token').value=${literal(token)};document.getElementById('message-subject').value='Original';document.getElementById('message-body').focus();document.getElementById('message-body').select()`);
+        await cdp.send('Input.insertText', {text: 'First'});
+        cdp.pausedMessage = null;cdp.delayMessages = true;
+        await cdp.evaluate(`document.querySelector('#message-composer button[type=submit]').click()`);
+        await until(() => !!cdp.pausedMessage, 'Message request was not issued');
+        await cdp.evaluate(`document.getElementById(${literal(field)}).focus();document.getElementById(${literal(field)}).select()`);
+        const editingBody = field === 'message-body';
+        const draft = editingBody ? '📬' + 'x'.repeat(8000) : 'Updated';
+        await cdp.send('Input.insertText', {text: draft});
+        cdp.delayMessages = false;
+        await cdp.send('Fetch.continueRequest', {requestId: cdp.pausedMessage});
+        await until(() => cdp.evaluate(`document.getElementById('message-result').classList.contains('send-success')`), 'Message was not queued');
+        assert.equal(await cdp.evaluate('document.getElementById("message-access-token").value'), '');
+        assert.equal(await cdp.evaluate('document.getElementById("message-subject").value'), editingBody ? 'Original' : draft);
+        assert.equal(await cdp.evaluate('document.getElementById("message-body").value'), editingBody ? draft : 'First');
+        assert.equal(await cdp.evaluate('document.getElementById("message-count").textContent'), editingBody ? '8001 / 8,000' : '5 / 8,000');
+        assert.equal(await cdp.evaluate('document.getElementById("message-body").validity.customError'), editingBody);
+        assert.equal(await cdp.evaluate('document.activeElement.id'), field);
+        const sentId = (await cdp.evaluate('document.getElementById("message-result").textContent')).match(/[0-9a-f]{8}-[0-9a-f-]{27,}/i)?.[0];assert(sentId);
+        const queued = pop('gemini-cli', sentId);
+        assert.equal(queued.subject, 'Original');assert.equal(queued.body, 'First');
+      }
     },
     async 'message-editing'() {
       const inbox = base + '/web/inbox?workspace=team&project=app';
@@ -487,6 +519,20 @@ async function main() {
       await tab('agents');await tab('tokens');
       await cdp.reload();assert.equal(await cdp.evaluate('document.querySelectorAll("[data-call-row]").length'),7);
       assert.equal(await cdp.evaluate('document.getElementById("call-sort").value'),'recent');
+      // Two visits to the same tab can have different searches in browser history.
+      await tab('agents');await tab('tokens');
+      await cdp.evaluate(`document.getElementById('call-filter').value='unique-tiny-model';document.getElementById('call-sort').value='tokens';document.getElementById('call-query').requestSubmit()`);
+      await until(()=>cdp.evaluate('document.querySelectorAll("[data-call-row]").length===1'),'The new search did not reset pagination');
+      await cdp.evaluate('history.go(-2)');
+      await until(()=>cdp.evaluate('new URL(location.href).searchParams.get("calls_offset")==="50"&&!document.getElementById("call-query").hasAttribute("aria-busy")'),'Back did not restore the second page URL');
+      assert.equal(await cdp.evaluate('document.querySelectorAll("[data-call-row]").length'),7,'Back showed the wrong response page');
+      assert.equal(await cdp.evaluate('document.getElementById("call-filter").value'),'','Back kept the newer response filter');
+      assert.equal(await cdp.evaluate('document.getElementById("call-sort").value'),'recent');
+      await cdp.evaluate('history.go(2)');
+      await until(()=>cdp.evaluate('new URL(location.href).searchParams.get("calls_q")==="unique-tiny-model"&&!document.getElementById("call-query").hasAttribute("aria-busy")'),'Forward did not restore the search URL');
+      assert.equal(await cdp.evaluate('document.querySelectorAll("[data-call-row]").length'),1,'Forward showed the wrong response page');
+      assert.equal(await cdp.evaluate('document.getElementById("call-filter").value'),'unique-tiny-model','Forward lost the newer response filter');
+      assert.equal(await cdp.evaluate('document.getElementById("call-sort").value'),'tokens');
       await cdp.goto(href+'/s/'+sid+'?limit=1&calls_q=unique-tiny-model','#token-usage');
       assert.equal(await cdp.evaluate('document.querySelectorAll("[data-call-row]").length'),1);
       assert(await cdp.evaluate('document.querySelector("[data-call-row]").textContent.includes("tiny-newest")'));
@@ -591,8 +637,18 @@ async function main() {
       assert(release.markdown.startsWith('## [3.2.2]'));assert(!release.markdown.includes('## [3.2.1]'));
       await cdp.goto(base + '/web/docs/changelog', '#release-version');
       assert.equal(await cdp.evaluate('document.querySelector(".docs-release button")'), null, 'JavaScript users should not need a submit button');
+      const changelog = (await (await request('/web/docs/changelog.md?release=all')).text()).split('\n');
       const selectedRelease = async version => {
-        await until(() => cdp.evaluate(`new URL(location.href).searchParams.get('release')===${literal(version)}&&document.readyState==='complete'&&document.getElementById('release-version')?.value===${literal(version)}&&document.querySelector('.docs-article h2')?.textContent.startsWith(${literal('[' + version + ']')})`), 'Release selection did not load ' + version);
+        const reference = `[${version}]: `;
+        const href = changelog.find(line => line.startsWith(reference))?.slice(reference.length).trim();
+        assert(href, 'Missing changelog link for ' + version);
+        await until(() => cdp.evaluate(`
+          new URL(location.href).searchParams.get('release') === ${literal(version)}
+          && document.readyState === 'complete'
+          && document.getElementById('release-version')?.value === ${literal(version)}
+          && document.querySelector('.docs-article h2 a')?.textContent === ${literal(version)}
+          && document.querySelector('.docs-article h2 a')?.href === ${literal(href)}
+        `), 'Release selection did not load ' + version);
         assert.equal(await cdp.evaluate('document.getElementById("release-version").value'), version);
         assert(await cdp.evaluate(`new URL(document.querySelector('.page-heading a').href).searchParams.get('release')===${literal(version)}&&Array.from(document.querySelectorAll('.docs-outline a')).every(a=>new URL(a.href).searchParams.get('release')===${literal(version)})`), 'Release links must match the displayed content');
       };
@@ -651,7 +707,7 @@ async function main() {
       assert(await cdp.evaluate(`document.querySelector('.mail-overview').textContent.includes('2 queued')&&document.querySelector('[data-mailbox-workspace="other"]').textContent.includes('1 queued')`), 'Collected messages must leave the queued counts');
     },
     async 'page-markdown'() {
-      const body = '\n# Page Markdown\n\n## Details\n\n*Notes* & examples.\n';
+      const body = '\n# Page Markdown\r\n\r\n## Details\n\n*Notes* & examples, including literal &#13;.\r\n';
       await request('/admin/write-page', {workspace: 'team', project: 'app', path: 'notes/share.md', body});
       await cdp.goto(project + '/p/notes/share.md', '[data-download-markdown]');
       await cdp.send('Browser.setDownloadBehavior', {behavior: 'allow', downloadPath: artifacts});
@@ -669,7 +725,7 @@ async function main() {
           const child=launch(binary,['--data-dir',path.join(artifacts,'fragment-server-'+port),'serve','--transport','http','--bind',`127.0.0.1:${port}`,'--enable-web','--no-watcher','--base-path',mount.prefix,'--web-slug',mount.slug,'--workspace','team','--project','app'],env,'fragment-server-'+port+'.log');
           await until(async()=>{assert(child.exitCode===null,'Fragment fixture server exited');try{return(await fetch(mount.origin+mount.prefix+'/healthz')).ok;}catch{return false;}},'Fragment fixture server failed to start');
         }
-        const body='# Fragment fixture\n\n## Start\n\n[section link](#section) [other page](concepts/other.md#section) [external](https://example.invalid/#section)\n\nFootnote[^note].\n\n## Section\n\nSection content.\n\n[^note]: Footnote text. [return](#start)\n';
+        const body='# Fragment fixture\n\n## Start\n\n[section link](#section) [other page](concepts/other.md#section) [external](https://example.invalid/#section)\n\nFootnote[^note] and another[^section].\n\n## Section\n\nSection content.\n\n[^note]: Footnote text. [return](#start)\n\n[^section]: Second definition.\n';
         const response=await fetch(mount.origin+mount.prefix+'/admin/write-page',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json','X-Ai-Memory-UI':'1'},body:JSON.stringify({workspace:'team',project:'app',path:'concepts/anchors.md',title:'Fragment fixture',body})});
         assert(response.ok,'Fragment fixture page write failed');
         await cdp.send('Network.setCookie',{name:'ai_memory_auth',value:token,url:mount.origin,httpOnly:true,sameSite:'Strict'});
@@ -684,9 +740,11 @@ async function main() {
         assert.equal(await cdp.evaluate('document.querySelector(".footnote-reference a").href'),current+'#note','A footnote reference must stay on its page');
         assert.equal(await cdp.evaluate('document.getElementById("skip-link").href'),current+'#main-content');
         await cdp.evaluate(`window.fragmentNavigationMarker=true;Array.from(document.querySelectorAll('article a')).find(a=>a.textContent==='section link').click()`);
-        await until(()=>cdp.evaluate(`location.href===${literal(current+'#section')}&&document.querySelector(':target')?.id==='section'`),'Body anchor did not navigate to the section');
+        await until(()=>cdp.evaluate(`location.href===${literal(current+'#section')}&&document.querySelector('h2#section:target')!==null`),'Body anchor did not navigate to the section');
         await cdp.evaluate('document.querySelector(".footnote-reference a").click()');
-        await until(()=>cdp.evaluate(`location.href===${literal(current+'#note')}&&document.querySelector(':target')?.id==='note'`),'Footnote reference did not navigate to its definition');
+        await until(()=>cdp.evaluate(`location.href===${literal(current+'#note')}&&document.querySelector('.footnote-definition#note:target')!==null`),'Footnote reference did not navigate to its definition');
+        await cdp.evaluate('document.querySelectorAll(".footnote-reference a")[1].click()');
+        await until(()=>cdp.evaluate(`document.querySelector('.footnote-definition:target')?.textContent.includes('Second definition.')`),'A footnote sharing a heading ID must reach its definition');
         await cdp.evaluate(`Array.from(document.querySelectorAll('article a')).find(a=>a.textContent==='return').click()`);
         await until(()=>cdp.evaluate(`location.href===${literal(current+'#start')}&&document.querySelector(':target')?.id==='start'`),'Footnote backlink did not navigate back');
         await cdp.evaluate('document.getElementById("skip-link").click()');

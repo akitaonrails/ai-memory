@@ -68,7 +68,7 @@ async fn replay_refuses_legacy_partial_and_terminal_drop_acknowledgements() {
 
 #[tokio::test]
 async fn import_failures_are_errors_in_human_json_and_quiet_modes() {
-    for partial in [false, true] {
+    for imported in 0..=2_usize {
         let home = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
         let cwd = std::fs::canonicalize(project.path()).unwrap();
@@ -94,7 +94,9 @@ async fn import_failures_are_errors_in_human_json_and_quiet_modes() {
         let app = Router::new().route(
             "/hook/batch",
             post(move |Json(items): Json<Vec<Value>>| async move {
-                if partial && items[0]["url"].as_str().unwrap().contains("99999999") {
+                if imported == 2
+                    || (imported == 1 && items[0]["url"].as_str().unwrap().contains("99999999"))
+                {
                     let results = (0..items.len())
                         .map(|index| json!({"index": index, "outcome": "stored"}))
                         .collect::<Vec<_>>();
@@ -111,7 +113,7 @@ async fn import_failures_are_errors_in_human_json_and_quiet_modes() {
             }),
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        for mode in ["human", "json", "quiet"] {
+        for mode in ["human", "json", "quiet", "closed", "closed-json"] {
             let data = tempfile::tempdir().unwrap();
             let mut cmd = crate::e2e_support::hermetic(env!("CARGO_BIN_EXE_ai-memory"));
             cmd.current_dir(&cwd)
@@ -126,31 +128,50 @@ async fn import_failures_are_errors_in_human_json_and_quiet_modes() {
                     "fixture",
                     "--force",
                 ]);
-            if mode == "json" {
+            if matches!(mode, "json" | "closed-json") {
                 cmd.arg("--json");
             }
             if mode == "quiet" {
                 cmd.args(["--auto", "--quiet"]);
             }
-            let output = tokio::process::Command::from(cmd).output().await.unwrap();
+            let mut command = tokio::process::Command::from(cmd);
+            let output = if mode.starts_with("closed") {
+                // Close before spawning so the report always hits a broken pipe.
+                let (read, write) = std::io::pipe().unwrap();
+                drop(read);
+                command
+                    .stdout(std::process::Stdio::from(write))
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap()
+                    .wait_with_output()
+                    .await
+                    .unwrap()
+            } else {
+                command.output().await.unwrap()
+            };
             let stdout = String::from_utf8(output.stdout).unwrap();
             let stderr = String::from_utf8(output.stderr).unwrap();
-            assert!(
-                !output.status.success(),
-                "{mode}, partial={partial}: falsely succeeded: {stdout}"
+            assert_eq!(
+                output.status.code(),
+                Some(i32::from(imported < 2)),
+                "{mode}, imported={imported}: {stdout} {stderr}"
             );
-            assert!(
-                stderr.contains("injected batch failure"),
-                "failure detail lost: {stderr}"
-            );
+            if imported < 2 {
+                assert!(
+                    stderr.contains("injected batch failure"),
+                    "failure detail lost: {stderr}"
+                );
+                assert!(stderr.contains("failed to import"), "{stderr}");
+            }
             if mode == "json" {
                 let report: Value = serde_json::from_str(&stdout).unwrap();
                 assert_eq!(report["selected"], 2);
-                assert_eq!(report["imported_sessions"], usize::from(partial));
-                assert_eq!(report["failed_sessions"], if partial { 1 } else { 2 });
-            } else if mode == "quiet" {
+                assert_eq!(report["imported_sessions"], imported);
+                assert_eq!(report["failed_sessions"], 2 - imported);
+            } else if mode == "quiet" || mode.starts_with("closed") {
                 assert!(stdout.is_empty());
-            } else {
+            } else if imported < 2 {
                 assert!(
                     stdout.contains("failed"),
                     "human summary must include failures: {stdout}"

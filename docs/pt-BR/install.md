@@ -1350,6 +1350,7 @@ inteiros no ambiente do agente; nenhuma reexecução do `install-hooks` é neces
 | `AI_MEMORY_HOOK_HANDOFF_TIMEOUT_MINUTES` | 3 segundos | 60 minutos | o GET síncrono de handoff em `session-start` |
 | `AI_MEMORY_HOOK_START_BUDGET_MINUTES` | 3 segundos | 60 minutos | tempo total que `session-start` pode gastar aguardando o lock de drenagem e a limpeza |
 | `AI_MEMORY_HOOK_BACKGROUND_DRAIN_BUDGET_MINUTES` | 5 minutos | 60 minutos | tempo total que o assistente desacoplado `hook-drain` pode gastar após uma fronteira de drenagem em segundo plano |
+| `AI_MEMORY_HOOK_EPHEMERAL_DRAIN` | desativado | `1` | em workers efêmeros, o hook nativo tenta enviar o spool no próprio processo em `stop` e `session-end`, com 750 ms para obter o lock e enviar as requisições |
 | `AI_MEMORY_HOOK_INCREMENTAL_THRESHOLD` | 32 eventos | inteiro positivo | tamanho do backlog no spool que aciona uma drenagem incremental de 250 ms em `post-tool-use` |
 | `AI_MEMORY_HOOK_SPOOL_MAX_ATTEMPTS` | 8 passagens com falha | inteiro não negativo | passagens com falha na drenagem antes de descartar um evento; `0` desativa apenas descartes por contagem de tentativas |
 
@@ -2924,6 +2925,20 @@ As extensões do Pi e do OMP usam nomes de arquivo distintos (`ai-memory-pi.ts` 
 `ai-memory-omp.ts`) para que instalar uma nunca sobrescreva a outra. Elas
 não são intercambiáveis: apenas a do Pi faz a ponte das ferramentas MCP.
 
+O T3 Code roda o Pi numa cópia da conversa para sugerir o próximo prompt.
+Quando o T3 define `T3_PI_CACHE_SESSION_ID` com o ID da sessão ativa, a cópia
+registra as mesmas ferramentas MCP da sessão ativa, para que a lista de
+ferramentas bata com o prompt em cache. A previsão não captura nada e deixa os
+handoffs pendentes para a conversa real. Se o T3 não passar o ID, a extensão
+trata a cópia como uma sessão comum do Pi. Depois de atualizar, gere a extensão
+de novo com `ai-memory install-hooks --agent pi --apply` e recarregue o Pi.
+
+Quando `install-hooks --apply` reescreve uma das extensões, a cópia anterior
+fica em `<data dir>/backups/agent-extensions/`, fora do diretório de extensões,
+porque o Pi e o OMP avisam sobre todo arquivo que não é código-fonte ali. A
+mesma execução move para esse diretório as cópias `.bak-<timestamp>` que uma
+versão anterior deixou ao lado da extensão.
+
 Se as ferramentas do ai-memory estiverem ausentes, verifique o aviso de inicialização da extensão. A descoberta é executada quando a extensão carrega; uma falha em `initialize` ou `tools/list` não interrompe a captura do ciclo de vida, mas deixa as ferramentas indisponíveis. Inicie ou restaure o servidor, confira sua URL e credenciais e execute `/reload` no Pi para recarregar a extensão e redescobrir as ferramentas. Apenas iniciar uma nova sessão não repete a descoberta.
 
 #### OMP profiles
@@ -3765,8 +3780,10 @@ Use `ai-memory auth status` para verificar se um token está presente e
 > determinístico, portanto não defina `AI_MEMORY_LLM_MODEL` para este backend. Consolidação / lint /
 > exploração são tarefas de sumarização, então se o raciocínio padrão for muito pesado,
 > defina `AI_MEMORY_LLM_REASONING_EFFORT=none` ou `low` em vez disso, para que tokens de
-> pensamento ocultos não consumam o orçamento de JSON. Reserve raciocínio de alto esforço
-> para o seu agente de código.
+> pensamento ocultos não consumam o orçamento de JSON. Para mudar só uma tarefa, defina
+> `reasoning_effort` no perfil `[llm.<task>]` dela
+> ([esforço de raciocínio por tarefa](llm-provider-fallback.md#esforço-de-raciocínio-por-tarefa)).
+> Reserve raciocínio de alto esforço para o seu agente de código.
 
 ### Reutilização de credenciais do Codex
 

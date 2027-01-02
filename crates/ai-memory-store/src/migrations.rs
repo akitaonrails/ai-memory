@@ -320,7 +320,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 131);
+        assert_eq!(version, 133);
         run(&mut conn).unwrap();
     }
 
@@ -525,6 +525,26 @@ mod tests {
             );
             assert_eq!(result.is_ok(), accepted, "{value}");
         }
+    }
+
+    /// V132 owes a compaction on a store upgraded with data in it, whose old
+    /// deletes nothing recorded, and not on a fresh store.
+    #[test]
+    fn v132_owes_a_compaction_only_on_a_store_that_holds_data() {
+        let mut fresh = Connection::open_in_memory().unwrap();
+        run(&mut fresh).unwrap();
+        assert!(!crate::maintenance::redact_reclaim_pending(&fresh).unwrap());
+
+        let mut upgraded = Connection::open_in_memory().unwrap();
+        run_to(&mut upgraded, 131).unwrap();
+        upgraded
+            .execute_batch(
+                "INSERT INTO audit_log (at, op, detail) VALUES (1, 'purge_session', '{}');",
+            )
+            .unwrap();
+        assert!(!crate::maintenance::redact_reclaim_pending(&upgraded).unwrap());
+        run(&mut upgraded).unwrap();
+        assert!(crate::maintenance::redact_reclaim_pending(&upgraded).unwrap());
     }
 
     /// V131 lists either side of a mailbox newest first straight from an
@@ -4367,7 +4387,9 @@ mod tests {
         .unwrap();
         let arabic_matches = |conn: &Connection, table: &str| -> i64 {
             // A variant spelling: bare Alef where the stored text has Hamza.
-            let query = crate::fts_query::prepare_cjk_fts5_query("ادارة").unwrap();
+            let query =
+                crate::fts_query::prepare_cjk_fts5_query("ادارة", &crate::FtsStopwords::default())
+                    .unwrap();
             conn.query_row(
                 &format!("SELECT COUNT(*) FROM {table} WHERE {table} MATCH ?1"),
                 [query],

@@ -31,3 +31,25 @@ pub async fn run(config: &Config, args: BackfillSessionSummariesArgs) -> Result<
     println!("{}", serde_json::to_string(&report)?);
     Ok(())
 }
+
+/// Preview or enqueue selected heuristic summaries on the configured server.
+///
+/// # Errors
+/// Propagates endpoint, authorization and selection failures.
+pub async fn consolidate(config: &Config, args: crate::cli::ConsolidateBackfillArgs) -> Result<()> {
+    let endpoint = ServerEndpoint::for_checkout(config).await?;
+    let report: serde_json::Value = post_json(
+        &endpoint,
+        "/admin/sessions/consolidate-backfill",
+        &ai_memory_mcp::admin::ConsolidateBackfillRequest {
+            workspace: args.workspace,
+            project: args.project,
+            min_observations: args.min_observations,
+            limit: args.limit,
+            confirm: args.confirm,
+        },
+    )
+    .await?;
+    println!("{report}");
+    Ok(())
+}

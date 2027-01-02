@@ -677,9 +677,12 @@ fn first_text(response: &GeminiResponse) -> Option<String> {
 /// Gemini's `responseSchema` rejects Draft-2020-12 specifics: `$schema`,
 /// `$defs` / `definitions`, `$ref`, `additionalProperties`, `oneOf`,
 /// `allOf`, `const`, and assorted metadata. We inline all `$ref`s out
-/// of `$defs` / `definitions`, then recursively strip the keywords
-/// Gemini won't accept. `anyOf` is preserved (the only composition
-/// keyword Gemini accepts).
+/// of `$defs` / `definitions`, rewrite `oneOf` / `const` into Gemini's
+/// supported subset (string-constant `oneOf` unions collapse to
+/// `type: "string"` + `enum`, general `oneOf` rewrites to `anyOf`, and
+/// string `const` becomes a single-value `enum`), then recursively strip
+/// the remaining keywords Gemini won't accept. `anyOf` is preserved (the
+/// only composition keyword Gemini accepts).
 ///
 /// Finally we normalise `type` *arrays* (schemars emits `["string",
 /// "null"]` for `Option<T>`) into a single `type` plus `nullable: true`,
@@ -692,6 +695,7 @@ fn first_text(response: &GeminiResponse) -> Option<String> {
 pub fn prepare_schema_for_gemini(mut schema: serde_json::Value) -> LlmResult<serde_json::Value> {
     let defs = extract_defs(&mut schema);
     inline_refs(&mut schema, &defs, 0)?;
+    rewrite_one_of_and_const(&mut schema);
     strip_unsupported(&mut schema);
     normalize_nullable_types(&mut schema);
     Ok(schema)
@@ -753,6 +757,173 @@ fn inline_refs(
     Ok(())
 }
 
+/// Keys that only annotate a JSON Schema branch and impose no validation
+/// constraint (plus `const`/`enum`/`type` handled explicitly by the string-enum
+/// collapser).
+const STRING_ENUM_BRANCH_KEYS: &[&str] = &[
+    "const",
+    "enum",
+    "type",
+    "description",
+    "title",
+    "$comment",
+    "default",
+    "examples",
+    "readOnly",
+    "writeOnly",
+];
+
+fn push_unique_string(values: &mut Vec<serde_json::Value>, s: &str) {
+    if !values.iter().any(|v| v.as_str() == Some(s)) {
+        values.push(serde_json::Value::String(s.to_owned()));
+    }
+}
+
+fn extract_string_const_enum(
+    branches: &[serde_json::Value],
+) -> Option<(Vec<serde_json::Value>, bool)> {
+    let mut values = Vec::with_capacity(branches.len());
+    let mut nullable = false;
+
+    for branch in branches {
+        let obj = branch.as_object()?;
+        if !obj
+            .keys()
+            .all(|k| STRING_ENUM_BRANCH_KEYS.contains(&k.as_str()))
+        {
+            return None;
+        }
+        match (obj.get("const"), obj.get("enum")) {
+            (Some(_), Some(_)) => return None,
+            (Some(serde_json::Value::String(s)), None) => {
+                if let Some(ty) = obj.get("type")
+                    && ty.as_str() != Some("string")
+                {
+                    return None;
+                }
+                push_unique_string(&mut values, s);
+            }
+            (Some(serde_json::Value::Null), None) => {
+                if let Some(ty) = obj.get("type")
+                    && ty.as_str() != Some("null")
+                {
+                    return None;
+                }
+                nullable = true;
+            }
+            (Some(_), None) => return None,
+            (None, Some(serde_json::Value::Array(items))) if !items.is_empty() => {
+                if let Some(ty) = obj.get("type")
+                    && ty.as_str() != Some("string")
+                {
+                    return None;
+                }
+                for item in items {
+                    let s = item.as_str()?;
+                    push_unique_string(&mut values, s);
+                }
+            }
+            (None, Some(_)) => return None,
+            (None, None) => {
+                if obj.get("type").and_then(serde_json::Value::as_str) == Some("null") {
+                    nullable = true;
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+
+    if values.is_empty() {
+        return None;
+    }
+    Some((values, nullable))
+}
+
+fn json_value_schema_type(value: &serde_json::Value) -> Option<&'static str> {
+    match value {
+        serde_json::Value::Bool(_) => Some("boolean"),
+        serde_json::Value::Number(n) => Some(if n.is_i64() || n.is_u64() {
+            "integer"
+        } else {
+            "number"
+        }),
+        serde_json::Value::Array(_) => Some("array"),
+        serde_json::Value::Object(_) => Some("object"),
+        serde_json::Value::String(_) => Some("string"),
+        serde_json::Value::Null => None,
+    }
+}
+
+/// Convert `oneOf` and `const` (rejected by Gemini's OpenAPI-3 subset) into
+/// `enum` / `anyOf` before unsupported keywords are stripped.
+///
+/// `schemars` 1.x emits `oneOf` of `{"type": "string", "const": "..."}` entries
+/// for Rust unit enums whose variants carry doc comments (such as `Tier`,
+/// `PageKind`, and `SlotKind`). Without this pass, `strip_unsupported` deletes
+/// both `oneOf` and `const` and leaves an empty untyped schema object.
+fn rewrite_one_of_and_const(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            if let Some(serde_json::Value::Array(branches)) = map.remove("oneOf") {
+                if let Some((enum_values, nullable)) = extract_string_const_enum(&branches) {
+                    if !map.contains_key("anyOf") {
+                        map.insert("type".into(), serde_json::Value::String("string".into()));
+                        map.insert("enum".into(), serde_json::Value::Array(enum_values));
+                        if nullable {
+                            map.insert("nullable".into(), serde_json::Value::Bool(true));
+                        }
+                    }
+                } else if !branches.is_empty() && !map.contains_key("anyOf") {
+                    map.insert("anyOf".into(), serde_json::Value::Array(branches));
+                }
+            }
+
+            if let Some(const_val) = map.remove("const") {
+                match const_val {
+                    serde_json::Value::String(s) => {
+                        map.insert("type".into(), serde_json::Value::String("string".into()));
+                        map.entry("enum".to_string()).or_insert_with(|| {
+                            serde_json::Value::Array(vec![serde_json::Value::String(s)])
+                        });
+                    }
+                    serde_json::Value::Null => {
+                        map.remove("type");
+                        map.insert("nullable".into(), serde_json::Value::Bool(true));
+                    }
+                    other => {
+                        // Gemini's OpenAPI-3 Schema.enum only accepts string values;
+                        // preserve a compatible scalar type or infer from the literal,
+                        // overwriting array/`"null"` types that would mis-normalize.
+                        if let Some(inferred) = json_value_schema_type(&other) {
+                            let keep_existing = map
+                                .get("type")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|t| t != "null");
+                            if !keep_existing {
+                                map.insert(
+                                    "type".into(),
+                                    serde_json::Value::String(inferred.into()),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            for v in map.values_mut() {
+                rewrite_one_of_and_const(v);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for v in items {
+                rewrite_one_of_and_const(v);
+            }
+        }
+        _ => {}
+    }
+}
+
 const UNSUPPORTED_KEYS: &[&str] = &[
     "$schema",
     "$id",
@@ -790,56 +961,103 @@ fn strip_unsupported(value: &mut serde_json::Value) {
     }
 }
 
-/// Rewrite JSON-Schema `type` *arrays* into the single-value form Gemini
-/// requires.
+fn is_pure_null_branch(value: &serde_json::Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    let is_null_type = obj.get("type").and_then(serde_json::Value::as_str) == Some("null");
+    let is_null_only =
+        !obj.contains_key("type") && obj.get("nullable") == Some(&serde_json::Value::Bool(true));
+    if !is_null_type && !is_null_only {
+        return false;
+    }
+    obj.keys()
+        .all(|k| matches!(k.as_str(), "type" | "nullable" | "description" | "title"))
+}
+
+/// Rewrite JSON-Schema `type` *arrays*, scalar `"type": "null"`, and nullable
+/// `anyOf` branches into the OpenAPI-3 `nullable: true` shape Gemini requires.
 ///
-/// schemars encodes `Option<T>` as `type: ["<t>", "null"]` (Draft 2020-12).
-/// Gemini's `responseSchema` only accepts a single `type` string, so it
-/// rejects the array with `400 INVALID_ARGUMENT … "type" … Proto field is
-/// not repeating, cannot start list`. We collapse each such array:
-///
-/// - `["<t>", "null"]` → `type: "<t>"`, `nullable: true`
-/// - `["null"]` (or empty) → drop `type`, keep `nullable: true`
-/// - a genuine multi-type union → `anyOf` of single-`type` schemas
-///   (plus `nullable: true` when `"null"` was present)
-///
-/// `anyOf` is the only composition keyword Gemini accepts, so the union
-/// fallback stays within the supported subset.
+/// schemars encodes `Option<String>` as `type: ["string", "null"]` and
+/// `Option<Enum>` / `Option<Struct>` as `anyOf: [<schema>, {"type": "null"}]`.
+/// Gemini's `responseSchema` only accepts a single non-null `type` string plus
+/// `nullable: true`.
 fn normalize_nullable_types(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(map) => {
-            if let Some(serde_json::Value::Array(variants)) = map.get("type").cloned() {
-                let mut non_null: Vec<String> = Vec::new();
-                let mut nullable = false;
-                for variant in &variants {
-                    match variant.as_str() {
-                        Some("null") => nullable = true,
-                        Some(other) => non_null.push(other.to_string()),
-                        None => {}
-                    }
-                }
-                match non_null.as_slice() {
-                    [single] => {
-                        map.insert("type".into(), serde_json::Value::String(single.clone()));
-                    }
-                    [] => {
-                        map.remove("type");
-                    }
-                    _ => {
-                        map.remove("type");
-                        let any_of = non_null
-                            .iter()
-                            .map(|t| serde_json::json!({ "type": t }))
-                            .collect();
-                        map.insert("anyOf".into(), serde_json::Value::Array(any_of));
-                    }
-                }
-                if nullable {
-                    map.insert("nullable".into(), serde_json::Value::Bool(true));
-                }
-            }
             for v in map.values_mut() {
                 normalize_nullable_types(v);
+            }
+
+            match map.get("type").cloned() {
+                Some(serde_json::Value::String(s)) if s == "null" => {
+                    map.remove("type");
+                    map.insert("nullable".into(), serde_json::Value::Bool(true));
+                }
+                Some(serde_json::Value::Array(variants)) => {
+                    let mut non_null: Vec<String> = Vec::new();
+                    let mut nullable = false;
+                    for variant in &variants {
+                        match variant.as_str() {
+                            Some("null") => nullable = true,
+                            Some(other) => non_null.push(other.to_string()),
+                            None => {}
+                        }
+                    }
+                    match non_null.as_slice() {
+                        [single] => {
+                            map.insert("type".into(), serde_json::Value::String(single.clone()));
+                        }
+                        [] => {
+                            map.remove("type");
+                        }
+                        _ => {
+                            map.remove("type");
+                            if !map.contains_key("anyOf") {
+                                let any_of = non_null
+                                    .iter()
+                                    .map(|t| serde_json::json!({ "type": t }))
+                                    .collect();
+                                map.insert("anyOf".into(), serde_json::Value::Array(any_of));
+                            }
+                        }
+                    }
+                    if nullable {
+                        map.insert("nullable".into(), serde_json::Value::Bool(true));
+                    }
+                }
+                _ => {}
+            }
+
+            if let Some(serde_json::Value::Array(branches)) = map.get("anyOf")
+                && branches.iter().any(is_pure_null_branch)
+            {
+                let Some(serde_json::Value::Array(branches)) = map.remove("anyOf") else {
+                    return;
+                };
+                let mut remaining: Vec<serde_json::Value> = branches
+                    .into_iter()
+                    .filter(|b| !is_pure_null_branch(b))
+                    .collect();
+                map.insert("nullable".into(), serde_json::Value::Bool(true));
+                match remaining.len() {
+                    0 => {}
+                    1 if map
+                        .keys()
+                        .all(|k| matches!(k.as_str(), "nullable" | "description" | "title"))
+                        && remaining[0].is_object() =>
+                    {
+                        if let Some(serde_json::Value::Object(single)) = remaining.pop() {
+                            for (k, v) in single {
+                                map.entry(k).or_insert(v);
+                            }
+                        }
+                        map.insert("nullable".into(), serde_json::Value::Bool(true));
+                    }
+                    _ => {
+                        map.insert("anyOf".into(), serde_json::Value::Array(remaining));
+                    }
+                }
             }
         }
         serde_json::Value::Array(items) => {
@@ -1013,6 +1231,169 @@ mod tests {
         assert!(prepared.get("type").is_none());
         assert!(prepared.get("anyOf").is_none());
         assert_eq!(prepared.get("nullable").unwrap(), &json!(true));
+    }
+
+    #[test]
+    fn prepare_schema_collapses_schemars_doc_commented_enum_one_of_to_string_enum() {
+        let schema = serde_json::to_value(schemars::schema_for!(ai_memory_core::Tier)).unwrap();
+        let prepared = prepare_schema_for_gemini(schema).unwrap();
+        let obj = prepared.as_object().unwrap();
+        assert_eq!(obj.get("type"), Some(&json!("string")), "{prepared}");
+        assert_eq!(
+            obj.get("enum"),
+            Some(&json!(["working", "episodic", "semantic", "procedural"])),
+            "{prepared}"
+        );
+        assert!(obj.get("oneOf").is_none(), "{prepared}");
+        assert!(obj.get("const").is_none(), "{prepared}");
+        assert!(obj.contains_key("description"), "{prepared}");
+    }
+
+    #[test]
+    fn prepare_schema_collapses_nullable_string_const_one_of() {
+        let schema = json!({
+            "description": "Optional tier",
+            "oneOf": [
+                { "type": "string", "const": "working", "description": "Short-lived" },
+                { "type": "string", "const": "semantic" },
+                { "type": "null" }
+            ]
+        });
+        let prepared = prepare_schema_for_gemini(schema).unwrap();
+        assert_eq!(
+            prepared,
+            json!({
+                "description": "Optional tier",
+                "type": "string",
+                "enum": ["working", "semantic"],
+                "nullable": true
+            })
+        );
+    }
+
+    #[test]
+    fn prepare_schema_rewrites_general_one_of_to_any_of_and_string_const_to_enum() {
+        let schema = json!({
+            "oneOf": [
+                {
+                    "type": "object",
+                    "properties": {
+                        "action": { "const": "create" },
+                        "path": { "type": "string" }
+                    },
+                    "required": ["action", "path"]
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "const": "delete" }
+                    },
+                    "required": ["action"]
+                }
+            ]
+        });
+        let prepared = prepare_schema_for_gemini(schema).unwrap();
+        assert!(prepared.get("oneOf").is_none(), "{prepared}");
+        let any_of = prepared.get("anyOf").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(any_of.len(), 2);
+        assert_eq!(
+            any_of[0].pointer("/properties/action"),
+            Some(&json!({ "type": "string", "enum": ["create"] }))
+        );
+        assert_eq!(
+            any_of[1].pointer("/properties/action"),
+            Some(&json!({ "type": "string", "enum": ["delete"] }))
+        );
+    }
+
+    #[test]
+    fn prepare_schema_drops_non_string_const_without_emitting_non_string_enum() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "version": { "type": "integer", "const": 2 },
+                "flag": { "const": true }
+            }
+        });
+        let prepared = prepare_schema_for_gemini(schema).unwrap();
+        assert_eq!(
+            prepared.pointer("/properties/version"),
+            Some(&json!({ "type": "integer" }))
+        );
+        assert_eq!(
+            prepared.pointer("/properties/flag"),
+            Some(&json!({ "type": "boolean" }))
+        );
+    }
+
+    #[test]
+    fn prepare_schema_collapses_schemars_option_tier_to_nullable_string_enum() {
+        let schema =
+            serde_json::to_value(schemars::schema_for!(Option<ai_memory_core::Tier>)).unwrap();
+        let prepared = prepare_schema_for_gemini(schema).unwrap();
+        let obj = prepared.as_object().unwrap();
+        assert_eq!(obj.get("type"), Some(&json!("string")), "{prepared}");
+        assert_eq!(
+            obj.get("enum"),
+            Some(&json!(["working", "episodic", "semantic", "procedural"])),
+            "{prepared}"
+        );
+        assert_eq!(obj.get("nullable"), Some(&json!(true)), "{prepared}");
+        assert!(obj.get("anyOf").is_none(), "{prepared}");
+        assert!(obj.get("oneOf").is_none(), "{prepared}");
+        assert!(obj.get("const").is_none(), "{prepared}");
+    }
+
+    #[test]
+    fn prepare_schema_const_overrides_conflicting_type_arrays_and_preserves_one_of_over_type_union()
+    {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "str_const_with_nullable_type": { "type": ["string", "null"], "const": "foo" },
+                "str_const_with_multi_type": { "type": ["string", "integer"], "const": "bar" },
+                "int_const_with_nullable_type": { "type": ["integer", "null"], "const": 2 },
+                "null_const_with_nullable_type": { "type": ["string", "null"], "const": null },
+                "null_only_one_of": { "oneOf": [{ "type": "null" }] },
+                "typed_one_of": {
+                    "type": ["string", "integer"],
+                    "oneOf": [
+                        { "type": "string", "minLength": 1 },
+                        { "type": "integer", "minimum": 0 }
+                    ]
+                }
+            }
+        });
+        let prepared = prepare_schema_for_gemini(schema).unwrap();
+        assert_eq!(
+            prepared.pointer("/properties/str_const_with_nullable_type"),
+            Some(&json!({ "type": "string", "enum": ["foo"] }))
+        );
+        assert_eq!(
+            prepared.pointer("/properties/str_const_with_multi_type"),
+            Some(&json!({ "type": "string", "enum": ["bar"] }))
+        );
+        assert_eq!(
+            prepared.pointer("/properties/int_const_with_nullable_type"),
+            Some(&json!({ "type": "integer" }))
+        );
+        assert_eq!(
+            prepared.pointer("/properties/null_const_with_nullable_type"),
+            Some(&json!({ "nullable": true }))
+        );
+        assert_eq!(
+            prepared.pointer("/properties/null_only_one_of"),
+            Some(&json!({ "nullable": true }))
+        );
+        assert_eq!(
+            prepared.pointer("/properties/typed_one_of"),
+            Some(&json!({
+                "anyOf": [
+                    { "type": "string", "minLength": 1 },
+                    { "type": "integer", "minimum": 0 }
+                ]
+            }))
+        );
     }
 
     fn assert_thinking_budget_disabled(model: &str) {

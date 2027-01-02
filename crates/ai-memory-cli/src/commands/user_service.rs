@@ -911,6 +911,21 @@ fn launchd_loaded(runner: &dyn CommandRunner, domain: &str) -> bool {
     )
 }
 
+/// How long to wait for launchd to drop a booted-out agent. It kills a
+/// process that ignores SIGTERM, by default well within this time.
+const LAUNCHD_UNLOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Wait until launchd has dropped the agent. `launchctl bootout` succeeds
+/// while the old process is still shutting down, and until that is over
+/// `launchctl bootstrap` fails with `5: Input/output error`. After `limit`,
+/// `bootstrap` runs anyway and reports what is wrong.
+fn wait_for_launchd_unload(runner: &dyn CommandRunner, domain: &str, limit: std::time::Duration) {
+    let deadline = std::time::Instant::now() + limit;
+    while launchd_loaded(runner, domain) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 fn start_launchd(unit: &ServiceUnit, runner: &dyn CommandRunner, loaded: bool) -> Result<()> {
     let domain = launchd_domain(runner)?;
     if let Some(home) = unit
@@ -928,6 +943,7 @@ fn start_launchd(unit: &ServiceUnit, runner: &dyn CommandRunner, loaded: bool) -
             "launchctl",
             &["bootout", &format!("{domain}/{LAUNCHD_LABEL}")],
         )?;
+        wait_for_launchd_unload(runner, &domain, LAUNCHD_UNLOAD_WAIT);
     }
     let plist = unit.path.to_string_lossy();
     require(runner, "launchctl", &["bootstrap", &domain, &plist])?;
@@ -1029,7 +1045,7 @@ fn delete_unit(path: &Path) -> Result<()> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     /// Records every call and answers from a script: the first matching
     /// `(program, first args)` prefix wins, anything else succeeds.
@@ -1058,6 +1074,54 @@ mod tests {
                 } else {
                     "boom".into()
                 },
+            })
+        }
+    }
+
+    /// launchd with the agent loaded, as macOS behaves: `bootout` succeeds at
+    /// once, `print` still finds the agent for a number of calls, and until it
+    /// does not, `bootstrap` fails.
+    struct FakeLaunchd {
+        calls: RefCell<Vec<String>>,
+        booted_out: Cell<bool>,
+        prints_until_unloaded: Cell<usize>,
+    }
+
+    impl FakeLaunchd {
+        fn with_agent_unloading_after(prints: usize) -> Self {
+            Self {
+                calls: RefCell::default(),
+                booted_out: Cell::new(false),
+                prints_until_unloaded: Cell::new(prints),
+            }
+        }
+    }
+
+    impl CommandRunner for FakeLaunchd {
+        fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutcome> {
+            self.calls
+                .borrow_mut()
+                .push(format!("{program} {}", args.join(" ")));
+            let left = self.prints_until_unloaded.get();
+            let loaded = !self.booted_out.get() || left > 0;
+            let (success, stderr) = match args[0] {
+                "bootout" => {
+                    self.booted_out.set(true);
+                    (true, "")
+                }
+                "print" => {
+                    if self.booted_out.get() {
+                        self.prints_until_unloaded.set(left.saturating_sub(1));
+                    }
+                    (loaded, "")
+                }
+                "bootstrap" if loaded => (false, "Bootstrap failed: 5: Input/output error"),
+                _ => (true, ""),
+            };
+            Ok(CommandOutcome {
+                success,
+                stdout: if program == "id" { "501\n" } else { "" }.to_owned(),
+                stderr: stderr.to_owned(),
             })
         }
     }
@@ -1270,18 +1334,35 @@ mod tests {
         );
         assert!(launchd_log_dir(&tmp.path().join("home")).is_dir());
 
-        // Changed while loaded: booted out first, then bootstrapped again.
+        // Changed while loaded: booted out first, then bootstrapped again
+        // once launchd has let go of the old agent.
         std::fs::write(&unit.path, "stale").unwrap();
-        let runner = FakeRunner {
-            stdout: vec![("id -u", "501\n")],
-            ..FakeRunner::default()
-        };
-        assert_eq!(install(&unit, &runner).unwrap(), ServiceChange::Updated);
-        assert!(
-            runner.calls.borrow().contains(
-                &"launchctl bootout gui/501/com.github.akitaonrails.ai-memory".to_owned()
-            )
+        let launchd = FakeLaunchd::with_agent_unloading_after(2);
+        assert_eq!(install(&unit, &launchd).unwrap(), ServiceChange::Updated);
+        let print = "launchctl print gui/501/com.github.akitaonrails.ai-memory";
+        assert_eq!(
+            launchd.calls.borrow().clone(),
+            vec![
+                "id -u".to_owned(),
+                print.to_owned(),
+                "id -u".to_owned(),
+                "launchctl bootout gui/501/com.github.akitaonrails.ai-memory".to_owned(),
+                print.to_owned(),
+                print.to_owned(),
+                print.to_owned(),
+                format!("launchctl bootstrap gui/501 {plist}"),
+            ]
         );
+    }
+
+    #[test]
+    fn waiting_for_an_agent_that_never_unloads_ends() {
+        let launchd = FakeLaunchd::with_agent_unloading_after(usize::MAX);
+        let limit = std::time::Duration::from_millis(120);
+        let started = std::time::Instant::now();
+        wait_for_launchd_unload(&launchd, "gui/501", limit);
+        assert!(started.elapsed() >= limit);
+        assert!(launchd.calls.borrow().len() > 1);
     }
 
     #[test]

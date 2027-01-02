@@ -837,9 +837,6 @@ pub fn codex_no_daemon_position(harness: ManagedHarness, args: &[OsString]) -> O
     if harness != ManagedHarness::Codex
         || launch_mode(harness, args) != LaunchMode::Session
         || codex_exec(args)
-        || ["agents", "queue", "migrate-rollouts", "migrate-nfs-db"]
-            .iter()
-            .any(|command| first_arg_is(args, command))
         || has_flag(args, &["--no-daemon", "--remote"])
     {
         return None;
@@ -1012,7 +1009,10 @@ fn launch_mode(harness: ManagedHarness, args: &[OsString]) -> LaunchMode {
             "upgrade",
         ]
         .as_slice(),
+        // Root utilities in `codex --help` (0.179.0).
+        // <https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/cli/src/main.rs#L145-L222>
         ManagedHarness::Codex => [
+            "agents",
             "review",
             "login",
             "logout",
@@ -1028,8 +1028,11 @@ fn launch_mode(harness: ManagedHarness, args: &[OsString]) -> LaunchMode {
             "debug",
             "apply",
             "a",
+            "queue",
             "archive",
             "delete",
+            "migrate-rollouts",
+            "migrate-nfs-db",
             "unarchive",
             "cloud",
             "cloud-tasks",
@@ -1287,9 +1290,11 @@ pub fn has_native_session_selector(harness: ManagedHarness, args: &[OsString]) -
             &["--resume", "-r", "--continue", "-c", "--session-id"],
         ),
         ManagedHarness::Codex => {
-            first_arg_is(args, "resume")
-                || first_arg_is(args, "fork")
-                || codex_exec(args) && args.get(1).and_then(|arg| arg.to_str()) == Some("resume")
+            // Both commands also work under `exec`. A fork names its parent,
+            // so only `resume` supplies an id to `explicit_session_id`.
+            // <https://developers.openai.com/codex/cli/reference/#codex-exec>
+            args.get(usize::from(codex_exec(args)))
+                .is_some_and(|arg| arg == "resume" || arg == "fork")
         }
         ManagedHarness::OpenCode | ManagedHarness::OpenCode2 => {
             has_flag(args, &["--session", "-s", "--continue", "-c", "--fork"])
@@ -2923,6 +2928,21 @@ mod tests {
         assert_eq!(plan.expected_session_id.as_deref(), Some("chosen"));
     }
 
+    #[test]
+    fn explicit_codex_exec_fork_leaves_the_new_session_id_unknown() {
+        for command in ["exec", "e"] {
+            let native = [command, "fork", "chosen", "try another approach"]
+                .map(OsString::from)
+                .to_vec();
+            let plan =
+                build_launch_plan(ManagedHarness::Codex, None, native.clone(), Some("linked"))
+                    .unwrap();
+            assert_eq!(plan.args, native);
+            assert_eq!(plan.mode, LaunchMode::Session);
+            assert_eq!(plan.expected_session_id, None);
+        }
+    }
+
     /// A non-UTF-8 argument ahead of the selector must not hide it. OS
     /// arguments are arbitrary byte strings, so nothing upstream can promise
     /// UTF-8; `has_native_session_selector` uses the resilient `has_flag` and
@@ -3368,6 +3388,25 @@ mod tests {
     }
 
     #[test]
+    fn codex_utilities_bypass_a_linked_session() {
+        let harness = ManagedHarness::Codex;
+        for args in [
+            &["agents"][..],
+            &["queue", "--thread", "other-id", "--message", "hello"],
+            &["migrate-rollouts", "--json"],
+            &["migrate-nfs-db"],
+        ] {
+            let native = args.iter().map(OsString::from).collect::<Vec<_>>();
+            let plan = build_launch_plan(harness, None, native.clone(), Some("linked-id")).unwrap();
+            assert_eq!(plan.mode, LaunchMode::Passthrough, "{args:?}");
+            assert_eq!(plan.args, native);
+            assert_eq!(plan.expected_session_id, None);
+            assert!(!allows_native_session_adoption(harness, &native));
+            assert_eq!(codex_no_daemon_position(harness, &native), None);
+        }
+    }
+
+    #[test]
     fn managed_codex_leaves_the_shared_daemon_only_for_its_own_sessions() {
         let position = |harness, args: &[&str]| {
             let args = args.iter().map(OsString::from).collect::<Vec<_>>();
@@ -3562,7 +3601,7 @@ mod tests {
     /// in `<cwd>/.crush`; outside a worktree it looks only in the cwd.
     #[test]
     fn crush_data_dir_takes_the_closest_crush_dir_in_the_worktree() {
-        let root = tempfile::tempdir().unwrap();
+        let root = ai_memory_test_support::tempdir_outside_any_checkout();
         let root = std::fs::canonicalize(root.path()).unwrap();
         let home = root.join("home");
         let repo = root.join("repo");

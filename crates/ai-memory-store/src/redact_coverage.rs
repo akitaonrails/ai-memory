@@ -8,7 +8,9 @@
 //! capture, a tool result or a person: an id or digest, a closed vocabulary,
 //! a name an operator chose for a scope or account, a key a client derives,
 //! or a credential record this server minted (redacting those would break
-//! sign-in, and they are revoked, not scrubbed).
+//! sign-in, and they are revoked, not scrubbed). A path, a name or a key can
+//! still carry a credential, so [`crate::redact_names`] looks through those
+//! columns and reports a match without rewriting it.
 
 /// Why a column is not walked.
 pub(crate) mod reason {
@@ -34,8 +36,6 @@ pub(crate) mod reason {
     pub const PROVIDER: &str = "provider or model name";
     /// An id the harness assigned (native session, call, turn, event).
     pub const NATIVE: &str = "id assigned by the harness";
-    /// Run configuration, written by the server from its own settings.
-    pub const CONFIG: &str = "server-written run configuration";
     /// A timestamp stored as text.
     pub const TIME: &str = "timestamp";
     /// A credential or sign-in record this server minted; revoke it instead.
@@ -150,7 +150,6 @@ pub const REDACT_EXCLUDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("auto_improve_runs", "session_id", reason::ID),
     ("auto_improve_runs", "provider", reason::PROVIDER),
     ("auto_improve_runs", "model", reason::PROVIDER),
-    ("auto_improve_runs", "config_json", reason::CONFIG),
     ("auto_improve_runs", "proposal_actor_json", reason::ACTOR),
     ("auto_improve_scheduler_claims", "workspace_id", reason::ID),
     ("auto_improve_scheduler_claims", "project_id", reason::ID),

@@ -127,6 +127,51 @@ describe("api.page", () => {
 });
 
 describe("api listings and search", () => {
+  it("rejects a misplaced handoff owner option before sending a request", async () => {
+    const { server, memory } = setup();
+    const mcp = { limit: 1, anyOwner: true };
+    const http = { limit: 1, allOwners: true };
+    await assert.rejects(memory.api.handoffs(mcp), { name: "ArgumentError", message: /allOwners/ });
+    await assert.rejects(memory.handoffs.list(http), { name: "ArgumentError", message: /anyOwner/ });
+    await assert.rejects(memory.handoffs.history(http), { name: "ArgumentError", message: /anyOwner/ });
+    assert.equal(server.requests.length, 0);
+
+    server.routes.set(`GET ${BASE}/handoffs`, () => json({ handoffs: [] }));
+    server.tools.set("memory_handoff_list", () => ({ handoffs: [] }));
+    const both = { ...mcp, ...http };
+    await memory.api.handoffs(both);
+    assert.equal(server.requests.at(-1)?.query.get("all_owners"), "true");
+    await memory.handoffs.list(both);
+    assert.equal(server.lastArgs()["any_owner"], true);
+
+    for (const flag of [false, null, undefined]) {
+      const inactive = { limit: 1, anyOwner: flag };
+      await memory.api.handoffs(inactive);
+      assert.equal(server.requests.at(-1)?.query.has("all_owners"), false);
+      const other = { limit: 1, allOwners: flag };
+      await memory.handoffs.list(other);
+      assert.equal(server.lastArgs()["any_owner"], undefined);
+    }
+  });
+
+  it("refuses MCP handoff filters before sending an unfiltered HTTP request", async () => {
+    const { server, memory } = setup();
+    server.routes.set(`GET ${BASE}/handoffs`, () => json({ handoffs: [] }));
+    for (const filter of [{ after: "cursor" }, { acceptedBySession: "reviewer" }]) {
+      await assert.rejects(memory.api.handoffs({ limit: 1, ...filter }), (error: unknown) => {
+        assert.ok(error instanceof ArgumentError);
+        assert.match(error.message, /handoffs\.list/);
+        assert.match(error.message, /handoffs\.history/);
+        return true;
+      });
+    }
+    assert.equal(server.requests.length, 0);
+
+    const unfiltered = { limit: 1, after: undefined, acceptedBySession: null };
+    assert.deepEqual(await memory.api.handoffs(unfiltered), []);
+    assert.equal(server.requests[0]?.query.toString(), "limit=1");
+  });
+
   it("workspaces, projects, pages, briefing, handoffs, sessions, observations", async () => {
     const { server, memory } = setup();
     server.routes.set("GET /api/v1/workspaces", () =>
@@ -177,6 +222,19 @@ describe("api listings and search", () => {
       query: "parser",
     });
     assert.equal(observed.total, 1);
+  });
+
+  it("omits null observation options but preserves a literal query and zero offset", async () => {
+    const { server, memory } = setup();
+    const id = payloads.SESSION_ID;
+    server.routes.set(`GET ${BASE}/sessions/${id}/observations`, () => json(payloads.observations));
+    const args = { query: null, kinds: null, order: null, limit: null, offset: null, bodyMaxChars: null };
+    // @ts-expect-error JavaScript callers can share nullable filters with the MCP tool.
+    await memory.api.observations(id, args);
+    assert.equal(server.requests[0]?.query.size, 0);
+    // @ts-expect-error Null options can also occur alongside real filters.
+    await memory.api.observations(id, { ...args, query: "null", offset: 0 });
+    assert.deepEqual(Object.fromEntries(server.requests[1]?.query ?? []), { q: "null", offset: "0" });
   });
 
   it("short searches use GET for one project or global and POST for scopes", async () => {
@@ -271,6 +329,41 @@ describe("api listings and search", () => {
     assert.ok(server.requests.every((r) => r.query.size === 0));
   });
 
+  it("refuses a reused historical query before either HTTP search sends it", async () => {
+    const { server, memory } = setup();
+    server.routes.set("GET /api/v1/search", () => json([]));
+    server.routes.set("POST /api/v1/search/explain", () => json({ hits: [], streams_active: [] }));
+    const historical = { query: "retry", asOf: "2020-01-01T00:00:00Z" };
+    await assert.rejects(memory.api.search(historical), ArgumentError);
+    await assert.rejects(
+      memory.api.searchExplain({ ...historical, scopes: [{ workspace: "demo", project: "app" }] }),
+      ArgumentError,
+    );
+    assert.equal(server.requests.length, 0);
+
+    const current = { ...historical, asOf: "  " };
+    assert.deepEqual(await memory.api.search(current), []);
+  });
+
+  it("refuses version flags before HTTP search can silently omit matches", async () => {
+    const { server, memory } = setup();
+    server.routes.set("GET /api/v1/search", () => json([]));
+    server.routes.set("POST /api/v1/search/explain", () => json({ hits: [], streams_active: [] }));
+    const scopes = [{ workspace: "demo", project: "app" }];
+    for (const flag of ["includeExpired", "includeSuperseded"]) {
+      const args = { query: "retry", [flag]: true };
+      const refused = (err: unknown) =>
+        err instanceof ArgumentError && err.message.includes(flag) && err.message.includes("query");
+      await assert.rejects(memory.api.search(args), refused);
+      await assert.rejects(memory.api.searchExplain({ ...args, scopes }), refused);
+    }
+    assert.equal(server.requests.length, 0);
+
+    const current = { query: "retry", includeExpired: false, includeSuperseded: false };
+    assert.deepEqual(await memory.api.search(current), []);
+    assert.deepEqual((await memory.api.searchExplain({ ...current, scopes })).hits, []);
+  });
+
   it("raises ProtocolError on invalid JSON", async () => {
     const { server, memory } = setup();
     server.routes.set("GET /api/v1/workspaces", () => text("<html>"));
@@ -331,6 +424,25 @@ describe("dashboard data", () => {
     const own = await memory.api.sessionUsage(SESSION);
     assert.equal(own.calls[0]?.sessionId, SESSION);
     await assert.rejects(memory.api.sessionUsage(".."), ArgumentError);
+  });
+
+  it("omits null usage filters but keeps a literal search and a zero offset", async () => {
+    const { server, memory } = setup();
+    server.routes.set(`GET ${BASE}/usage`, () => json(report));
+    server.routes.set(`GET ${BASE}/sessions/${SESSION}/usage`, () => json(report));
+    const empty = {
+      search: null, sort: null, signalsOnly: null, offset: null, model: null, agent: null,
+      session: null, from: null, until: null, turn: null, tool: null,
+    };
+    // @ts-expect-error A JavaScript caller can load unset filters from JSON.
+    await memory.api.usage(empty);
+    assert.equal(server.requests[0]?.query.size, 0);
+    // @ts-expect-error A session report can use the same partially filled filters.
+    await memory.api.sessionUsage(SESSION, { ...empty, search: "null", offset: 0 });
+    assert.deepEqual(Object.fromEntries(server.requests[1]?.query ?? []), {
+      calls_q: "null",
+      calls_offset: "0",
+    });
   });
 
   it("usage refuses a report without its calls list", async () => {

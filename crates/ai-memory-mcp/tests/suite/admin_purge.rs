@@ -2632,3 +2632,102 @@ async fn purge_messages_confirm_true_and_dry_run_true_still_only_previews() {
 fn sanitized<T: ai_memory_core::Scrub>(value: T) -> ai_memory_core::Sanitized<T> {
     ai_memory_core::Sanitized::new(value, &ai_memory_core::Sanitizer::builtin())
 }
+
+/// Messages, transcript events and raw segments are counted the same way by
+/// the preview and the purge, and a run that still holds the session is a 409
+/// on both (#3279).
+#[tokio::test]
+async fn purge_session_reports_messages_and_transcript_and_refuses_a_live_run() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    let session_id = SessionId::from_native("native-1");
+    let (ws, proj, _, _) = seed_ended_session_summary(
+        &store,
+        &state.wiki,
+        "default",
+        "app",
+        session_id,
+        "# Summary",
+    )
+    .await;
+    let run = store
+        .writer
+        .prepare_workstream_run(PrepareWorkstreamRun {
+            scope_by_id: false,
+            workspace_id: ws,
+            project_id: proj,
+            repo_fingerprint: "repo".into(),
+            worktree_fingerprint: "worktree".into(),
+            cwd: "/repo".into(),
+            agent: AgentKind::Codex,
+            automatic_harness: false,
+            available_agents: vec![AgentKind::Codex],
+            selection: WorkstreamSelection::Current,
+            lease_owner: "test".into(),
+        })
+        .await
+        .unwrap();
+    let segment = format!(
+        "workstreams/{}/segments/{}-0123456789abcdef.jsonl",
+        run.workstream_id, run.run_id
+    );
+    let file = tmp.path().join("raw").join(&segment);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "{\"native_session_id\":\"native-1\"}\n").unwrap();
+    {
+        let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+        conn.execute(
+            "UPDATE managed_runs SET native_session_id = 'native-1' WHERE id = ?1",
+            rusqlite::params![run.run_id.as_bytes()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO workstream_events (workstream_id, sequence, event_id, agent_kind, \
+               native_session_id, kind, content, segment_path, created_at) \
+             VALUES (?1, 1, 'e1', 'codex', 'native-1', 'message', 'said', ?2, 1)",
+            rusqlite::params![run.workstream_id.as_bytes(), segment],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agent_messages (id, from_workspace_id, from_project_id, from_agent, \
+               from_session_id, to_workspace_id, to_project_id, body, state, created_at) \
+             VALUES (?1, ?2, ?3, 'codex', ?4, ?2, ?3, 'sent', 'claimed', 1)",
+            rusqlite::params![
+                ai_memory_core::MessageId::new().as_bytes(),
+                ws.as_bytes(),
+                proj.as_bytes(),
+                session_id.as_bytes()
+            ],
+        )
+        .unwrap();
+    }
+    let ask = |confirm: bool| {
+        post(
+            state.clone(),
+            "/admin/purge-session",
+            json!({
+                "workspace": "default", "project": "app",
+                "session_id": session_id.to_string(),
+                "confirm": confirm, "dry_run": !confirm,
+            }),
+        )
+    };
+
+    for confirm in [false, true] {
+        let refused = ask(confirm).await;
+        assert_eq!(refused.status(), StatusCode::CONFLICT, "confirm: {confirm}");
+        let body = body_json(refused).await;
+        assert!(body["error"].as_str().unwrap().contains("managed run"));
+    }
+    assert!(file.exists());
+    assert!(store.writer.cancel_managed_run(run.run_id).await.unwrap());
+
+    for confirm in [false, true] {
+        let report = body_json(ask(confirm).await).await;
+        assert_eq!(report["messages_deleted"], 1, "{report}");
+        assert_eq!(report["transcript_events_cleared"], 1, "{report}");
+        assert_eq!(report["transcript_segments_deleted"], 1, "{report}");
+        assert_eq!(report["transcript_segments_failed"], json!([]), "{report}");
+        assert_eq!(file.exists(), !confirm);
+    }
+}

@@ -17,14 +17,14 @@
 //! and `value` by [`ai_memory_core::Capability::LiteralRedaction`] on every
 //! install.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 use std::sync::Arc;
 
-use ai_memory_core::{PagePath, ProjectId, Sanitizer, Tier, WorkspaceId};
+use ai_memory_core::{PagePath, ProjectId, Sanitizer, Tier, WorkspaceId, WorkstreamId};
 use ai_memory_store::{
-    PagePrecondition, REDACT_BATCH_ROWS, RedactBatch, RedactBatchOutcome, RedactHit, RedactTable,
-    StoreResult,
+    PagePrecondition, REDACT_BATCH_ROWS, RedactBatch, RedactBatchOutcome, RedactHit,
+    RedactNameMatch, RedactTable, StoreResult,
 };
 use ai_memory_wiki::{AdmissionContext, AdmissionOp, ConditionalWrite, Wiki, WritePageRequest};
 use axum::Json;
@@ -78,8 +78,9 @@ pub(crate) struct RedactRequest {
     /// Report without writing. Always wins over `confirm`.
     #[serde(default)]
     dry_run: bool,
-    /// After an apply that rewrote something, rebuild the FTS indexes and
-    /// `VACUUM`, so the old bytes leave the database file.
+    /// After an apply, rebuild the FTS indexes and `VACUUM` if this run or an
+    /// earlier one rewrote something, so the old bytes leave the database
+    /// file.
     #[serde(default)]
     compact: bool,
 }
@@ -103,7 +104,9 @@ pub(crate) struct RedactKind {
     count: u64,
 }
 
-/// Where matches were found. Ids and paths only, never text.
+/// Where matches were found. Ids and paths only, never text, and a path or
+/// name that itself carries a credential is masked
+/// ([`Sanitizer::mask_name`]), as everywhere in the report.
 #[derive(Debug, Serialize)]
 pub(crate) struct RedactLocation {
     table: &'static str,
@@ -198,6 +201,9 @@ pub(crate) struct RedactReport {
     /// After an apply: what the scan after it still found.
     #[serde(skip_serializing_if = "Option::is_none")]
     remaining: Option<RedactRemaining>,
+    /// Paths, names and keys that carry a credential, counted by column.
+    /// This command never rewrites them (`names_match`).
+    names: Vec<RedactNameMatch>,
     uncovered: Vec<RedactUncovered>,
     uncovered_truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -205,10 +211,13 @@ pub(crate) struct RedactReport {
     /// Why the value may still be stored, as stable codes:
     /// `matches_found` (a preview found some), `matches_remain` (an apply
     /// left some), `files_unreadable` (a project's ledgers or sidecars could
-    /// not be read), `git_history`, `git_history_unscanned`, `raw_segments`,
-    /// `free_pages` (rewritten rows' old bytes stay in the database file
-    /// until a compaction). Empty means nothing this server can see still
-    /// holds it.
+    /// not be read), `names_match` (a path, a name or a key carries one),
+    /// `git_history`, `git_history_unscanned`, `raw_segments`,
+    /// `free_pages` (the old bytes of rows this run or an earlier one
+    /// rewrote, or of a name it reported, stay in the database file until a
+    /// compaction), `wal_busy` (a
+    /// reader kept this run's compaction from finishing, so they are still
+    /// there). Empty means nothing this server can see still holds it.
     incomplete: Vec<&'static str>,
     complete: bool,
     not_covered: &'static [&'static str],
@@ -280,13 +289,16 @@ async fn walk(
 }
 
 /// Every project, with its workspace and names, for the report and for the
-/// per-project file walks.
+/// per-project file walks. The names are masked: nothing here looks a project
+/// up by name.
 async fn projects(
     state: &AdminState,
+    sanitizer: &Sanitizer,
 ) -> StoreResult<Vec<(WorkspaceId, ProjectId, String, String)>> {
+    let sanitizer = sanitizer.clone();
     state
         .reader
-        .with_conn(|conn| {
+        .with_conn(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT w.id, p.id, w.name, p.name FROM projects p \
                  JOIN workspaces w ON w.id = p.workspace_id ORDER BY w.name, p.name",
@@ -305,8 +317,8 @@ async fn projects(
                 out.push((
                     WorkspaceId::from_slice(&ws)?,
                     ProjectId::from_slice(&proj)?,
-                    ws_name,
-                    proj_name,
+                    sanitizer.mask_name(&ws_name),
+                    sanitizer.mask_name(&proj_name),
                 ));
             }
             Ok(out)
@@ -314,30 +326,59 @@ async fn projects(
         .await
 }
 
-/// Managed-run transcript segments under `<data_dir>/raw/` for the scope,
-/// as the relative paths the events record.
+/// Managed-run transcript segments under `<data_dir>/raw/` for the scope, as
+/// relative paths: those the events record, and every file beside them. A
+/// repeated upload leaves a segment that no event records.
 async fn segment_paths(
     state: &AdminState,
     scope: Option<(WorkspaceId, ProjectId)>,
-) -> StoreResult<Vec<String>> {
+) -> StoreResult<BTreeSet<String>> {
     let (ws, proj) = match scope {
         Some((ws, proj)) => (Some(ws.as_bytes().to_vec()), Some(proj.as_bytes().to_vec())),
         None => (None, None),
     };
-    state
+    let (mut paths, workstreams) = state
         .reader
         .with_conn(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT DISTINCT e.segment_path FROM workstream_events e \
                  JOIN workstreams w ON w.id = e.workstream_id \
                  WHERE e.segment_path IS NOT NULL \
-                   AND (?1 IS NULL OR (w.workspace_id = ?1 AND w.project_id = ?2)) \
-                 ORDER BY e.segment_path",
+                   AND (?1 IS NULL OR (w.workspace_id = ?1 AND w.project_id = ?2))",
             )?;
-            let rows = stmt.query_map(rusqlite::params![ws, proj], |row| row.get(0))?;
-            Ok(rows.collect::<Result<Vec<String>, _>>()?)
+            let paths = stmt
+                .query_map(rusqlite::params![ws, proj], |row| row.get(0))?
+                .collect::<Result<BTreeSet<String>, _>>()?;
+            let mut stmt = conn.prepare(
+                "SELECT id FROM workstreams \
+                 WHERE ?1 IS NULL OR (workspace_id = ?1 AND project_id = ?2)",
+            )?;
+            let mut workstreams = Vec::new();
+            let mut rows = stmt.query(rusqlite::params![ws, proj])?;
+            while let Some(row) = rows.next()? {
+                workstreams.push(WorkstreamId::from_slice(&row.get::<_, Vec<u8>>(0)?)?);
+            }
+            Ok((paths, workstreams))
         })
-        .await
+        .await?;
+    for workstream in workstreams {
+        let dir = format!("workstreams/{workstream}/segments");
+        match std::fs::read_dir(state.data_dir.join("raw").join(&dir)) {
+            // An entry that cannot be listed stands for the directory, which
+            // fails to open as a segment, like the case below.
+            Ok(entries) => paths.extend(entries.map(|entry| match entry {
+                Ok(entry) => format!("{dir}/{}", entry.file_name().to_string_lossy()),
+                Err(_) => dir.clone(),
+            })),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            // Opening the directory as a segment fails too, which lists it
+            // rather than call the run complete.
+            Err(_) => {
+                paths.insert(dir);
+            }
+        }
+    }
+    Ok(paths)
 }
 
 /// Whether a raw segment holds text `sanitizer` would redact. A recorded
@@ -375,6 +416,17 @@ fn segment_matches(data_dir: &Path, relative: &str, sanitizer: &Sanitizer) -> bo
     }
 }
 
+/// Log a page the run could not read or rewrite. Its path, which the error
+/// text can repeat, may hold the credential this run removes.
+fn log_page_failure(wiki: &Wiki, path: &PagePath, error: &ai_memory_wiki::WikiError, what: &str) {
+    let sanitizer = wiki.sanitizer();
+    warn!(
+        error = %sanitizer.mask_name(&error.to_string()),
+        path = %sanitizer.mask_name(path.as_str()),
+        "{what}"
+    );
+}
+
 /// Rewrite one live page from its file through the wiki, conditional on the
 /// version the scan saw still being the latest.
 async fn rewrite_live_page(
@@ -392,7 +444,7 @@ async fn rewrite_live_page(
         Ok(md) => md,
         Err(e) if is_missing_wiki_file(&e) => return Err("file_missing"),
         Err(e) => {
-            warn!(error = %e, path = %path, "redact: page file unreadable");
+            log_page_failure(wiki, &path, &e, "redact: page file unreadable");
             return Err("file_unreadable");
         }
     };
@@ -407,6 +459,12 @@ async fn rewrite_live_page(
         .get("pinned")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
+    // A page with no title of its own is titled after its file name, which is
+    // not rewritten: store the redacted title, or the next scan finds it again.
+    let derived = ai_memory_wiki::derive_title(&md.frontmatter, &md.body, &path);
+    let title = (derived == ai_memory_wiki::derive_title(&serde_json::Value::Null, "", &path))
+        .then(|| wiki.sanitizer().scrub(&derived))
+        .filter(|scrubbed| *scrubbed != derived);
     let request = WritePageRequest {
         workspace_id: ws,
         project_id: proj,
@@ -415,7 +473,7 @@ async fn rewrite_live_page(
         body: md.body,
         tier,
         pinned,
-        title: None,
+        title,
         admission_ctx,
         author_id: None,
         evidence: Vec::new(),
@@ -430,7 +488,7 @@ async fn rewrite_live_page(
         Ok(ConditionalWrite::Written(_)) => Ok(()),
         Ok(ConditionalWrite::Mismatch { .. }) => Err("changed_concurrently"),
         Err(e) => {
-            warn!(error = %e, path = %path, "redact: page rewrite failed");
+            log_page_failure(wiki, &path, &e, "redact: page rewrite failed");
             Err("write_failed")
         }
     }
@@ -561,7 +619,7 @@ impl Run<'_> {
                 Ok(found) => found,
                 Err(e) => {
                     warn!(
-                        error = %e,
+                        error = %self.sanitizer.mask_name(&e.to_string()),
                         workspace = %ws_name,
                         project = %proj_name,
                         kind,
@@ -580,7 +638,7 @@ impl Run<'_> {
                     kind,
                     workspace: ws_name.clone(),
                     project: proj_name.clone(),
-                    path: file.path,
+                    path: self.sanitizer.mask_name(&file.path),
                     lines: file.lines,
                     redactions: file.kinds.values().sum(),
                     rewritten,
@@ -736,7 +794,7 @@ async fn execute(job: Job) -> Result<RedactReport, HandlerError> {
         wiki,
         sanitizer: &sanitizer,
         scope,
-        projects: projects(&state).await.map_err(store_err)?,
+        projects: projects(&state, &sanitizer).await.map_err(store_err)?,
     };
 
     let mut pass = Pass::default();
@@ -772,7 +830,7 @@ async fn execute(job: Job) -> Result<RedactReport, HandlerError> {
                     page_failures.push(RedactPageFailure {
                         workspace: ws,
                         project: proj,
-                        path: hit.record.clone(),
+                        path: sanitizer.mask_name(&hit.record),
                         reason,
                     });
                 }
@@ -829,6 +887,16 @@ async fn execute(job: Job) -> Result<RedactReport, HandlerError> {
         incomplete.push("files_unreadable");
     }
 
+    // After the writes, so a row this run deleted is not counted.
+    let names = state
+        .reader
+        .redact_names(scope, sanitizer.clone())
+        .await
+        .map_err(store_err)?;
+    if !names.is_empty() {
+        incomplete.push("names_match");
+    }
+
     let mut uncovered = Vec::new();
     match wiki
         .scan_history_for_redaction(scope, HISTORY_SCAN_COMMITS)
@@ -843,11 +911,14 @@ async fn execute(job: Job) -> Result<RedactReport, HandlerError> {
             }
             uncovered.extend(history.paths.into_iter().map(|path| RedactUncovered {
                 store: "git_history",
-                path,
+                path: sanitizer.mask_name(&path),
             }));
         }
         Err(e) => {
-            warn!(error = %e, "redact: the wiki git history could not be scanned");
+            warn!(
+                error = %sanitizer.mask_name(&e.to_string()),
+                "redact: the wiki git history could not be scanned"
+            );
             incomplete.push("git_history_unscanned");
         }
     }
@@ -867,18 +938,32 @@ async fn execute(job: Job) -> Result<RedactReport, HandlerError> {
     }
     uncovered.extend(matched_segments.into_iter().map(|path| RedactUncovered {
         store: "raw_segments",
-        path: format!("raw/{path}"),
+        path: sanitizer.mask_name(&format!("raw/{path}")),
     }));
     let uncovered_truncated = uncovered.len() > MAX_LOCATIONS;
     uncovered.truncate(MAX_LOCATIONS);
 
-    let rewrote = apply && (pass.rows > 0 || pages_rewritten > 0);
+    // An asked-for compaction always runs: a row deleted before this run left
+    // its bytes in the file, and nothing records that. Without one, the store
+    // knows what is owed: the bytes an earlier run left behind are still there
+    // when this one finds nothing to rewrite.
     let mut compaction = None;
-    if rewrote && want_compact {
+    let reclaim_owed = if apply && want_compact {
         compaction = compact(&state).await;
-    }
-    if rewrote && compaction.is_none() {
-        incomplete.push("free_pages");
+        compaction.as_ref().is_none_or(|done| !done.wal_truncated)
+    } else {
+        state
+            .reader
+            .redact_reclaim_pending()
+            .await
+            .map_err(store_err)?
+    };
+    if reclaim_owed {
+        incomplete.push(if compaction.is_some() {
+            "wal_busy"
+        } else {
+            "free_pages"
+        });
     }
 
     let locations = std::mem::take(&mut pass.locations)
@@ -889,7 +974,7 @@ async fn execute(job: Job) -> Result<RedactReport, HandlerError> {
                 table: hit.table.as_str(),
                 workspace: ws,
                 project: proj,
-                record: hit.record,
+                record: sanitizer.mask_name(&hit.record),
                 rows: hit.rows,
                 redactions: hit.redactions,
             }
@@ -921,7 +1006,11 @@ async fn execute(job: Job) -> Result<RedactReport, HandlerError> {
             "incomplete": &incomplete,
         })
         .to_string();
-        if let Err(e) = state.writer.record_redact_run(scope, detail).await {
+        if let Err(e) = state
+            .writer
+            .record_redact_run(scope, detail, !names.is_empty())
+            .await
+        {
             warn!(error = %e, "redact: the audit row could not be written");
         }
     }
@@ -930,8 +1019,8 @@ async fn execute(job: Job) -> Result<RedactReport, HandlerError> {
         mode: "rescrub",
         dry_run: !apply,
         literal,
-        workspace,
-        project,
+        workspace: workspace.map(|name| sanitizer.mask_name(&name)),
+        project: project.map(|name| sanitizer.mask_name(&name)),
         tables: pass.tables,
         files,
         files_truncated,
@@ -949,6 +1038,7 @@ async fn execute(job: Job) -> Result<RedactReport, HandlerError> {
         remaining,
         complete: incomplete.is_empty(),
         incomplete,
+        names,
         uncovered,
         uncovered_truncated,
         compaction,

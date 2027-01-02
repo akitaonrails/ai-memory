@@ -77,7 +77,7 @@ function Get-WrapperSubcommandIndex {
             # Only upgrade bypasses the CLI parser. Match Language::from_str
             # so an unsupported locale cannot trigger an image pull.
             if ($Arg -ceq "upgrade" -and $WrapperLanguage -and
-                $WrapperLanguage.Trim() -notmatch '^(c|posix|(en|pt|es)([-_].*)?)([.@].*)?$') {
+                $WrapperLanguage.Trim() -notmatch '^(c|posix|(en|pt|es|tr)([-_].*)?)([.@].*)?$') {
                 return -1
             }
             return $Index

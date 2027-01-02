@@ -215,6 +215,16 @@ The filter applies to the inbox only. The response carries `claimable_only:
 true` when the filter ran; the CLI refuses an answer without it, which is what
 an older server that ignores the parameter returns.
 
+### Listing messages without their bodies
+
+Pass `include_body: false` to `memory_message_list`, or `include_body=false` to
+`GET /messages`, to list only the metadata. CLI users can pass
+`message list --omit-body --json`. Each entry omits `body` and `evidence` and
+includes `body_chars`, the number of Unicode characters in the body. If the
+message has evidence, `evidence_chars` gives its length. The same messages are
+returned in the same order, with any combination of filtering and pagination.
+The default still returns the full content, as does `memory_message_pop`.
+
 ### Checking your own claim after a lost response
 
 A pop can commit on the server and still lose its response on the way back,
@@ -329,6 +339,7 @@ once.
 
 Receipts belong to a message and to a session and leave with either, so a
 project purge, a session purge and the finished-mail purge leave no orphans.
+A session purge also deletes every message the session sent, read or not.
 Merging one project into another carries its broadcasts and their receipts,
 so a session that popped one before the merge does not get it again. The send
 result echoes `broadcast: true`; the CLI checks for it and, when an older
@@ -713,6 +724,10 @@ the subject and 8,000 in the body. A character such as 📬 counts once. If
 you paste more than the limit, the field keeps the entire draft and the
 browser blocks sending or saving until you shorten it.
 
+The composer sends the subject and body you submitted. If you edit either
+field while waiting for confirmation, both fields keep the updated draft.
+Otherwise a successful send clears them.
+
 The destination harness is stored as `to_agent`. A matching agent claims the
 message with `memory_message_pop`, passing `agent: "codex"` for example when
 session metadata does not identify the harness, or with
@@ -723,6 +738,11 @@ including a pop by explicit message id. Shared messages from existing MCP and
 CLI senders keep `to_agent: null` and claim as before. The harness selector
 routes a request inside an authorized project. It is not a per-person
 confidentiality boundary.
+
+Expand a message in Received or Sent to see the sender's classification
+and any supporting evidence alongside the message. The classification is
+`unknown` when the sender supplied none. The inline editor keeps evidence
+separate from the message body.
 
 A queued message can be edited from the Received view. Edit takes it out of the
 queue, so no harness can collect it, and opens its subject and text in an inline

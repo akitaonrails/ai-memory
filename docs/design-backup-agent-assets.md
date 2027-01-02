@@ -36,6 +36,8 @@ Before these commands were added:
 | **Kiro CLI (AWS)** | `~/.kiro/settings/mcp.json` | `~/.kiro/agents/*.json` | — | — |
 | **OpenClaw** | `~/.openclaw/config.json` | — | `~/.openclaw/extensions/` | — |
 | **GitHub Copilot CLI** | — (MCP and hooks are not archived) | `$COPILOT_HOME/skills/` (default `~/.copilot/skills/`)<br>`.github/skills/` | — | — |
+| **Hermes** | — | `$HERMES_HOME/skills/` (platform default below)<br>`.hermes/skills/` | — | — |
+| **WorkBuddy** | — | `~/.workbuddy/skills/`<br>`.workbuddy/skills/` | — | — |
 | **VS Code Copilot** | `.vscode/mcp.json` | — | Extensions | Copilot instructions |
 
 `backup-agents --agents opencode --scope project` includes the project's
@@ -45,6 +47,19 @@ Codex takes precedence, followed by Qwen Code, Qoder, MiniMax Code,
 OpenCode and Junie.
 Use that agent when filtering a restore. To include `.vscode/mcp.json` in
 a filtered backup, select VS Code (for example, `--agents opencode,vscode`).
+
+If both scopes find the same file at the same relative path, the default
+`--scope both` archives it once as global. For example, running the backup
+from your home directory stores each Codex skill in `.agents/skills` once.
+To restore that skill into another project, back it up with `--scope project`.
+Separate files in the two roots still get separate entries. Restore those
+archives from a directory distinct from your home so the targets stay separate.
+
+Hermes and WorkBuddy backups include skills only. Global Hermes skills
+follow `HERMES_HOME` on each machine. When unset, the Hermes home defaults
+to `~/.hermes` or `%LOCALAPPDATA%\hermes` on Windows, with
+`HERMES_DATA_DIR_SUFFIX` appended. The archive keeps the portable
+`.hermes/skills/` prefix. Project skills always use the project directory.
 
 Codex files listed under `~/.codex` use `CODEX_HOME` when set. Archives keep
 portable `.codex/` paths so the files restore into the receiving machine's

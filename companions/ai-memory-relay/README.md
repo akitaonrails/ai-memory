@@ -109,6 +109,11 @@ digest is also compared with the one those rules give the new input. Reusing
 that identity with different content rejects the entire input array. Two equal
 bodies with different event IDs remain separate events.
 
+If the connection drops while reading an HTTP 200 acknowledgment, the relay
+retries the same batch and keys up to twice within the existing time limits.
+A complete but malformed acknowledgment stops the flush. A 429 still stops
+the flush even if its body is cut short.
+
 Only the oldest pending event from each session enters a batch. The next event
 for that session is eligible after acknowledgement. This keeps `session-end`
 behind earlier events while allowing other sessions to proceed. Order is the
@@ -119,13 +124,18 @@ session order.
 One process can flush a queue at a time. Other processes can enqueue during a
 flush. HTTP runs outside the SQLite write transaction. If a response is lost
 after the server commits, the event stays pending and a retry uses the same key.
+The relay commits attempt timestamps before sending. If a whole batch fails,
+it records the error for all sent items in one separate transaction. A failed
+error update leaves the original retry deadlines intact.
 
 The relay validates the complete batch acknowledgement before changing its
 queue. It honors both contiguous and noncontiguous accepted indexes, including
 partial success in HTTP 200 or 429 responses. Malformed acknowledgements,
 authentication failures and transport errors retain unacknowledged events.
-A failed head blocks its own session. HTTP 429 ends the flush; the caller should
-back off before scheduling another one.
+A failed head blocks its own session. If a partial acknowledgment leaves a
+failed or rate-limited head pending, later batches in the same flush skip that
+session without reloading its event body. HTTP 429 ends the flush. The caller
+should back off before scheduling another one.
 
 An HTTP response whose body exceeds the 64 KiB acknowledgement limit also ends
 the flush without a transport retry. Its status is preserved, its body is never
@@ -161,6 +171,10 @@ Exit codes are:
 | `0` | Command succeeded; a flush has no pending events. |
 | `2` | Command failed. Inspect stderr; unacknowledged events remain queued. |
 | `3` | Flush ended with events still pending. |
+
+If a pipeline reader closes stdout early, the relay keeps the command's exit
+code and still reports delivery errors on stderr. Other errors writing the
+report return code `2`.
 
 `status` emits a JSON object with counters, including `pending_items`,
 `pending_bytes`, `pending_sessions`, `expired_items` and `receipts`. All counters
@@ -251,10 +265,12 @@ Receipt assertions cover stored events, lost-response replays and collision drop
 
 Batch ACKs may include `results: [{index, outcome}]`. When present, results must
 match every acknowledged index exactly, ascending and without duplicates.
-The complete ACK, including legacy prefix and failure fields, is validated before
-any item is released. Missing entries, extra indices or non-string outcomes retain
-the entire batch. An absent results field from an older server maps acknowledged
-events to `unknown`; future outcome strings also map to `unknown`.
+The ACK and each result must be JSON objects. A positional array such as
+`[2]` cannot acknowledge events in place of `{"accepted":2}`. The relay checks
+the complete response, including the legacy prefix and failure fields, before
+releasing any item. Missing entries, extra indices or non-string outcomes keep
+the entire batch pending. If an older server omits `results`, acknowledged
+events count as `unknown`. Future outcome strings also count as `unknown`.
 
 Receipts persist `stored`, `replayed`, `resumed`, `ignored_end`,
 `dropped_policy`, `dropped_subagent`, `dropped_unauthorized`,

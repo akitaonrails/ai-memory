@@ -511,10 +511,16 @@ change a checkout's project in `.ai-memory.toml`, the scan can list it under
 its new name even while the old project exists on the server. A successful
 `run` saves the new link.
 
+The picker and `show --json` sort tracked projects by the latest observation,
+session start, or page update reported by the server. The picker shows the
+age of that activity. The JSON field `last_updated` still refers only to page
+updates. When the server omits `last_activity`, the picker falls back to the
+page update, saved link time, or directory modification time, in that order.
+
 If the server is temporarily unavailable, saved links and scan results
-remain selectable and a launch from the picker degrades exactly like any other
-`run` (see [Degraded offline launches](#degraded-offline-launches)) rather
-than failing closed; pass `--require-server` to refuse the launch instead.
+remain selectable. A name-based launch from the picker can continue offline.
+A launch selected by project ID requires a reachable server. See
+[Degraded offline launches](#degraded-offline-launches).
 
 After `rename-project`, a checkout's marker can still name the old project. The
 picker lists the saved link under the new name and launches it by the project
@@ -732,9 +738,16 @@ that session is linked instead. The launcher never picks it on its own, and
 it cannot tell whether that session is open in another terminal or linked to
 another workstream; adoption stays a bootstrap operation.
 
-If you fork a Codex session and the original is still linked to the
-workstream, `ai-memory run codex` still resumes the original. To switch the
-same workstream to the fork, run this from the same checkout:
+To create a fork from a saved Codex session, use
+`ai-memory run codex exec fork <session-id> [prompt]` or the `e fork` alias.
+Put `fork` immediately after `exec` or `e`. The launcher preserves your
+choice of parent even when the workstream already has a linked session.
+It uses the new ID that Codex reports for the fork. Both forms conflict
+with `--fresh`.
+
+If you fork a Codex session outside ai-memory and the original is still
+linked to the workstream, `ai-memory run codex` resumes the original. To
+switch the same workstream to the fork, run this from the same checkout:
 
 ```bash
 ai-memory run codex resume <fork-session-id>
@@ -898,8 +911,13 @@ searchable from inside a managed agent process:
 ```bash
 ai-memory workstream-search "scope resolver decision"
 ai-memory workstream-search --limit 50 --json "failed migration"
+ai-memory workstream-search '"title: release notes"'
 ai-memory workstream-search --before-sequence 42 --limit 20
 ```
+
+The ledger searches event content. It ignores a leading `title:`, `body:` or
+`content:` filter. Inside a double-quoted phrase these words are part of
+the search, so the third example also requires the word `title`.
 
 `AI_MEMORY_WORKSTREAM_ID` supplies the id automatically inside the child. From
 another shell, pass `--workstream-id <uuid>` explicitly. Pass
@@ -982,11 +1000,17 @@ active run.
 
 ## Degraded offline launches
 
-When the ai-memory server is unreachable (a remote homelab down for
-maintenance, a VPN that is not up), `ai-memory run` does not abort. It probes
-the server first (any HTTP answer counts as reachable, so an older build
-without `/healthz` still passes), prints one loud warning naming the server
-URL and what the degraded run means, and launches the harness anyway:
+An explicit `--project-id` or a cached checkout binding selected for the
+launch requires a reachable server for both resumed and new workstreams.
+The server authorizes and confirms the selected project ID. The degraded
+launch journal and spooled hook events recover by workspace and project name.
+If you intend to use name-based routing, pass `--project NAME` to
+`ai-memory run`. This selects the name in place of the cached binding.
+
+The managed launcher first sends `GET /healthz`. Any HTTP answer counts as
+reachable, including a 404 from an older server. If the probe fails, a
+name-based launch can continue offline unless the server is explicitly
+required. The launcher prints the URL it tried and starts the harness.
 
 - **Unavailable during the run**: no workstream lease or cross-harness context
   packet, immediate transcript import, or handoff delivery. Nothing that needs
@@ -1068,17 +1092,48 @@ Successful entries are removed, while failed entries remain with a bounded
 sanitized reason. Each journal request and the whole journal pass have time
 budgets. A spool pass that drops anything is reported incomplete and keeps all
 journal entries; correlated entries are quarantined before that pass and can
-only be deleted after a later clean pass and exact transcript replay. If the
-server is still unreachable, `recover` exits successfully
-and prints the remaining spool/journal counts and startup guidance.
+only be deleted after a later clean pass and exact transcript replay. By default,
+if the server is still unreachable, `recover` exits successfully and prints
+the remaining spool/journal counts and startup guidance.
 When the server is reachable but the journal is unreadable, `recover` still
 drains the hook spool. It preserves the journal for repair, reports its error
 alongside the spool counts, and exits with status 1.
 
-To restore the strict behavior (fail with the usual "could not reach …"
-diagnosis and never start the agent), pass `--require-server`, set
-`run.require_server = true` in `config.toml`, or export
-`AI_MEMORY_RUN_REQUIRE_SERVER=true`.
+Use `ai-memory recover --strict` before tearing down an ephemeral machine.
+It exits with status 1 if the server is unreachable, the spool drain is
+incomplete, any session failed, the journal could not be read, or any journal
+entries remain. The flag changes only the exit status. You can combine it
+with `--json` for the same report.
+
+To require a reachable server for a name-based launch, pass `--require-server`,
+set `run.require_server = true` in `config.toml`, or export
+`AI_MEMORY_RUN_REQUIRE_SERVER=true`. The error gives the probe URL and the
+agent never starts.
+
+Both the offline warning and the error when the server is required name the
+URL the probe requested, `<server>[<base path>]/healthz`. The client log records each probe
+with its URL, result and elapsed time: a failed probe at `warn`, so the default
+log level shows it, and an answered one at `debug`. A refused connection fails
+in milliseconds; a host that never answers takes the 2-second probe timeout
+and logs `timed_out=true`.
+
+Two client settings change the probe for a slow or flaky link (#3338, #3347):
+
+- `[run] launch_probe_timeout_ms` (or `AI_MEMORY_RUN_LAUNCH_PROBE_TIMEOUT_MS`)
+  sets how long the probe waits for an answer. The default is 2000. Values
+  from 100 to 30000 are accepted; anything else stops the command with an
+  error naming the key.
+- `[run] launch_probe_retries` (or `AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES`) sends
+  up to two more probes after one gets no answer, waiting 100 ms before the
+  first retry and 200 ms before the second. The default is 0. Any HTTP answer
+  stops the retries. Only the probe is repeated: the request that opens the
+  workstream is sent once. A probe that will be retried logs at `debug` and
+  the retry at `info`, so only the last failure is a warning.
+
+With both at their limits, an unreachable server delays the launch by about
+90 seconds before it falls back or fails. A `--jail` launch passes values that
+differ from the defaults into the jailed re-run, which cannot read
+`config.toml`.
 
 ## Native identity privacy
 
@@ -1336,10 +1391,12 @@ its own server with its own environment. It does not stop a daemon that is
 already running, but the session is not one of that daemon's sessions, so
 features that go through the daemon, such as remote control, do not reach it.
 
-The option is left out when you pass `--remote`, for `codex exec` (which never
-uses the daemon) and for `codex agents` and `codex queue`. A Codex release
-whose `--help` does not list `--no-daemon` launches unchanged, and the recovery
-above still applies (checked on Codex 0.179).
+The option is left out when you pass `--remote` and for `codex exec` (which
+never uses the daemon). Codex utilities such as `agents`, `queue`,
+`migrate-rollouts` and `migrate-nfs-db` pass through without `--no-daemon`
+or a `resume` prefix, even if the workstream has a linked session.
+A Codex release whose `--help` does not list `--no-daemon` launches unchanged,
+and the recovery above still applies (checked on Codex 0.179).
 
 ## Installation and recovery
 
@@ -1776,6 +1833,11 @@ documented or observed local session formats. Provider credentials, encrypted
 content, system/developer prompt records, and hidden reasoning are not copied. The
 server sanitizer runs before both the SQLite FTS ledger and immutable files under
 `<data_dir>/raw/workstreams/<workstream-id>/segments/` are written.
+
+`ai-memory purge-session` clears the text of the events and deletes the segments
+that belong to the purged session. A later sync of that session still finishes
+the run but stores none of its transcript. The purge is refused while the run's
+lease is live; see [`lifecycle-ops.md`](lifecycle-ops.md#what-deleted-means-purge-session-purge-project-delete-workspace).
 
 The ledger carries operational continuity and does not replace the markdown
 wiki. Durable decisions, rules, procedures, and project facts still

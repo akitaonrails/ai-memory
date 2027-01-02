@@ -63,6 +63,10 @@ checkout. The first match wins:
 The server and plugin skip the remote if its normalized identity, after trimming,
 exceeds 512 bytes or contains whitespace, control characters or an empty path segment.
 
+Like the native hooks, home routes ignore ASCII case on Windows drive and
+UNC paths. For example, `C:/Work/Équipe` matches `c:/work/Équipe/src` and
+leaves `c:/work/équipe/src` to its own route.
+
 The workspace is the marker's, else `default`.
 
 The server has the last word on where a capture is stored. A second checkout
@@ -96,7 +100,10 @@ another profile can carry an `.ai-memory.toml` in its own Hermes home.
 Builds installed from the source tree before the first PyPI release named the
 project after the folder, in workspace `default`. In most cases there is nothing
 to do: the first new session makes the server rename that project in place, with
-its history.
+its history. For a Git remote in the same workspace, the plugin suggests a
+merge into the repository's name only when the server lists two distinct
+projects. If the server is still processing the first capture, the plugin
+checks again at the next session start.
 
 When it cannot, because a marker names another project or workspace, or both
 names already exist, the plugin logs a warning at session start with the
@@ -106,9 +113,17 @@ commands for that directory. It never moves data itself. They look like this:
 ai-memory merge-project --workspace default --from-project-id <id> --into acme-api --confirm
 ```
 
+For a name starting with a dash, keep the `=` in the printed command.
+For example, `--into=-shared` passes the project name `-shared` as one
+option value.
+
 If the history crosses workspaces and the destination already has a project
 with the old name, the notice suggests a temporary rename before the move.
-This keeps that project's history separate.
+This also applies when the old name is a Git alias. For example, moving
+`default/api` to `team/platform` can require a rename if `team/other-api`
+already answers to `api`. The project list omits aliases, so when the
+destination has projects and the name looks free, the plugin checks it
+with one session-list request limited to one row.
 
 Leave out `--confirm` to preview the merge. It keeps sessions, observations and
 page history, and it moves everything in the old project, so check the preview
@@ -120,12 +135,19 @@ set `AI_MEMORY_WORKSPACE` and `AI_MEMORY_PROJECT` to its names.
 
 ## What it captures
 
-The provider captures each turn's user prompt and the session lifecycle, the
-same shape ai-memory records for a natively hooked session. Assistant text is
-reconstructed by the server's consolidation from the captured prompts rather
-than sent as its own event. When Hermes switches sessions, queued prompts
-keep their original session ID. The new session records the same working
-directory even when `AI_MEMORY_PROJECT` sets the project explicitly.
+The provider sends one `POST /hook` for session start, each nonblank user
+prompt and session end. It omits the assistant's reply. When Hermes switches
+sessions, queued prompts keep their original session ID. The new session
+records the same working directory even when `AI_MEMORY_PROJECT` sets the
+project explicitly. When Hermes passes `agent_context`, only primary sessions
+are captured: cron, subagents and flush contexts do not create or write memory
+sessions. Older Hermes versions that omit this field retain the normal capture
+behavior. Read-only project-scoped recall remains available to the provider
+when the host invokes it.
+
+Delivery is best effort. The server returns `202 Accepted` before it stores
+the event. The plugin logs failed requests and drops them without retrying.
+Replaying a turn after a timeout can record the same prompt twice.
 
 Recall surfaces consolidated memory. A new turn becomes searchable after the
 next consolidation pass.

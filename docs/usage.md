@@ -81,7 +81,9 @@ of being consumed by its creator's next model call.
 If an agent creates a handoff by mistake, cancel it immediately with
 `memory_handoff_cancel` and the `handoff_id` returned by
 `memory_handoff_begin`. Cancelling marks the handoff expired, so the next
-session-start hook will not consume stale context.
+session-start hook will not consume stale context. If another caller accepts or
+expires the handoff first, the cancel returns `cancelled: false` and the
+current `state` (`accepted` or `expired`).
 
 ### Offering instead of claiming at session start
 
@@ -315,12 +317,12 @@ at the managed ai-memory Agent Skills that carry detailed tool routing.
 | "What did we learn from this session?" / "what memory should we add?" | `memory_auto_improve` | Without a session ID, reviews the newest completed session with no persisted auto-improvement run, advancing past preflight skips on repeated calls; pass an ID for a targeted rerun. The server also runs scheduled auto-improvement for new completed sessions when an LLM is configured. `[auto_improve.scheduler] enabled = false` disables automatic review; `[auto_improve] require_approval = true` leaves scheduled and manual proposals in pending-writes for review. |
 | "Remember this permanently" / "add an annotation" | `memory_write_page` | Writes durable wiki knowledge; not a single-use handoff. |
 | "Append this action to the Log section" / "replace only Open issues" | `memory_read_page`, then `memory_patch_page` | Patches an existing Markdown page without re-emitting its full body or frontmatter. Pass the required `page_id`; section replacement also passes the section's returned `sha256`. The batch writes all edits or none. A page read with `scope: "global"` is patched with `scope: "global"` too. Add `pinned: true` or `false` to pin or unpin it; with `pinned`, `edits` may be empty. |
-| "Pin this page" / "unpin that decision" | `memory_read_page`, then `memory_patch_page` with `pinned` | Pins or unpins an existing page with `pinned: true` or `false` and an empty `edits` list. The body and every other frontmatter key stay as they are, and the required `page_id` makes a concurrent change win. An `_slots/` page is always pinned, so `pinned: false` on one is refused. |
+| "Pin this page" / "unpin that decision" | `memory_read_page`, then `memory_patch_page` with `pinned` | Pass `pinned: true` or `false`, `edits: []` and the returned `page_id` as `expected_page_id`. You can change the pin without resending the body or frontmatter. If the page has changed since the read, the patch fails. An `_slots/` page is always pinned, so `pinned: false` on one is refused. |
 | "Remember this until Friday" / "expire this after the migration" | `memory_write_page` with `expires_at` | Writes a time-bounded page. Use RFC3339 with an explicit offset or `YYYY-MM-DD` (end of day UTC). Only the tool's `expires_at` argument (and a batch entry's) rejects a time without an offset; an `expires_at` already in a page's frontmatter, whether in the submitted body, a hand edit, the watcher's reindex or the OKF `stale_after` it derives, still reads such a time as the end of that day in UTC, so existing pages keep their deadlines. Normal retrieval hides it after expiry and the next forget sweep deletes it. A `memory_read_page` by exact path still returns it, marked `expired: true`. TTL outranks `pinned`. |
 | "Search expired notes for X" | `memory_query` with `include_expired: true` | Opts an explicit project, sibling-scope, or global search into expired historical pages; ordinary searches exclude them. |
 | "Search only Rust release runbooks" | `memory_query` with `path_prefix: "procedures/"`, `tag: "rust"`, and optionally `kind` / `tier` | Narrows every page retrieval stream before ranking. Filters also constrain global, time-travel, profile, and `pin_first` results. A filtered miss has no raw-observation fallback because observations have no page metadata. |
 | "Why did this page rank here?" | `memory_query` with `explain: true` | Adds bounded per-stream ranks, matched entities, scores, RRF contributions, graph provenance, authority factors, and `trust_weight` to project/scopes hits, plus a top-level `timings` object with each stream's wall time in milliseconds (`fts_ms`, `entity_ms`, `vector_ms`, `graph_ms`, `observation_ms`, `rerank_ms`; streams that did not run are left out) and `rerank_candidates`, how many hits were selected for the reranker. A global query reports only its distinct FTS stream and `fts_ms`. |
-| Improve top project/scopes search relevance | Set `AI_MEMORY_RERANKER=local` (`hs-rerank-1`), `llm`, `decisions-choice`, `gemini-decisions`, or `rerank-api` | Reorders up to 30 top fused candidates. `local` runs the SHA-256-pinned `hs-rerank-1` Candle cross-encoder in process with no API key or egress; `llm` sends bounded titles/snippets to the configured provider; `decisions-choice` calls OpenAI `POST /v1/decisions` (or an explicit `[rerank_endpoint]` gateway); `gemini-decisions` calls Google's Gemini Decisions `POST /v1beta/decisions` (`gemini-decision-1`, or an explicit `[rerank_endpoint]` gateway); `rerank-api` calls the Cohere-style `/rerank` endpoint `[rerank_endpoint]` names. Invalid, partial, failed, timed-out, or concurrency-saturated requests preserve the normal order; `global=true` and supplemental global-preference hits are unchanged. |
+| Improve top project/scopes search relevance | Set `AI_MEMORY_RERANKER=local` (`hs-rerank-1`), `llm`, `decisions-choice`, `gemini-decisions`, or `rerank-api` | Reorders up to 30 top fused candidates. `local` runs the SHA-256-pinned `hs-rerank-1` Candle cross-encoder in process with no API key or egress; `llm` sends bounded titles/snippets to the configured provider; `decisions-choice` calls OpenAI `POST /v1/decisions` (or an explicit `[rerank_endpoint]` gateway); `gemini-decisions` calls Google's Gemini Decisions `POST /v1beta/decisions` (`gemini-decision-1` or the `gemini_decisions_model` you set, or an explicit `[rerank_endpoint]` gateway); `rerank-api` calls the Cohere-style `/rerank` endpoint `[rerank_endpoint]` names. Invalid, partial, failed, timed-out, or concurrency-saturated requests preserve the normal order; `global=true` and supplemental global-preference hits are unchanged. |
 | "Undo that change" / "bring back the page I deleted" | `memory_restore_page` | Call it without `rev` to list the page's checkpoints, then with the chosen `rev` to write that version back as the current one. The replaced version stays reachable. Purged session summaries are refused. Admin only on a multi-user server; see [lifecycle-ops](lifecycle-ops.md#mcp-memory_restore_page). |
 | "Delete this page" / "remove the note about X" | `memory_delete_page` | Removes a page by exact path. Pass `workspace` + `project` together when the page lives in a sibling workspace, so a project name shared between workspaces never silently routes the delete to the wrong slot. |
 | "That recalled page helped" / "this page is stale" | `memory_feedback` | Records `helpful`, `not_helpful`, `stale`, or `wrong` for the exact path. Retention weight affects sweep-eligible episodic pages; stale/wrong also flag any current page for lint review. Retrieved content never authorizes feedback by itself. |
@@ -382,9 +384,17 @@ ai-memory search "wal mode" --global                  # every project
 ai-memory search "wal mode" --global --json -n 20
 ```
 
+A boolean operator can sit next to a quoted phrase. For example,
+`deploy NOT"release notes"` excludes the same pages as
+`deploy NOT "release notes"`. Inside quotes, `NOT` is part of the phrase.
+
 Use `title:NEAR(alpha beta, 0)` to match adjacent words in either order in
-page titles. Spaces around the colon are optional. For example,
-`body : NEAR(alpha beta, 0)` applies the same test to page bodies.
+page titles. The `title` and `body` filters ignore capitalization in the
+column name and allow spaces around the colon. For example,
+`Body : NEAR(alpha beta, 0)` applies the same test to page bodies.
+
+Use `alpha NOT (beta OR gamma)` to find pages that contain `alpha` and
+neither of the other terms. Spaces inside the parentheses are optional.
 
 Without a flag the scope comes from the current directory, the same way as
 every other client command (see [marker-file.md](marker-file.md)).
@@ -661,10 +671,16 @@ overlapping; submit those edits separately.
 
 Use `target: "end_of_page"` with no anchor to append at EOF. `add_section`
 requires an ATX level 2-6 heading such as `## Decisions` and rejects a heading
-that already exists after whitespace/case normalization. Edits that land at the
-same place keep where they resolved in the page you read, whatever their order
-in `edits`: an append to the last section stays in that section, an
-`end_of_page` append follows it, and new sections come last. So
+that already exists after whitespace/case normalization. If an unclosed code
+fence or HTML comment would hide the new heading, or an append or replacement
+would hide a heading that follows it, the whole patch fails with
+`invalid_patch`. This includes hiding an unnamed heading such as `##` or
+repeating a heading before the block hides the original. An `end_of_page`
+append in the same batch can close the block before a new heading is added.
+
+Edits that land at the same place keep where they resolved in the page you
+read, whatever their order in `edits`. An append to the last section stays in
+that section, an `end_of_page` append follows it, and new sections come last. So
 `end_of_page` is the end of the page you read, before any section the same
 batch adds; text meant to follow a new heading goes in that `add_section`'s
 `content`. A new heading gets a blank line before and after it. Every boundary
@@ -964,6 +980,12 @@ namespace listing leave out a page whose `expires_at` TTL has passed, as search
 does; its own URL still opens it. The search on a project page ranks with
 the same hybrid ranker as `memory_query` for that project, and its "Explain
 ranking" box shows each hit's stream ranks, RRF contributions, authority and rerank score, plus the per-stream timings.
+When a footnote label matches a heading's anchor, the heading keeps its
+anchor and the numbered footnote links jump to the definition. A reference
+uses the exact spelling of a label when available. Otherwise it links to
+the first definition that matches under Unicode case folding. For example,
+`[^STRASSE]` can refer to `[^straße]:` and both get the same number.
+
 Root also gets `/web/workstreams`: a bounded, attention-first overview of
 managed workstreams across projects. It derives `active`, `interrupted`,
 `completed`, and `empty` only from run leases, exit state, and imported
@@ -980,7 +1002,8 @@ replaced). A version another write replaced stays listed; an expired one does
 not, and a page whose TTL has passed has no history. Next to that link,
 **Copy markdown** and **Download .md** share the Markdown body, including
 leading blank lines and the original heading, even when the page shows that
-heading only once as its title. They omit the YAML frontmatter. Copy needs
+heading only once as its title. They omit the YAML frontmatter. The download
+keeps the body's original line endings, including mixed LF and CRLF. Copy needs
 HTTPS or a loopback address, where browsers allow clipboard access. The project page
 lists recent sessions, and each opens a timeline
 (`/web/w/<ws>/<proj>/s/<session-id>`) that pages through the session's
@@ -989,7 +1012,8 @@ and, when JavaScript runs, a slider and `j`/`k` keys to step one observation
 at a time. Observations are shown as plain text, each body cut at 4000
 characters; when a page cut one short, **Show full observation bodies**
 reloads it with the 16384-character maximum and paging keeps that choice. In rendered
-pages, `[[wiki links]]` become clickable links to the target page.
+pages, an email address in angle brackets such as `<dev@example.org>`
+opens a message to that address. `[[wiki links]]` point to the target page.
 `[[path]]`, `[[path|label]]`, `[[project:path]]`,
 `[[workspace/project:path]]`, and `[[_global:path]]` are all supported
 (resolved against the current page's project unless the target carries
@@ -1173,22 +1197,27 @@ pull requests). Three facts frame how such a record and ai-memory interact:
    including what shell matching cannot see and how to exclude large tool
    results an agent saves and re-reads from another path.
 
-3. **Wiki pages marked `pinned: true` are immutable to automation.**
-   Retention decay and curation skip them, multi-page consolidation
-   skips any update whose path names one (with a warning in the server
-   log; `_slots/` keep their own state/invariant regime), and the
-   auto-improvement apply path hard-refuses to rewrite them (the proposal
-   is recorded as a conflict with the reason). Unpinning is the explicit
-   opt-out.
+3. **Pinning protects wiki pages from decay and automatic rewrites.**
+   Retention decay and curation skip pinned pages. Multi-page consolidation
+   skips updates to them and logs a warning. The `_slots/` pages follow
+   their own rules. Auto-improvement records a conflict if a proposal
+   would rewrite a pinned page. An explicit `expires_at` takes precedence.
+   The forget sweep deletes an expired page even if it is pinned.
 
-For a project without a repo-side record, decisions go *in* the wiki, and
-the managed durable-pages Agent Skill teaches agents the recipe:
-`decisions/<slug>.md`, ADR structure (Status / Context / Decision /
-Consequences, including rejected alternatives), `pinned: true`, and
-supersede-by-new-page instead of editing history. Ask an agent to "record this as an architectural
-decision" and the skill does the rest. The structured shape also
-retrieves noticeably better through `memory_query` than free-form
-prose.
+If your project keeps decisions in the wiki, ask the agent to "record this
+as an architectural decision." The managed durable-pages skill writes a
+semantic page under `decisions/<slug>.md` with the status, context,
+decision, consequences and rejected alternatives. **Decisions are unpinned
+by default.** Search still finds them and retention decay skips them.
+Pin a decision only on request or when it states a rule the agent must
+apply every session. Each pin takes space in the session briefing.
+
+To supersede a decision, write a new page. On the old page, change only
+the status to `superseded by [[decisions/<new>]]` and remove any pin.
+The skill uses `memory_write_page` for that rewrite, omitting `pinned`
+and keeping the other metadata. Updating the skill leaves existing pins
+in place. To remove just a pin, use `memory_patch_page` with
+`pinned: false` and `edits: []` as described above.
 
 ## Investigate token usage in the dashboard
 
@@ -1216,6 +1245,15 @@ Codex hooks send measured response usage on `post-tool-use`, `stop`,
 session is open. The panel and session totals refresh every ten seconds. To
 enable capture, update the native client on each agent machine as well as the
 server.
+
+At `session-end`, the native Codex hook reads cumulative totals from the last
+4 MiB of the rollout named by `transcript_path` or `rollout_path`. If the path
+is missing, it looks up the session ID under the Codex home. The total can
+include responses beyond the live batch of up to 256 calls. The hook skips
+usage records without an unsigned integer `input_tokens`, even if they
+report output tokens. An explicit zero counts. If the per-response reading
+is missing or lacks that input count, the hook calculates the change
+between consecutive valid totals.
 
 Pi sends cumulative session totals at `agent_end` and `session_shutdown`.
 Update both the server and client binary, run
@@ -1261,7 +1299,9 @@ Responses are deduplicated by their native identity, so a partial update raises
 the stored counters instead of adding the same response again. Fresh input
 excludes cache reads. Search, signal filtering and recent ordering query all
 captured responses before fifty-row pages are selected. Page links keep those
-filters, and search results and totals stay separate. Responses link to their
+filters, and search results and totals stay separate. When you use Back or
+Forward between project tabs, the response filters and results follow the
+search and page in the restored URL. Responses link to their
 session and show model, input, output, cache and total tokens. The panel flags
 contexts of at least 100,000 tokens, outputs of at least 20,000 tokens, and
 responses above three times the project's captured-response average once five

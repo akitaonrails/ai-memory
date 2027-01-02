@@ -12,6 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use serde_json::Value;
 
 use crate::atomic;
 use crate::client::{ApiClient, ApiPage, PageSummary};
@@ -224,6 +225,13 @@ pub fn classify(
     }
 }
 
+/// A page edit can leave the exported bytes unchanged. The whole response
+/// ETag also changes when another page links here, so compare the parsed
+/// frontmatter separately before propagating a repository deletion.
+pub(crate) fn hash_frontmatter(page: &ApiPage) -> String {
+    state::sha256_hex(page.frontmatter.to_string().as_bytes())
+}
+
 /// The file bytes for a server page: its round-trippable metadata as
 /// frontmatter, then the body verbatim. Export and sync write the same
 /// bytes, so the two never disagree about whether a file is current.
@@ -244,8 +252,15 @@ pub fn render_page(page: &ApiPage) -> Result<String> {
 /// the server does not, so rewriting it is lossless. `None` when the page
 /// sets its own title (or has none), because both builds render it alike.
 pub fn derived_title_export(page: &ApiPage) -> Option<String> {
-    if page.frontmatter.get("title").is_some() || page.title.is_empty() {
+    if page.title.is_empty() {
         return None;
+    }
+    // The server also derives a title for null and blank YAML values.
+    // Keep other non-string values out of this upgrade.
+    match page.frontmatter.get("title") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(title)) if title.trim().is_empty() => {}
+        _ => return None,
     }
     let mut meta = PageMeta::from_server(&page.tier, page.pinned, &page.frontmatter);
     meta.title = Some(page.title.clone());
@@ -441,7 +456,7 @@ async fn run_batch(
         // A 304 can only prove something when there is a file to compare
         // against; a missing file always needs the full body.
         let etag_hint = if disk.is_some() {
-            base.and_then(|entry| entry.etag.as_deref())
+            base.and_then(PageState::revalidation_etag)
         } else {
             None
         };
@@ -449,6 +464,7 @@ async fn run_batch(
             .read_page(&args.workspace, &args.project, &page.path, etag_hint)
             .await?;
         let mut body = read.page.as_ref().map(render_page).transpose()?;
+        let mut frontmatter_hash = read.page.as_ref().map(hash_frontmatter);
         let mut etag = read.etag;
         let mut page_id = read.page.as_ref().and_then(|page| page.id.clone());
         let mut decision = classify(
@@ -471,6 +487,7 @@ async fn run_batch(
                 .read_page(&args.workspace, &args.project, &page.path, None)
                 .await?;
             body = refetch.page.as_ref().map(render_page).transpose()?;
+            frontmatter_hash = refetch.page.as_ref().map(hash_frontmatter);
             etag = refetch.etag;
             page_id = refetch.page.as_ref().and_then(|page| page.id.clone());
             decision = classify(
@@ -485,7 +502,11 @@ async fn run_batch(
             page,
             disk.as_deref(),
             body,
-            Versions { etag, page_id },
+            Versions {
+                etag,
+                page_id,
+                frontmatter_hash,
+            },
             decision,
             args.force,
         )?;
@@ -523,6 +544,7 @@ async fn run_batch(
 
 /// The server's version markers for one page read.
 struct Versions {
+    frontmatter_hash: Option<String>,
     etag: Option<String>,
     page_id: Option<String>,
 }
@@ -538,7 +560,11 @@ fn record_decision(
     decision: Classification,
     force: bool,
 ) -> Result<()> {
-    let Versions { etag, page_id } = versions;
+    let Versions {
+        etag,
+        page_id,
+        frontmatter_hash,
+    } = versions;
     match decision {
         Classification::Unchanged => {
             if let Some(body) = &body {
@@ -548,9 +574,11 @@ fn record_decision(
                     page.path.clone(),
                     PageState {
                         hash: state::sha256_hex(body.as_bytes()),
+                        frontmatter_hash,
                         etag,
                         page_id,
                         pending_readback: false,
+                        pending_export_hash: None,
                     },
                 );
             }
@@ -568,9 +596,11 @@ fn record_decision(
                 page.path.clone(),
                 PageState {
                     hash: state::sha256_hex(body.as_bytes()),
+                    frontmatter_hash,
                     etag: etag.clone(),
                     page_id: page_id.clone(),
                     pending_readback: false,
+                    pending_export_hash: None,
                 },
             );
             report.writes.push(PlannedWrite {
@@ -597,9 +627,11 @@ fn record_decision(
                         page.path.clone(),
                         PageState {
                             hash: state::sha256_hex(body.as_bytes()),
+                            frontmatter_hash,
                             etag: etag.clone(),
                             page_id,
                             pending_readback: false,
+                            pending_export_hash: None,
                         },
                     );
                     report.writes.push(PlannedWrite {
@@ -670,7 +702,7 @@ fn print_report(args: &RunArgs, report: &Report, mode: Mode, families: &[String]
 pub(crate) fn print_git_hints(args: &RunArgs) {
     println!(
         "this tool never runs git; to commit the export you may run (POSIX sh / Git Bash):\
-         \n  git add -- {}\
+         \n  git --literal-pathspecs add -- {}\
          \n  git commit -m \"chore(wikisync): export team wiki from {}/{}\"\
          \n  git push",
         paths::posix_shell_quote(&args.dest.to_string_lossy()),
@@ -730,10 +762,12 @@ mod tests {
 
     fn base(hash: &str, etag: Option<&str>) -> PageState {
         PageState {
+            frontmatter_hash: None,
             hash: hash.to_string(),
             etag: etag.map(str::to_owned),
             page_id: None,
             pending_readback: false,
+            pending_export_hash: None,
         }
     }
 

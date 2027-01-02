@@ -421,6 +421,68 @@ async fn page_view_embeds_its_markdown_source_for_copy_and_download() {
 }
 
 #[tokio::test]
+async fn page_view_markdown_source_keeps_carriage_returns_as_references() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    // HTML parsing turns a raw CR into LF, so only a character reference
+    // survives into textContent. Each segment between CRs stays escaped.
+    wiki.write_page(wiki_req(
+        ws,
+        proj,
+        "notes/crlf.md",
+        "# Line Endings\r\n\r\nliteral &#13; <b>x</b>\r\nlf line\n",
+    ))
+    .await
+    .unwrap();
+    wiki.write_page(wiki_req(ws, proj, "notes/lf.md", "# Plain\n\nbody\n"))
+        .await
+        .unwrap();
+
+    let holder = |text: &str| {
+        let start = text
+            .find("<div data-page-markdown hidden>")
+            .expect("source holder");
+        text[start..start + text[start..].find("</div>").unwrap()].to_owned()
+    };
+    let app = router(store.reader.clone(), wiki.clone());
+    let mut holders = Vec::new();
+    for path in ["notes/crlf.md", "notes/lf.md"] {
+        let req = Request::builder()
+            .uri(format!("/w/default/scratch/p/{path}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        holders.push(holder(std::str::from_utf8(&body).unwrap()));
+    }
+
+    let crlf = &holders[0];
+    assert!(!crlf.contains('\r'), "{crlf:?}");
+    assert!(
+        crlf.contains(
+            "# Line Endings&#13;\n&#13;\nliteral &amp;#13; &lt;b&gt;x&lt;/b&gt;&#13;\nlf line\n"
+        ),
+        "{crlf:?}"
+    );
+    assert_eq!(
+        holders[1], "<div data-page-markdown hidden># Plain\n\nbody\n",
+        "an LF page is served unchanged"
+    );
+}
+
+#[tokio::test]
 async fn page_view_keeps_a_leading_h1_that_is_not_the_title() {
     let (_tmp, store, wiki) = setup().await;
     let ws = store
@@ -3432,6 +3494,89 @@ async fn api_handoff_listing_withholds_body_from_unnamed_nonroot_caller() {
         !text.contains("shared_handoff_marker"),
         "prompt-derived text leaked: {text}"
     );
+}
+
+/// The pending-handoff card on both overviews follows the same body gate as
+/// the handoff listing: an unnamed non-root caller (the gate's fail-safe
+/// shape) gets the metadata card with `redacted: true` and none of the
+/// prompt-derived fields, while root and a named caller still get them.
+#[tokio::test]
+async fn api_overviews_withhold_handoff_body_from_unnamed_nonroot_caller() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    store
+        .writer
+        .insert_handoff(sanitized(handoff_for(
+            ws,
+            proj,
+            "shared_handoff_marker",
+            None,
+        )))
+        .await
+        .unwrap();
+
+    let uris = [
+        "/workspaces/default/overview",
+        "/workspaces/default/projects/scratch/overview",
+    ];
+    for uri in uris {
+        // Unnamed non-root: metadata only.
+        let resp = api_router(store.reader.clone(), wiki.clone())
+            .oneshot(api_req(uri, None, Some(ai_memory_core::AuthLevel::User)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        let text = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let json: Value = serde_json::from_str(&text).unwrap();
+        let handoff = &json["handoff"];
+        assert_eq!(handoff["redacted"], true, "{uri}: {text}");
+        assert_eq!(handoff["project"], "scratch", "{uri}");
+        assert!(handoff.get("summary").is_none(), "{uri}: {text}");
+        assert!(handoff.get("open_questions").is_none(), "{uri}: {text}");
+        assert!(handoff.get("next_steps").is_none(), "{uri}: {text}");
+        assert!(!text.contains("shared_handoff_marker"), "{uri}: {text}");
+
+        // Controls: root, and a caller the server can name, still see it.
+        for (actor, level) in [
+            (None, ai_memory_core::AuthLevel::Root),
+            (Some("alice"), ai_memory_core::AuthLevel::User),
+        ] {
+            let resp = api_router(store.reader.clone(), wiki.clone())
+                .oneshot(api_req(uri, actor, Some(level)))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri} as {level:?}");
+            let json: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let handoff = &json["handoff"];
+            assert_eq!(handoff["redacted"], false, "{uri} as {level:?}: {json}");
+            assert_eq!(handoff["summary"], "shared_handoff_marker");
+            assert_eq!(
+                handoff["open_questions"][0],
+                "shared_handoff_marker_question"
+            );
+            assert_eq!(handoff["next_steps"][0], "shared_handoff_marker_step");
+        }
+    }
 }
 
 /// The commonest authenticated deployment: `[auth].bearer_token` set,
@@ -6919,10 +7064,10 @@ async fn web_inbox_marks_broadcast_mail() {
     assert_eq!(body.matches(note).count(), 1, "{body}");
 }
 
-/// The inbox page shows a sender-declared intent (#2986) and nothing for
-/// mail sent without one.
+/// Received and Sent show the sender's classification and any evidence
+/// (#1428) alongside the optional intent (#2986).
 #[tokio::test]
-async fn web_inbox_shows_the_senders_declared_intent() {
+async fn web_inbox_shows_the_senders_declared_intent_and_evidence() {
     let (_tmp, store, wiki) = setup().await;
     let ws = store
         .writer
@@ -6944,6 +7089,7 @@ async fn web_inbox_shows_the_senders_declared_intent() {
     let (status, body) = get_text(&web, "/inbox?workspace=default&project=recipient", None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(!body.contains("Sender intent:"), "{body}");
+    assert!(!body.contains("Sender evidence"), "{body}");
     store
         .writer
         .insert_message(sanitized(ai_memory_core::NewAgentMessage {
@@ -6958,21 +7104,31 @@ async fn web_inbox_shows_the_senders_declared_intent() {
             to_session: None,
             subject: Some("Rerun".to_owned()),
             body: "please rerun the tests".to_owned(),
-            nature: ai_memory_core::MessageNature::Unknown,
+            nature: ai_memory_core::MessageNature::Measured,
             intent: Some(ai_memory_core::MessageIntent::ActionRequested),
             to_environment: None,
-            evidence: None,
+            evidence: Some("suite <unit>\n2 failures".to_owned()),
             expires_at: None,
             broadcast: false,
         }))
         .await
         .unwrap();
-    let (_, body) = get_text(&web, "/inbox?workspace=default&project=recipient", None).await;
-    assert_eq!(
-        body.matches("Sender intent: action_requested").count(),
-        1,
-        "{body}"
-    );
+    for path in [
+        "/inbox?workspace=default&project=recipient",
+        "/inbox?workspace=default&project=sender&box=outbox",
+    ] {
+        let (status, body) = get_text(&web, path, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.matches("Sender intent: action_requested").count(), 1);
+        assert_eq!(body.matches("Sender classification: measured").count(), 1);
+        assert_eq!(body.matches("Sender classification: unknown").count(), 1);
+        assert_eq!(body.matches("Sender evidence").count(), 1);
+        assert!(body.contains("suite &lt;unit&gt;\n2 failures"));
+        // The resume editor reads the body, so evidence must stay separate.
+        assert!(body.contains(r#"<p class="message-body">please rerun the tests</p>"#));
+    }
+    let (_, empty) = get_text(&web, "/inbox?workspace=default&project=sender", None).await;
+    assert!(!empty.contains("2 failures"));
 }
 
 /// The inbox page names the environment that alone may collect a message

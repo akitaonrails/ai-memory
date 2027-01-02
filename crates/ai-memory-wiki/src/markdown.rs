@@ -7,10 +7,11 @@
 //! writing through `serde-saphyr` directly keeps the round-trip predictable.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::ops::Range;
 
 use ai_memory_core::{DEFAULT_WORKSPACE_NAME, GLOBAL_SCOPE_PROJECT, LinkTarget, PagePath};
-use pulldown_cmark::{Event, Options, Parser, Tag};
+use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{WikiError, WikiResult};
@@ -125,7 +126,7 @@ pub fn emit(md: &Markdown) -> WikiResult<String> {
 /// Derive a page title.
 ///
 /// Priority: frontmatter.title (string) → first `# ` heading in body
-/// outside fenced code blocks → path stem with the `.md` suffix stripped.
+/// outside code and HTML blocks → path stem with the `.md` suffix stripped.
 #[must_use]
 pub fn derive_title(frontmatter: &serde_json::Value, body: &str, path: &PagePath) -> String {
     if let Some(t) = frontmatter.get("title").and_then(serde_json::Value::as_str) {
@@ -134,42 +135,17 @@ pub fn derive_title(frontmatter: &serde_json::Value, body: &str, path: &PagePath
             return trimmed.to_string();
         }
     }
-    let mut fence = None;
-    let mut in_comment = false;
-    for line in body.lines() {
-        if fence.is_none() {
-            let (next, is_comment) = html_comment_step(in_comment, line);
-            in_comment = next;
-            if is_comment {
-                continue;
-            }
-        }
-        // A `# ` line inside a fenced block is a shell or Python comment,
-        // not a heading.
-        let (next, in_code) = CodeFence::step(fence, line);
-        fence = next;
-        if in_code {
-            continue;
-        }
-        if let Some(title) = atx_h1_title(line) {
-            return title.to_string();
-        }
+    // A leading H1 cannot be inside a block. Avoid parsing the rest of
+    // the page on this common path.
+    if let Some(title) = body.lines().next().and_then(atx_h1_title) {
+        return title.to_string();
+    }
+    if let Some(title) = title_lines(body).find_map(atx_h1_title) {
+        return title.to_string();
     }
     let s = path.as_str();
     let stem = s.rsplit_once('/').map_or(s, |(_, name)| name);
     stem.strip_suffix(".md").unwrap_or(stem).to_string()
-}
-
-/// Track an HTML comment block (CommonMark §4.6, type 2) across lines: it opens
-/// on a line that starts with `<!--` after at most three spaces and runs
-/// through the line that holds `-->`. Call it only outside a code fence.
-///
-/// Returns `(still_in_comment, line_is_comment)`.
-#[must_use]
-pub fn html_comment_step(in_comment: bool, line: &str) -> (bool, bool) {
-    let trimmed = line.trim_start_matches(' ');
-    let is_comment = in_comment || (line.len() - trimmed.len() <= 3 && trimmed.starts_with("<!--"));
-    (is_comment && !line.contains("-->"), is_comment)
 }
 
 /// Extract the text of a CommonMark §4.2 ATX H1 heading line.
@@ -205,45 +181,28 @@ pub fn atx_h1_title(line: &str) -> Option<&str> {
 /// own project. Collected in a `BTreeSet` so output is deduped + stable.
 type LinkKey = (Option<String>, Option<String>, String);
 
-/// Active code fence delimiter and its opening run length (CommonMark §4.5).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CodeFence {
-    glyph: char,
-    len: usize,
-}
-
-impl CodeFence {
-    /// Update the fence state based on `line`.
-    ///
-    /// Returns `(updated_fence_state, line_is_code_or_fence)`.
-    fn step(current: Option<Self>, line: &str) -> (Option<Self>, bool) {
-        let in_fence = current.is_some();
-        let leading_spaces = line.as_bytes().iter().take_while(|&&b| b == b' ').count();
-        if leading_spaces > 3 {
-            return (current, in_fence);
+/// Source lines for title extraction and similar-page hints. A list marker
+/// can introduce a fence on the same line (`- ~~~sh`). Counting indentation
+/// alone would read its comments as headings and its closer as a new fence.
+/// Keep inline code in headings such as "# Using `npm`".
+pub fn title_lines(body: &str) -> impl Iterator<Item = &str> {
+    let mut blocks = Parser::new_ext(body, markdown_options())
+        .into_offset_iter()
+        .filter_map(|(event, range)| match event {
+            Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock) => Some(range),
+            _ => None,
+        })
+        .peekable();
+    let mut offset = 0;
+    body.split_inclusive('\n').filter_map(move |line| {
+        let start = offset;
+        offset += line.len();
+        while blocks.next_if(|block| block.end <= start).is_some() {}
+        if blocks.peek().is_some_and(|block| block.start < offset) {
+            return None;
         }
-        let trimmed = &line[leading_spaces..];
-        let glyph = match trimmed.chars().next() {
-            Some(c @ ('`' | '~')) => c,
-            _ => return (current, in_fence),
-        };
-        let count = trimmed.chars().take_while(|&c| c == glyph).count();
-        if count < 3 {
-            return (current, in_fence);
-        }
-        let info = &trimmed[count..];
-        match current {
-            // A backtick fence's info string cannot contain a backtick, so
-            // ```` ```code``` text ```` is a paragraph with an inline span,
-            // not a fence that would swallow the rest of the page.
-            None if glyph == '`' && info.contains('`') => (None, false),
-            None => (Some(CodeFence { glyph, len: count }), true),
-            Some(fence) if fence.glyph == glyph && count >= fence.len && info.trim().is_empty() => {
-                (None, true)
-            }
-            Some(fence) => (Some(fence), true),
-        }
-    }
+        Some(line.trim_end_matches(['\r', '\n']))
+    })
 }
 
 /// Extract internal wiki links from a markdown body.
@@ -253,9 +212,8 @@ impl CodeFence {
 /// `[[_global:path]]` form (always the `_global` project in the default
 /// workspace), and ordinary markdown links such as
 /// `[label](../decisions/foo.md#anchor)`.
-/// External URLs, anchors, images, and non-markdown assets are ignored, and
-/// so is anything the page shows as code rather than as a link: fenced and
-/// indented code blocks and inline code spans, as [`code_ranges`] finds them.
+/// Ignores external URLs, anchors, images, non-Markdown assets and links
+/// inside code, HTML blocks and inline HTML comments (see [`literal_ranges`]).
 /// Returned values are normalised to wiki-root-relative [`LinkTarget`]s.
 ///
 /// An ordinary link resolves as [`resolve_markdown_link_path`] reads it,
@@ -273,7 +231,16 @@ fn extract_links_with_pages(
     page_exists: &dyn Fn(&PagePath) -> bool,
 ) -> Vec<LinkTarget> {
     let mut out: BTreeSet<LinkKey> = BTreeSet::new();
-    for line in blank_code(body).lines() {
+    // Keep the line scanner for legacy destinations with bare spaces. The
+    // parser already finds the links a single line cannot describe.
+    let prose = blank_literals(body, |destination| {
+        if let Some(path) = clean_link_target(destination, false)
+            .and_then(|target| resolve_markdown_link_path(page_path, &target, page_exists))
+        {
+            out.insert((None, None, path));
+        }
+    });
+    for line in prose.lines() {
         extract_wikilinks(line, page_path, &mut out);
         extract_markdown_links(line, page_path, page_exists, &mut out);
     }
@@ -291,8 +258,7 @@ fn extract_links_with_pages(
 }
 
 /// The CommonMark extensions the wiki's Markdown is read with. The web
-/// renderer parses with these too, so the code [`code_ranges`] finds is the
-/// code a reader sees.
+/// renderer uses the same options to recognize literal text.
 #[must_use]
 pub fn markdown_options() -> Options {
     let mut opts = Options::empty();
@@ -309,12 +275,12 @@ pub fn markdown_options() -> Options {
 pub enum Literal {
     /// A fenced or indented code block, or an inline code span.
     Code,
-    /// A raw HTML block.
+    /// A raw HTML block or inline HTML comment.
     Html,
 }
 
 /// Byte ranges of `body` a renderer shows verbatim (fenced and indented
-/// code blocks, inline code spans, raw HTML blocks), as the CommonMark
+/// code blocks, inline code spans, raw HTML blocks and comments), as the CommonMark
 /// parser reads them, in document order and without overlap.
 ///
 /// A parser rather than a line scan decides, because what is code depends
@@ -323,11 +289,50 @@ pub enum Literal {
 /// inside a blockquote, and an inline span can cross a line break (#3041).
 #[must_use]
 pub fn literal_ranges(body: &str) -> Vec<(Range<usize>, Literal)> {
+    scan_markdown(body, |_| {})
+}
+
+fn scan_markdown(body: &str, mut link: impl FnMut(&str)) -> Vec<(Range<usize>, Literal)> {
     let mut ranges: Vec<(Range<usize>, Literal)> = Vec::new();
+    let mut image_depth = 0;
     for (event, range) in Parser::new_ext(body, markdown_options()).into_offset_iter() {
         let kind = match event {
+            // Links inside image alt text do not render as anchors.
+            Event::Start(Tag::Image { .. }) => {
+                image_depth += 1;
+                continue;
+            }
+            Event::End(TagEnd::Image) => {
+                image_depth -= 1;
+                continue;
+            }
+            Event::Start(Tag::Link {
+                link_type,
+                dest_url,
+                ..
+            }) if image_depth == 0 => {
+                let across_lines = match link_type {
+                    LinkType::Reference | LinkType::Collapsed => true,
+                    // The web UI expands [[name]] before resolving [name].
+                    LinkType::Shortcut => {
+                        !(body[..range.start].ends_with('[') && body[range.end..].starts_with(']'))
+                    }
+                    LinkType::Inline => body[range].contains('\n'),
+                    _ => false,
+                };
+                if across_lines
+                    && dest_url.len() <= MAX_LINK_DESTINATION_BYTES
+                    && !dest_url.chars().any(char::is_control)
+                {
+                    link(&dest_url);
+                }
+                continue;
+            }
             Event::Start(Tag::CodeBlock(_)) | Event::Code(_) => Literal::Code,
             Event::Start(Tag::HtmlBlock) => Literal::Html,
+            // An ADR template can mention a sample successor in a comment
+            // on the status line. Text between inline tags is still prose.
+            Event::InlineHtml(html) if html.starts_with("<!--") => Literal::Html,
             _ => continue,
         };
         if ranges
@@ -340,30 +345,16 @@ pub fn literal_ranges(body: &str) -> Vec<(Range<usize>, Literal)> {
     ranges
 }
 
-/// The [`Literal::Code`] ranges of `body`. Links are neither indexed nor
-/// rewritten inside them: the page shows them as code, so indexing one
-/// minted a backlink the page never offers, and rewriting one on export
-/// changed the example a reader copies. Raw HTML blocks keep the treatment
-/// they have always had here.
-fn code_ranges(body: &str) -> Vec<Range<usize>> {
-    literal_ranges(body)
-        .into_iter()
-        .filter(|(_, kind)| *kind == Literal::Code)
-        .map(|(range, _)| range)
-        .collect()
-}
-
-/// `body` with every code range blanked to spaces, line breaks kept, so
-/// a line-based link scan never sees code. Blanking rather than cutting
-/// keeps a link whose label is code (`` [`foo`](foo.md) ``) intact.
-fn blank_code(body: &str) -> std::borrow::Cow<'_, str> {
-    let ranges = code_ranges(body);
+/// Blank literal text but keep line breaks and the brackets around a
+/// code or comment span in a link label, e.g. `` [`foo`](foo.md) ``.
+fn blank_literals(body: &str, link: impl FnMut(&str)) -> std::borrow::Cow<'_, str> {
+    let ranges = scan_markdown(body, link);
     if ranges.is_empty() {
         return std::borrow::Cow::Borrowed(body);
     }
     let mut out = String::with_capacity(body.len());
     let mut copied = 0;
-    for range in ranges {
+    for (range, _) in ranges {
         out.push_str(&body[copied..range.start]);
         out.extend(
             body[range.clone()]
@@ -376,14 +367,11 @@ fn blank_code(body: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-/// Copy `body` into `out`, copying code verbatim and handing everything
-/// else to `text` one line at a time (each piece keeps its line ending), so
-/// an unterminated `[[` never pairs with a `]]` on a later line or across a
-/// code span. Shared by every wikilink rewriter so they agree with
-/// [`extract_links`] about what counts as code.
-fn rewrite_outside_code(body: &str, out: &mut String, mut text: impl FnMut(&str, &mut String)) {
+/// Copy literal text verbatim. Rewrite each remaining line separately so
+/// a `[[` cannot pair with a `]]` across a line break or a literal span.
+fn rewrite_outside_literals(body: &str, out: &mut String, mut text: impl FnMut(&str, &mut String)) {
     let mut pos = 0;
-    for range in code_ranges(body) {
+    for (range, _) in literal_ranges(body) {
         for piece in body[pos..range.start].split_inclusive('\n') {
             text(piece, out);
         }
@@ -403,8 +391,9 @@ fn rewrite_outside_code(body: &str, out: &mut String, mut text: impl FnMut(&str,
 /// CommonMark code ranges; version 2 decodes character references in a
 /// Markdown link destination, #3070; version 3 reads `\|` before a wikilink
 /// label, #3204). Version 4 decodes backslash escapes in Markdown link
-/// destinations.
-pub const LINK_SCANNER_VERSION: i64 = 4;
+/// destinations. Version 5 indexes reference links and wrapped inline links.
+/// Version 6 skips raw HTML blocks and inline HTML comments.
+pub const LINK_SCANNER_VERSION: i64 = 6;
 
 /// Body wikilinks plus typed `relations:` frontmatter edges — the full
 /// outgoing link set every page-write path stores. One entry point so a
@@ -569,10 +558,8 @@ fn split_scope(target: &str) -> LinkKey {
 /// Links to a different project or workspace remain literal `[[...]]` text.
 /// This runs only on the exported copy.
 ///
-/// Skips code exactly like [`extract_links`] does, reusing the same
-/// [`code_ranges`] so the two never disagree about what counts as code.
-/// Malformed or empty
-/// targets are left untouched, mirroring [`extract_links`]'s own leniency;
+/// Skips the same [`literal_ranges`] as [`extract_links`].
+/// Malformed or empty targets are left untouched;
 /// this never panics on any body content.
 #[must_use]
 pub fn rewrite_local_wikilinks(
@@ -581,7 +568,7 @@ pub fn rewrite_local_wikilinks(
     own_scope: (&str, &str),
 ) -> String {
     let mut out = String::with_capacity(body.len() + 64);
-    rewrite_outside_code(body, &mut out, |text, out| {
+    rewrite_outside_literals(body, &mut out, |text, out| {
         rewrite_wikilinks_in_segment(text, page_path, own_scope, out);
     });
     out
@@ -677,7 +664,7 @@ pub fn delink_wikilinks(
         return body.to_string();
     }
     let mut out = String::with_capacity(body.len());
-    rewrite_outside_code(body, &mut out, |text, out| {
+    rewrite_outside_literals(body, &mut out, |text, out| {
         delink_wikilinks_in_segment(text, page_path, delink, out);
     });
     out
@@ -785,7 +772,7 @@ fn rewrite_wikilinks_with(
         return body.to_string();
     }
     let mut out = String::with_capacity(body.len());
-    rewrite_outside_code(body, &mut out, |text, out| {
+    rewrite_outside_literals(body, &mut out, |text, out| {
         rewrite_wikilink_targets_in_segment(text, page_path, redirects, label_from_target, out);
     });
     out
@@ -944,6 +931,7 @@ fn relative_href(page_dir: &[&str], target: &str) -> String {
 fn markdown_destination(href: &str) -> Option<String> {
     let mut depth = 0usize;
     let mut bare = !href.starts_with('<');
+    let mut destination = String::with_capacity(href.len());
     for c in href.chars() {
         match c {
             '(' => depth += 1,
@@ -955,19 +943,34 @@ fn markdown_destination(href: &str) -> Option<String> {
             c if c.is_ascii_control() => bare = false,
             _ => {}
         }
+        // CommonMark strips the brackets but leaves whitespace in the URI.
+        // OKF §6 requires percent encoding, even in a fragment. Keep the
+        // legacy spelling for controls, which the URL decoder rejects.
+        if c.is_whitespace() && !c.is_control() {
+            for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+                let _ = write!(destination, "%{byte:02X}");
+            }
+        } else {
+            destination.push(c);
+        }
     }
-    if bare && depth == 0 {
-        return Some(href.to_string());
+    let expanded = destination.len() > href.len();
+    if !bare || depth != 0 {
+        if href.contains(['<', '>']) {
+            return None;
+        }
+        destination.insert(0, '<');
+        destination.push('>');
     }
-    if href.contains(['<', '>']) {
+    // Reimport must still find the closing parenthesis within the scan window.
+    if expanded && destination.len() >= MAX_LINK_DESTINATION_BYTES {
         return None;
     }
-    Some(format!("<{href}>"))
+    Some(destination)
 }
 
-/// Escape characters that would prematurely close a Markdown link label
-/// (`[<label>](<href>)`): brackets, the backslash, and parentheses — an
-/// unescaped `)` inside the label closes the link early.
+/// Keep the label inside the page link. In particular, an email address or
+/// URL in angle brackets would otherwise start a second link inside it.
 fn escape_markdown_link_label(label: &str) -> String {
     label
         .replace('\\', r"\\")
@@ -975,6 +978,8 @@ fn escape_markdown_link_label(label: &str) -> String {
         .replace(']', r"\]")
         .replace('(', r"\(")
         .replace(')', r"\)")
+        .replace('<', r"\<")
+        .replace('>', r"\>")
 }
 
 /// Split the inner text of a `[[target|label]]` wikilink at its first `|`.
@@ -2345,6 +2350,26 @@ mod tests {
     }
 
     #[test]
+    fn title_skips_examples_in_list_fences_and_raw_html_blocks() {
+        let path = PagePath::new("notes/setup.md").unwrap();
+        let null = serde_json::Value::Null;
+        for example in [
+            "- ```sh\n  # install deps\n  npm ci\n  ```",
+            "1. ~~~sh\r\n   # install deps\r\n   ~~~",
+            "- ```sh\n  npm ci\n  ```",
+            "<pre>\n# install deps\n</pre>",
+        ] {
+            assert_eq!(derive_title(&null, example, &path), "setup", "{example}");
+            let body = format!("{example}\n\n# Using `npm`\n");
+            assert_eq!(
+                derive_title(&null, &body, &path),
+                "Using `npm`",
+                "{example}"
+            );
+        }
+    }
+
+    #[test]
     fn title_follows_commonmark_atx_h1_rules() {
         let path = PagePath::new("notes/fallback.md").unwrap();
         let null = serde_json::Value::Null;
@@ -2679,6 +2704,51 @@ mod tests {
     }
 
     #[test]
+    fn html_literals_are_neither_links_nor_rewrite_targets() {
+        let page = PagePath::new("decisions/cache.md").unwrap();
+        // The durable-pages skill uses the first comment as an ADR example.
+        let literal = "**Status:** accepted   <!-- proposed | accepted | superseded by [[decisions/other]] -->\n\n\
+                       <!-- [[draft]] and [plan](plan.md) -->\n\n\
+                       <div>\n[[box]] and [example](example.md)\n</div>\n\n";
+        let body = format!("{literal}See <span>[[live]]</span> and [next](next.md).");
+        assert_eq!(linked(&body), ["live.md", "next.md"]);
+        assert_eq!(
+            rewrite_local_wikilinks(&body, &page, ("w", "p")),
+            format!("{literal}See <span>[live](../live.md)</span> and [next](next.md).")
+        );
+        let targets = ["decisions/other.md", "draft.md", "box.md", "live.md"];
+        let delink = targets.map(|path| (None, None, path.to_owned())).into();
+        assert_eq!(
+            delink_wikilinks(&body, &page, &delink),
+            format!("{literal}See <span>live</span> and [next](next.md).")
+        );
+        let redirects = targets
+            .map(|path| (path.to_owned(), "moved.md".to_owned()))
+            .into();
+        assert_eq!(
+            rewrite_wikilink_targets(&body, &page, &redirects),
+            format!("{literal}See <span>[[moved.md]]</span> and [next](next.md).")
+        );
+    }
+
+    #[test]
+    fn wikilink_label_does_not_add_an_autolink_on_export() {
+        let page = PagePath::new("notes/contact.md").unwrap();
+        for label in ["<dev@example.org>", "Team <https://example.org>"] {
+            let body = format!("[[notes/team|{label}]]");
+            let exported = rewrite_local_wikilinks(&body, &page, ("default", "proj"));
+            let links = Parser::new_ext(&exported, markdown_options())
+                .filter_map(|event| match event {
+                    Event::Start(Tag::Link { dest_url, .. }) => Some(dest_url.to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(links, ["./team.md"], "{exported}");
+            assert_eq!(extract_links(&exported, &page), extract_links(&body, &page));
+        }
+    }
+
+    #[test]
     fn wikilink_after_exclamation_mark_survives_export_and_reindex() {
         let page = PagePath::new("concepts/a.md").unwrap();
         for (prefix, escaped) in [("!", r"\!"), (r"\!", r"\!"), (r"\\!", r"\\\!")] {
@@ -2907,7 +2977,7 @@ mod tests {
                 &path,
                 ("default", "proj")
             ),
-            "[My Section](<../decisions/b.md#my section>)"
+            "[My Section](<../decisions/b.md#my%20section>)"
         );
     }
 
@@ -3109,12 +3179,65 @@ mod tests {
         );
         assert_eq!(
             rewritten,
-            "See [decisions/my decision.md](<../decisions/my decision.md>)."
+            "See [decisions/my decision.md](<../decisions/my%20decision.md>)."
         );
 
         // Without spaces, no pointy brackets needed
         let plain = rewrite_local_wikilinks("See [[decisions/b.md]].", &path, ("default", "proj"));
         assert_eq!(plain, "See [decisions/b.md](../decisions/b.md).");
+    }
+
+    #[test]
+    fn rewrite_local_wikilinks_encodes_spaces_for_okf_readers() {
+        use ai_memory_core::okf::{OKF_VERSION, resolve_okf_path};
+
+        let path = PagePath::new("concepts/a.md").unwrap();
+        for (target, suffix) in [
+            ("decisions/my decision.md", ""),
+            ("decisions/draft (2).md", "#section%201"),
+            ("decisions/old\u{a0}plan.md", "#my heading"),
+            ("decisions/R&D 20%20.md", "#part two"),
+            ("decisions/plain.md", "#my heading"),
+        ] {
+            let body = format!("See [[{target}{suffix}]].");
+            let rewritten = rewrite_local_wikilinks(&body, &path, ("default", "proj"));
+            let destination = Parser::new_ext(&rewritten, markdown_options())
+                .find_map(|event| match event {
+                    Event::Start(Tag::Link { dest_url, .. }) => Some(dest_url),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(
+                resolve_okf_path(path.as_str(), &destination, Some(OKF_VERSION)).as_deref(),
+                Some(target),
+                "{rewritten}"
+            );
+            assert!(
+                destination.ends_with(&suffix.replace(' ', "%20")),
+                "{rewritten}"
+            );
+            assert_eq!(
+                extract_links(&rewritten, &path),
+                extract_links(&body, &path)
+            );
+        }
+    }
+
+    #[test]
+    fn rewrite_local_wikilinks_keeps_links_that_encoding_would_push_past_the_scan_limit() {
+        let page = PagePath::new("here.md").unwrap();
+        // The scan window must hold both the destination and the closing parenthesis.
+        for size in [MAX_LINK_DESTINATION_BYTES - 1, MAX_LINK_DESTINATION_BYTES] {
+            let fragment = "x".repeat(size - "<a%20b.md#>".len());
+            let body = format!("[[a b.md#{fragment}|Read]]");
+            let exported = rewrite_local_wikilinks(&body, &page, ("default", "proj"));
+            if size < MAX_LINK_DESTINATION_BYTES {
+                assert_eq!(exported, format!("[Read](<a%20b.md#{fragment}>)"));
+            } else {
+                assert_eq!(exported, body);
+            }
+            assert_eq!(linked(&exported), ["a b.md"]);
+        }
     }
 
     /// Link paths `md` yields when it sits at the wiki root, sorted.
@@ -3124,6 +3247,41 @@ mod tests {
             .into_iter()
             .map(|l| l.path.as_str().to_string())
             .collect()
+    }
+
+    #[test]
+    fn index_links_that_span_lines_or_use_reference_definitions() {
+        let body = "[Full][Plan] [Short] [Collapsed][] [Long\r\nlabel](four.md) [Last](\nfive.md)\n\n\
+                    [plan]: <docs/r&amp;d%20plan.md#start> \"See plan\"\n\
+                    [short]: two.md\n\
+                    [collapsed]: three.md\n\
+                    [unused]: unused.md\n";
+        assert_eq!(
+            linked(body),
+            [
+                "docs/r&d plan.md",
+                "five.md",
+                "four.md",
+                "three.md",
+                "two.md"
+            ]
+        );
+    }
+
+    #[test]
+    fn references_only_contribute_visible_page_links() {
+        let body = "![Image][pic] ![Alt [pic]](image.png) [Remote] [Asset] [Here] `[pic]`\n\n\
+                    [pic]: example.md\n\
+                    [remote]: https://example.org/page.md\n\
+                    [asset]: image.png\n\
+                    [here]: #anchor\n";
+        assert!(linked(body).is_empty());
+        assert!(linked("[unclosed\n\nlabel](other.md)").is_empty());
+        assert_eq!(linked("[[plan]]\n\n[plan]: phantom.md"), ["plan.md"]);
+        assert_eq!(
+            linked("[[plan]] and [plan]\n\n[plan]: other.md"),
+            ["other.md", "plan.md"]
+        );
     }
 
     #[test]

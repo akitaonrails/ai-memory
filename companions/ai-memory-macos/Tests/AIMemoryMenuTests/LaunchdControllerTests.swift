@@ -124,8 +124,8 @@ struct LaunchdControllerTests {
         let root = FileManager.default.temporaryDirectory
             .appending(path: "ai-memory-plist-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
-        let home = root.appending(path: "Ada & Bob <home>")
-        let binary = root.appending(path: "R&D/AI Memory.app/Contents/Resources/runtime/ai-memory")
+        let home = root.appending(path: "Ada & Bob __AI_MEMORY_BIN__ <home>")
+        let binary = root.appending(path: "R&D/__HOME__/AI Memory.app/Contents/Resources/runtime/ai-memory")
         let dataDir = home.appending(path: "Memory & Notes")
         let controller = LaunchdController(home: home)
 
@@ -167,6 +167,33 @@ struct LaunchdControllerTests {
             let values = try fixture.installedValues()
             #expect((values["EnvironmentVariables"] as? [String: String])?["AI_MEMORY_DATA_DIR"] == desired?.path)
         }
+    }
+
+    @Test func reloadWaitsUntilLaunchdHasUnloadedTheAgent() throws {
+        let fixture = try RestartFixture()
+        defer { fixture.remove() }
+        try fixture.controller.writePlist(template: fixture.template, binary: fixture.binary, dataDir: nil)
+        fixture.runner.printsUntilUnloaded = 2
+
+        try fixture.controller.restart(template: fixture.template, binary: fixture.binary, dataDir: fixture.home)
+
+        let print = ["print", fixture.domainService]
+        #expect(fixture.runner.calls == [["bootout", fixture.domainService], print, print, print, fixture.bootstrapCall])
+    }
+
+    @Test func reloadStopsWaitingAtTheLimit() throws {
+        let fixture = try RestartFixture()
+        defer { fixture.remove() }
+        try fixture.controller.writePlist(template: fixture.template, binary: fixture.binary, dataDir: nil)
+        let previous = try Data(contentsOf: fixture.controller.plistDestination)
+        fixture.runner.printsUntilUnloaded = .max
+        var controller = fixture.controller
+        controller.unloadTimeout = 0.1
+
+        #expect(throws: CliError.failed(5, "Bootstrap failed: 5: Input/output error")) {
+            try controller.restart(template: fixture.template, binary: fixture.binary, dataDir: fixture.home)
+        }
+        #expect(try Data(contentsOf: controller.plistDestination) == previous)
     }
 
     @Test func restartKeepsUnchangedConfigurationAndUnmanagedFields() throws {
@@ -216,7 +243,7 @@ struct LaunchdControllerTests {
 
             try fixture.controller.restart(template: fixture.template, binary: fixture.binary, dataDir: nil)
 
-            #expect(fixture.runner.calls == fixture.reloadCalls)
+            #expect(fixture.runner.calls == fixture.reloadCallsAfterFailedBootout)
             #expect(try fixture.installedValues()["ProgramArguments"] as? [String] == [fixture.binary.path, "serve", "--transport", "http", "--enable-web"])
         }
     }
@@ -229,7 +256,7 @@ struct LaunchdControllerTests {
         #expect(throws: CliError.failed(5, "bootstrap refused")) {
             try fixture.controller.restart(template: fixture.template, binary: fixture.binary, dataDir: nil)
         }
-        #expect(fixture.runner.calls == fixture.reloadCalls)
+        #expect(fixture.runner.calls == fixture.reloadCallsAfterFailedBootout)
         #expect(!FileManager.default.fileExists(atPath: fixture.controller.plistDestination.path))
     }
 
@@ -254,7 +281,7 @@ struct LaunchdControllerTests {
 
         try fixture.controller.restart(template: fixture.template, binary: fixture.binary, dataDir: newDataDir)
 
-        #expect(fixture.runner.calls == fixture.reloadCalls + fixture.reloadCalls)
+        #expect(fixture.runner.calls == fixture.reloadCallsAfterFailedBootout + fixture.reloadCalls)
         #expect((try fixture.installedValues()["EnvironmentVariables"] as? [String: String])?["AI_MEMORY_DATA_DIR"] == newDataDir.path)
     }
 
@@ -316,7 +343,10 @@ private struct RestartFixture {
 
     var controller: LaunchdController { LaunchdController(home: home, runner: runner) }
     var domainService: String { "gui/\(getuid())/\(LaunchdController.label)" }
-    var reloadCalls: [[String]] { [["bootout", domainService], ["bootstrap", "gui/\(getuid())", controller.plistDestination.path]] }
+    var bootstrapCall: [String] { ["bootstrap", "gui/\(getuid())", controller.plistDestination.path] }
+    var reloadCalls: [[String]] { [["bootout", domainService], ["print", domainService], bootstrapCall] }
+    /// There is nothing to wait for when launchd did not remove the agent.
+    var reloadCallsAfterFailedBootout: [[String]] { [["bootout", domainService], bootstrapCall] }
 
     func installedValues() throws -> [String: Any] {
         let data = try Data(contentsOf: controller.plistDestination)
@@ -330,11 +360,28 @@ private final class LaunchdMockRunner: CommandRunning, @unchecked Sendable {
     var calls: [[String]] = []
     var results: [ProcessResult] = []
     var onCall: (([String]) throws -> Void)?
+    var printsUntilUnloaded = 0
+    private var removed = false
 
     func run(binary: URL, arguments: [String], extraEnv: [String: String]) throws -> ProcessResult {
         #expect(binary.path == "/bin/launchctl")
         calls.append(arguments)
         try onCall?(arguments)
+        // Like launchd: a removed agent stays loaded for a while, and until it
+        // is gone it cannot be bootstrapped again.
+        if removed, arguments.first == "print" {
+            defer { printsUntilUnloaded = max(0, printsUntilUnloaded - 1) }
+            return ProcessResult(exitCode: printsUntilUnloaded > 0 ? 0 : 113, stdout: "", stderr: "")
+        }
+        if removed, arguments.first == "bootstrap", printsUntilUnloaded > 0 {
+            return ProcessResult(exitCode: 5, stdout: "", stderr: "Bootstrap failed: 5: Input/output error")
+        }
+        let result = nextResult()
+        if arguments.first == "bootout" { removed = result.exitCode == 0 }
+        return result
+    }
+
+    private func nextResult() -> ProcessResult {
         return results.isEmpty ? ProcessResult(exitCode: 0, stdout: "", stderr: "") : results.removeFirst()
     }
 }

@@ -221,7 +221,7 @@ impl ApiClient {
             .send()
             .await
             .map_err(|e| anyhow!("request to {} failed: {e}", url.as_str()))?;
-        check_status(response, url, not_found_hint)
+        check_status(response, url, not_found_hint).await
     }
 
     /// List the project's latest pages via incremental `recent` paging from
@@ -282,7 +282,7 @@ impl ApiClient {
     }
 
     /// Read one full page, revalidating a stored ETag with `If-None-Match`.
-    /// A `404` here means the listing and the read raced (the page was
+    /// An API `404` here means the listing and the read raced (the page was
     /// deleted or expired mid-run), which fails loudly instead of silently
     /// skipping.
     pub async fn read_page(
@@ -307,9 +307,11 @@ impl ApiClient {
             .headers()
             .get(reqwest::header::ETAG)
             .and_then(|value| value.to_str().ok())
-            .map(str::to_owned)
-            .or_else(|| if_none_match.map(str::to_owned));
+            .map(str::to_owned);
         if response.status() == StatusCode::NOT_MODIFIED {
+            // Only a 304 confirms the request's validator. Reusing it on a
+            // new body could hide a later restore of the original page.
+            let etag = etag.or_else(|| if_none_match.map(str::to_owned));
             return Ok(PageRead { page: None, etag });
         }
         let bytes = read_capped_bytes(response, &url).await?;
@@ -353,7 +355,7 @@ impl ApiClient {
     }
 }
 
-fn check_status(
+async fn check_status(
     response: reqwest::Response,
     url: &Url,
     not_found_hint: &str,
@@ -370,10 +372,22 @@ fn check_status(
              access to this scope, or the server's host allowlist refused the request",
             url.as_str()
         ),
-        StatusCode::NOT_FOUND => bail!(
-            "GET {} returned 404 Not Found — {not_found_hint}",
-            url.as_str()
-        ),
+        StatusCode::NOT_FOUND => {
+            // With /api/v1 disabled, even an existing project gets a bare 404.
+            // Only the API's JSON error warrants a scope or page hint.
+            let api_error = read_capped_bytes(response, url)
+                .await
+                .ok()
+                .and_then(|body| serde_json::from_slice::<serde_json::Value>(&body).ok())
+                .is_some_and(|body| body["error"].is_string());
+            let hint = if api_error {
+                not_found_hint
+            } else {
+                "check --server and ensure `ai-memory serve` exposes /api/v1 \
+                 with --enable-api or --enable-web"
+            };
+            bail!("GET {} returned 404 Not Found — {hint}", url.as_str())
+        }
         status if status.is_redirection() => bail!(
             "GET {} returned {status}, a redirect wikisync does not follow — point \
              --server at the ai-memory server itself, not a proxy or login portal",

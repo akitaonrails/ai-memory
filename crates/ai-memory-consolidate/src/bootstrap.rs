@@ -1369,6 +1369,9 @@ fn collect_docs(repo_path: &Path) -> Result<Vec<BootstrapSource>, BootstrapError
             }
         }
     }
+    // read_dir order varies across checkouts. Both budget pruning and
+    // the resume fingerprint depend on source order within each kind.
+    out.sort_unstable_by(|a, b| a.label.cmp(&b.label));
     debug!(count = out.len(), "collected docs/*.md");
     Ok(out)
 }
@@ -1430,6 +1433,8 @@ fn collect_rust_module_headers(repo_path: &Path) -> Result<Vec<BootstrapSource>,
             }
         }
     }
+    // Use the same stable path order as collect_docs.
+    out.sort_unstable_by(|a, b| a.label.cmp(&b.label));
     debug!(count = out.len(), "collected rust module headers");
     Ok(out)
 }
@@ -1479,6 +1484,20 @@ pub fn prune_sources_to_budget(
     sources.sort_by_key(|s| std::cmp::Reverse(s.kind.drop_priority()));
     let total_count = sources.len();
     let mut total: usize = sources.iter().map(BootstrapSource::estimated_tokens).sum();
+    if total <= usable {
+        return (sources, 0, total);
+    }
+
+    // Both Git collectors list recent commits first. Reverse just that
+    // group for pruning, then put the survivors back in collection order
+    // so the server sees the same order when it checks the budget again.
+    let reverse_commits = |sorted: &mut [BootstrapSource]| {
+        let priority = SourceKind::GitCommit.drop_priority();
+        let start = sorted.partition_point(|s| s.kind.drop_priority() > priority);
+        let end = sorted.partition_point(|s| s.kind.drop_priority() >= priority);
+        sorted[start..end].reverse();
+    };
+    reverse_commits(&mut sources);
 
     // We iterate sources in drop order, then drain once. Repeated
     // `remove(0)` shifts the whole vector each time on large repos.
@@ -1490,6 +1509,7 @@ pub fn prune_sources_to_budget(
         drop_count += 1;
     }
     sources.drain(0..drop_count);
+    reverse_commits(&mut sources);
     let kept = sources;
     let dropped = total_count - kept.len();
     (kept, dropped, total)
@@ -2442,6 +2462,44 @@ mod tests {
     }
 
     #[test]
+    fn pruning_drops_the_oldest_commits_and_preserves_the_kept_order() {
+        let source = |kind, name: &str, size| BootstrapSource {
+            kind,
+            label: name.into(),
+            text: "x".repeat(size),
+        };
+        // Both Git collectors return the newest commits first. With 200
+        // tokens available, keeping the oldest instead would fit just one.
+        let sources = vec![
+            source(SourceKind::Readme, "readme", 100),
+            source(SourceKind::GitCommit, "newest", 200),
+            source(SourceKind::GitCommit, "middle", 200),
+            source(SourceKind::GitCommit, "oldest", 600),
+            source(SourceKind::ModuleHeader, "header", 100),
+        ];
+        let labels =
+            |items: &[BootstrapSource]| items.iter().map(|s| s.label.clone()).collect::<Vec<_>>();
+        let (kept, dropped, tokens) = prune_sources_to_budget(sources.clone(), 1_500);
+        assert_eq!(labels(&kept), ["newest", "middle", "readme"]);
+        assert_eq!(dropped, 2);
+        assert_eq!(
+            tokens,
+            kept.iter()
+                .map(BootstrapSource::estimated_tokens)
+                .sum::<usize>()
+        );
+        // The server applies the same budget to the CLI's pruned bundle.
+        let (again, dropped, _) = prune_sources_to_budget(kept.clone(), 1_500);
+        assert_eq!(labels(&again), labels(&kept));
+        assert_eq!(dropped, 0);
+        let (all, _, _) = prune_sources_to_budget(sources, 10_000);
+        assert_eq!(
+            labels(&all),
+            ["header", "newest", "middle", "oldest", "readme"]
+        );
+    }
+
+    #[test]
     fn prune_keeps_everything_when_under_budget() {
         let s1 = BootstrapSource {
             kind: SourceKind::GitCommit,
@@ -2765,7 +2823,7 @@ mod tests {
     /// excludes would already list.
     #[test]
     fn path_is_git_ignored_follows_the_repository_rules() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = ai_memory_test_support::tempdir_outside_any_checkout();
         let repo = tmp.path().join("repo");
         let file = repo.join("notes").join("scratch.local");
         fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -2792,7 +2850,7 @@ mod tests {
     /// `("", None)`.
     #[test]
     fn derive_project_name_main_repo_root_falls_back_to_basename() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = ai_memory_test_support::tempdir_outside_any_checkout();
         let plain = tmp.path().join("plain-dir");
         std::fs::create_dir_all(&plain).unwrap();
         let (name, root) = derive_project_name(&plain, ProjectNameStrategy::MainRepoRoot).unwrap();
@@ -2891,6 +2949,37 @@ mod tests {
     // ----------------------------------------------------------------
     // Durable per-chunk progress + --resume (#621)
     // ----------------------------------------------------------------
+
+    #[test]
+    fn bootstrap_resume_is_independent_of_directory_iteration_order() {
+        let repo = TempDir::new().unwrap();
+        let ws = WorkspaceId::new();
+        let project = ProjectId::new();
+        // Visit a nested directory after the top-level entries, even though
+        // its files sort first. This does not rely on the host's read_dir order.
+        for dir in ["docs", "src"] {
+            fs::create_dir_all(repo.path().join(dir).join("api")).unwrap();
+        }
+        for name in ["z", "api/a"] {
+            fs::write(repo.path().join(format!("docs/{name}.md")), name).unwrap();
+            fs::write(
+                repo.path().join(format!("src/{name}.rs")),
+                format!("//! {name}"),
+            )
+            .unwrap();
+        }
+        let collect = || collect_sources(repo.path(), None, false, false, true, true).unwrap();
+        let fingerprint = |sources| {
+            let (kept, _, _) = prune_sources_to_budget(sources, 10_000);
+            bootstrap_fingerprint(ws, project, 24_000, &plan_bootstrap_chunks(kept, 24_000))
+        };
+        let mut sorted = collect();
+        sorted.sort_by(|a, b| a.label.cmp(&b.label));
+        let expected = fingerprint(sorted);
+        assert_eq!(fingerprint(collect()), expected);
+        fs::write(repo.path().join("docs/api/a.md"), "new text").unwrap();
+        assert_ne!(fingerprint(collect()), expected);
+    }
 
     /// Same inputs (workspace, project, chunk budget, chunk contents)
     /// hash to the same fingerprint every time; a different budget (which
@@ -3252,6 +3341,62 @@ mod tests {
             "{}",
             pages[0].path
         );
+    }
+
+    /// Issue #3304 item 4: a JSON-escaped credential in a raw bootstrap page
+    /// path must be renamed before the chunk progress row is stored in SQLite.
+    #[tokio::test]
+    async fn recorded_bootstrap_chunk_renames_a_json_escaped_credential_path() {
+        let tail = "FAKEfake0123456789FAKEfake0123456789FAKEf";
+        let escaped_path = format!(r"concepts/a\u0069m_{tail}.md");
+        let tmp = tempfile::tempdir().unwrap();
+        let sources = two_chunk_sources();
+        let chunk_budget = effective_chunk_budget(800, 100_000);
+        let planned = plan_bootstrap_chunks(sources.clone(), chunk_budget);
+        let llm = Arc::new(SequencedLlm {
+            calls: AtomicUsize::new(0),
+            responses: vec![serde_json::json!({
+                "pages": [
+                    {
+                        "path": escaped_path,
+                        "title": "escaped leaky",
+                        "body_markdown": "body",
+                        "tags": [],
+                    },
+                    {
+                        "path": "concepts/clean-guide.md",
+                        "title": "clean guide",
+                        "body_markdown": "clean body",
+                        "tags": [],
+                    },
+                ],
+                "rationale": "r",
+            })],
+            fail_at: Some(1),
+        });
+        let (store, bootstrap, ws, proj) = bootstrap_fixture(tmp.path(), llm).await;
+        bootstrap
+            .process_sources(&resume_test_config(ws, proj, false), sources)
+            .await
+            .expect_err("chunk 1 fails so chunk 0 stays recorded");
+        let recorded = store
+            .writer
+            .load_bootstrap_progress(bootstrap_fingerprint(ws, proj, chunk_budget, &planned))
+            .await
+            .unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert!(
+            !recorded[0].pages_json.contains(tail),
+            "escaped key leaked into stored progress row: {}",
+            recorded[0].pages_json
+        );
+        let pages: Vec<BootstrapPage> = serde_json::from_str(&recorded[0].pages_json).unwrap();
+        assert!(
+            pages[0].path.starts_with("concepts/redacted-"),
+            "{}",
+            pages[0].path
+        );
+        assert_eq!(pages[1].path, "concepts/clean-guide.md");
     }
 
     /// Two pages with one title but different credential paths are two

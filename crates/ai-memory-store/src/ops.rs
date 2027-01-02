@@ -1983,7 +1983,7 @@ pub fn okf_migrate_latest_pages(conn: &mut Connection) -> StoreResult<Vec<OkfMig
     Ok(migrated)
 }
 
-/// A latest page whose `expires_at` is a bare `YYYY-MM-DD`, returned by
+/// A latest page whose TTL needs a different spelling in OKF, returned by
 /// [`repair_date_only_stale_after`] so the wiki layer can check its file.
 #[derive(Debug, Clone)]
 pub struct DateOnlyTtlPage {
@@ -2000,20 +2000,20 @@ pub struct DateOnlyTtlPage {
 pub struct StaleAfterRepair {
     /// Latest rows whose `stale_after` was rewritten in place.
     pub rows_repaired: u64,
-    /// Every latest page with a date-only `expires_at`, repaired or not.
+    /// Every latest page whose TTL needs normalization, repaired or not.
     pub date_only_pages: Vec<DateOnlyTtlPage>,
 }
 
 /// Idempotent startup repair of the OKF `stale_after` that builds before
 /// [`ai_memory_core::okf::repair_date_only_stale_after`] copied verbatim
-/// from a date-only `expires_at`. Same in-place rules as
+/// from an `expires_at` that OKF interprets differently. Same in-place rules as
 /// [`okf_migrate_latest_pages`]: same id, same version row, `updated_at`
 /// and `generated.at` untouched, historical versions left as they were.
 /// A repaired store rewrites nothing on the next run.
 ///
-/// Every date-only page is returned, not only the rows rewritten here, so
+/// Return every candidate, including rows already repaired, so
 /// the wiki's file pass still finds a file whose row an earlier, interrupted
-/// run already repaired. The set is small: pages with a date-only TTL.
+/// run already repaired.
 pub fn repair_date_only_stale_after(conn: &mut Connection) -> StoreResult<StaleAfterRepair> {
     type LatestPageRow = (Vec<u8>, Vec<u8>, Vec<u8>, String, String);
     let tx = conn.transaction()?;
@@ -2041,14 +2041,14 @@ pub fn repair_date_only_stale_after(conn: &mut Connection) -> StoreResult<StaleA
             let Ok(mut fm) = serde_json::from_str::<serde_json::Value>(&fm_str) else {
                 continue;
             };
-            let date_only = fm
+            let needs_normalization = fm
                 .get("expires_at")
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|raw| {
-                    raw.trim().parse::<jiff::Timestamp>().is_err()
-                        && ai_memory_core::parse_expires_at_instant(raw).is_some()
+                    ai_memory_core::okf::stale_after_for_expiry(raw)
+                        .is_some_and(|derived| derived != raw)
                 });
-            if !date_only {
+            if !needs_normalization {
                 continue;
             }
             if ai_memory_core::okf::repair_date_only_stale_after(&mut fm) {
@@ -4534,11 +4534,19 @@ pub fn repair_session_times(
 
 /// Append a single observation. Caller is expected to have already
 /// inserted the parent session via [`begin_session`].
+///
+/// Runs in one transaction so the observation row, its primary FTS index
+/// (maintained by trigger) and the auxiliary CJK index commit or roll back
+/// together, preserving the invariant that indexes share the data's
+/// transaction.
 pub fn insert_observation(
     conn: &mut Connection,
     obs: &NewObservation,
 ) -> StoreResult<ObservationId> {
-    insert_observation_row(conn, obs)
+    let tx = conn.transaction()?;
+    let id = insert_observation_row(&tx, obs)?;
+    tx.commit()?;
+    Ok(id)
 }
 
 /// Ingest-keys older than this are swept opportunistically on every keyed
@@ -6363,6 +6371,7 @@ fn delete_page_inner(
         ],
     )?;
     if rows > 0 {
+        crate::maintenance::owe_redact_reclaim(&tx)?;
         tx.execute(
             "DELETE FROM entities \
              WHERE workspace_id = ?1 AND project_id = ?2 \
@@ -6506,6 +6515,7 @@ pub fn hard_delete_decayed_page_chain(
         ],
     )?;
     if n > 0 {
+        crate::maintenance::owe_redact_reclaim(&tx)?;
         tx.execute(
             "DELETE FROM entities \
              WHERE workspace_id = ?1 AND project_id = ?2 \
@@ -6701,6 +6711,7 @@ pub fn prune_consolidated_observations(
     let mut sessions_touched = Vec::with_capacity(sessions.len());
     let mut sessions_resynced = 0usize;
     if deleted > 0 {
+        crate::maintenance::owe_redact_reclaim(&tx)?;
         for session_id in &sessions {
             sessions_touched.push(SessionId::from_slice(session_id)?);
             sessions_resynced += tx.execute(
@@ -8286,6 +8297,7 @@ pub fn purge_finished_messages(
                 params.as_slice(),
             )? as u64;
             if removed > 0 {
+                crate::maintenance::owe_redact_reclaim(&tx)?;
                 audit_with_detail(
                     &tx,
                     "purge_messages",
@@ -8341,6 +8353,7 @@ pub fn purge_expired_messages(
                 params,
             )? as u64;
             if removed > 0 {
+                crate::maintenance::owe_redact_reclaim(&tx)?;
                 audit_with_detail(
                     &tx,
                     "expire_messages",
@@ -9040,7 +9053,11 @@ const ALL_FTS_INDEXES: &[&str] = &[
 /// searchable after a purge, and the cost is dominated by the `VACUUM` that
 /// follows in every case. A `rebuild` is idempotent, so the extra work is a
 /// no-op for a scope that deleted nothing from that table.
-pub(crate) fn reclaim_freed_pages(conn: &Connection) -> StoreResult<()> {
+///
+/// Returns whether the WAL checkpoint finished. Until it does, the database
+/// file still holds the old pages, so a redaction that owes a reclaim keeps
+/// owing it (see [`crate::maintenance::redact_reclaim_pending`]).
+pub(crate) fn reclaim_freed_pages(conn: &Connection) -> StoreResult<bool> {
     let mut batch = String::new();
     for index in ALL_FTS_INDEXES {
         // Compile-time constants, never caller input; FTS5 has no
@@ -9049,8 +9066,23 @@ pub(crate) fn reclaim_freed_pages(conn: &Connection) -> StoreResult<()> {
     }
     batch.push_str("VACUUM;");
     conn.execute_batch(&batch)?;
-    truncate_wal_best_effort(conn, "vacuum");
-    Ok(())
+    let truncated = truncate_wal_best_effort(conn, "vacuum");
+    if truncated {
+        match crate::maintenance::clear_redact_reclaim(conn) {
+            // That write opened the WAL again. It holds no removed text, so
+            // the answer above stands even if a reader blocks this one.
+            Ok(true) => {
+                truncate_wal_best_effort(conn, "vacuum");
+            }
+            Ok(false) => {}
+            // The `VACUUM` has committed, so this must not fail its caller. The
+            // next redaction asks for one compaction too many instead.
+            Err(error) => {
+                tracing::warn!(%error, "could not record that removed bytes were reclaimed");
+            }
+        }
+    }
+    Ok(truncated)
 }
 
 /// The `(busy, log, checkpointed)` row `PRAGMA wal_checkpoint` returns.
@@ -9095,9 +9127,12 @@ pub(crate) fn wal_checkpoint_truncate(conn: &Connection) -> StoreResult<WalCheck
 /// already committed, so a reader that holds the checkpoint back (or a failed
 /// checkpoint) must not turn it into an error. `journal_size_limit` and the
 /// next checkpoint reclaim the space once the reader is gone.
-pub(crate) fn truncate_wal_best_effort(conn: &Connection, after: &'static str) {
+///
+/// Returns whether the checkpoint finished, for a caller that promises the
+/// old bytes are gone.
+pub(crate) fn truncate_wal_best_effort(conn: &Connection, after: &'static str) -> bool {
     match wal_checkpoint_truncate(conn) {
-        Ok(WalCheckpoint { busy: 0, .. }) => {}
+        Ok(WalCheckpoint { busy: 0, .. }) => return true,
         Ok(WalCheckpoint {
             busy,
             log,
@@ -9115,6 +9150,7 @@ pub(crate) fn truncate_wal_best_effort(conn: &Connection, after: &'static str) {
             "WAL checkpoint(TRUNCATE) failed; the -wal file keeps its size until a later checkpoint"
         ),
     }
+    false
 }
 
 /// What one [`compact`] run reclaimed.
@@ -9124,6 +9160,9 @@ pub struct CompactSummary {
     pub bytes_before: u64,
     /// Database size in bytes afterwards.
     pub bytes_after: u64,
+    /// Whether the WAL checkpoint after the `VACUUM` finished. When a reader
+    /// held it back, the database file still holds the old pages.
+    pub wal_truncated: bool,
 }
 
 impl CompactSummary {
@@ -9155,11 +9194,12 @@ impl CompactSummary {
 /// Propagates the SQL error from the rebuild or the `VACUUM`.
 pub fn compact(conn: &mut Connection) -> StoreResult<CompactSummary> {
     let bytes_before = database_bytes(conn)?;
-    reclaim_freed_pages(conn)?;
+    let wal_truncated = reclaim_freed_pages(conn)?;
     let bytes_after = database_bytes(conn)?;
     Ok(CompactSummary {
         bytes_before,
         bytes_after,
+        wal_truncated,
     })
 }
 
@@ -9473,6 +9513,7 @@ fn delete_pages_without_fts_retokenizing(
         }
     }
 
+    crate::maintenance::owe_redact_reclaim(&tx)?;
     crate::relink::settle(&tx, relink)?;
     tx.commit()?;
 
@@ -9494,6 +9535,18 @@ pub struct PurgeSessionSummary {
     pub pages_deleted: u64,
     /// `auto_improve_runs` rows removed.
     pub auto_improve_runs_deleted: u64,
+    /// `agent_messages` rows removed — those this session *sent*, in any
+    /// state.
+    pub messages_deleted: u64,
+    /// `workstream_events` rows whose text was cleared: the transcript that
+    /// managed runs imported for this session.
+    pub transcript_events_cleared: u64,
+    /// `workstream_events` rows of this session that keep their text: another
+    /// project imported them, or a run this purge may not reach.
+    pub transcript_events_skipped: u64,
+    /// The managed runs that may have written a raw segment file for this
+    /// session, for the caller to look through and unlink.
+    pub transcript_runs: Vec<(ai_memory_core::WorkstreamId, ai_memory_core::ManagedRunId)>,
     /// On-disk wiki paths whose rows are gone, for the caller to unlink. On a
     /// [`PurgeMode::Preview`] run these are the paths a confirmed purge
     /// *would* remove — nothing was actually deleted, so the caller must not
@@ -9549,7 +9602,11 @@ pub struct PurgeSessionSummary {
 /// belongs to the authoring session; accepting one does not transfer
 /// ownership, and removing it would destroy another session's record. Those
 /// rows keep their content and lose only the `accepted_by_session` pointer,
-/// via the existing `ON DELETE SET NULL`.
+/// via the existing `ON DELETE SET NULL`. Messages this session **claimed**
+/// stay for the same reason.
+///
+/// Transcript events that managed runs imported for the session keep their
+/// row and lose their text (`session_transcript::blank_events` says why).
 ///
 /// `mode = `[`PurgeMode::Preview`] runs every count above — including the two
 /// collateral ones — and returns without ever issuing a `DELETE`, the
@@ -9558,6 +9615,11 @@ pub struct PurgeSessionSummary {
 /// confirmed call itself decides what to delete — not a separately
 /// maintained estimate — but they are a snapshot, not a promise: a write
 /// between the preview and a later `--confirm` can change them.
+///
+/// # Errors
+/// [`StoreError::NotFound`] when the session is not in this scope, and
+/// [`StoreError::WorkstreamBusy`] while a managed run with an unexpired lease
+/// holds it, in both modes.
 #[allow(clippy::too_many_arguments)]
 pub fn purge_session(
     conn: &mut Connection,
@@ -9756,6 +9818,9 @@ pub(crate) fn purge_session_with_owner(
         ));
     }
 
+    let transcript =
+        crate::session_transcript::collect(&tx, workspace_id, project_id, session_id, owner)?;
+
     if mode == PurgeMode::Preview {
         // Same counts a confirmed purge would produce, read the same way it
         // decides what to delete — via `SELECT`, never a `DELETE` rolled
@@ -9773,12 +9838,21 @@ pub(crate) fn purge_session_with_owner(
             rusqlite::params![&sid[..], &wid[..], &pid[..]],
             |row| row.get(0),
         )?;
+        let messages_deleted: u64 = tx.query_row(
+            "SELECT COUNT(*) FROM agent_messages WHERE from_session_id = ?1",
+            rusqlite::params![&sid[..]],
+            |row| row.get(0),
+        )?;
         tx.rollback()?;
         return Ok(PurgeSessionSummary {
             observations_deleted,
             handoffs_deleted,
             pages_deleted: page_ids.len() as u64,
             auto_improve_runs_deleted: run_ids.len() as u64,
+            messages_deleted,
+            transcript_events_cleared: transcript.events.len() as u64,
+            transcript_events_skipped: transcript.skipped,
+            transcript_runs: transcript.runs,
             removed_paths,
             collateral_observations_deleted,
             collateral_handoffs_denulled,
@@ -9807,6 +9881,17 @@ pub(crate) fn purge_session_with_owner(
           WHERE from_session_id = ?1 AND workspace_id = ?2 AND project_id = ?3",
         rusqlite::params![&sid[..], &wid[..], &pid[..]],
     )? as u64;
+
+    // Sent only, whatever became of the message: the text is this session's.
+    // Not scoped to this project: `move-session` leaves a message filed under
+    // the project it was sent from, and a session id names one session.
+    let messages_deleted = tx.execute(
+        "DELETE FROM agent_messages WHERE from_session_id = ?1",
+        rusqlite::params![&sid[..]],
+    )? as u64;
+
+    let transcript_events_cleared =
+        crate::session_transcript::blank_events(&tx, &transcript.events)?;
 
     // Pages by id, scoped. Cascades `page_embeddings` and fires `pages_fts_ad`.
     let mut pages_deleted = 0u64;
@@ -9895,6 +9980,7 @@ pub(crate) fn purge_session_with_owner(
         rusqlite::params![&sid[..], &wid[..], &pid[..]],
     )?;
 
+    crate::maintenance::owe_redact_reclaim(&tx)?;
     audit(
         &tx,
         "purge_session",
@@ -9917,6 +10003,10 @@ pub(crate) fn purge_session_with_owner(
         handoffs_deleted,
         pages_deleted,
         auto_improve_runs_deleted,
+        messages_deleted,
+        transcript_events_cleared,
+        transcript_events_skipped: transcript.skipped,
+        transcript_runs: transcript.runs,
         removed_paths,
         collateral_observations_deleted,
         collateral_handoffs_denulled,
@@ -10411,6 +10501,7 @@ pub fn purge_project(
     // Attributed audit trail for the destructive purge. `page_id` is None
     // (the whole project is gone); the operator identity comes from the
     // authenticated request (NULL when single-user / unauthenticated).
+    crate::maintenance::owe_redact_reclaim(&tx)?;
     audit(
         &tx,
         "purge_project",
@@ -10680,6 +10771,7 @@ pub fn delete_workspace(
         return Err(StoreError::NotFound("workspace".into()));
     }
 
+    crate::maintenance::owe_redact_reclaim(&tx)?;
     // Whole-workspace tombstone (#607): a 16-byte all-zero project id marks the
     // entire workspace as purged so `reindex` cannot recreate it — or any of
     // its projects — from on-disk `_meta.md` that the post-commit directory
@@ -12337,6 +12429,42 @@ pub fn delete_stale_page_embeddings(
     }
     tx.commit()?;
     Ok(u64::try_from(removed).unwrap_or(0))
+}
+
+/// Relabel body and abstract vectors stored under any of `from_models` to
+/// `to_model`, for one provider and dimension, in one transaction. Return the
+/// rows relabeled.
+///
+/// Only the `model` label changes, never the vector or its `created_at`: the
+/// caller passes names its provider documents as the same embedding space, so
+/// the stored bytes are already what `to_model` would return. Both tables are
+/// keyed by `page_id`, so a page already re-embedded under `to_model` has no
+/// second row to collide with, and a partly re-embedded store converges.
+///
+/// # Errors
+/// Propagates SQL errors.
+pub fn relabel_embedding_model(
+    conn: &mut Connection,
+    provider: &str,
+    from_models: &[String],
+    to_model: &str,
+    dim: u32,
+) -> StoreResult<u64> {
+    let tx = conn.transaction()?;
+    let mut relabeled = 0usize;
+    for table in ["page_embeddings", "page_abstract_embeddings"] {
+        let sql = format!(
+            "UPDATE {table} SET model = ?1 \
+             WHERE provider = ?2 AND model = ?3 AND dim = CAST(?4 AS INTEGER)"
+        );
+        let mut stmt = tx.prepare(&sql)?;
+        for from_model in from_models {
+            let rows = stmt.execute(params![to_model, provider, from_model, dim])?;
+            relabeled = relabeled.saturating_add(rows);
+        }
+    }
+    tx.commit()?;
+    Ok(u64::try_from(relabeled).unwrap_or(0))
 }
 
 #[cfg(test)]
@@ -14290,6 +14418,7 @@ pub(crate) mod tests {
         let grew = CompactSummary {
             bytes_before: 1_000,
             bytes_after: 1_200,
+            wal_truncated: true,
         };
         assert_eq!(grew.bytes_reclaimed(), 0);
     }
@@ -17147,6 +17276,7 @@ pub(crate) mod tests {
              DELETE FROM junk;",
         )
         .unwrap();
+        crate::maintenance::owe_redact_reclaim(&conn).unwrap();
         let wal = tmp.path().join("test.sqlite-wal");
 
         // A read transaction pins a snapshot older than the VACUUM's frames.
@@ -17157,9 +17287,14 @@ pub(crate) mod tests {
 
         let mut summary = None;
         let logs = capture_warnings(|| summary = Some(compact(&mut conn)));
-        summary
+        let summary = summary
             .unwrap()
             .expect("a blocked checkpoint must not fail the VACUUM that preceded it");
+        assert!(!summary.wal_truncated);
+        assert!(
+            crate::maintenance::redact_reclaim_pending(&conn).unwrap(),
+            "the file still holds the old pages, so the reclaim is still owed"
+        );
         // The subscriber colours field names; drop the escape sequences so
         // the `busy=1` below reads as plain text.
         let mut plain = String::new();
@@ -17188,6 +17323,10 @@ pub(crate) mod tests {
         let triple = wal_checkpoint_truncate(&conn).unwrap();
         assert_eq!(triple.busy, 0);
         assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+
+        // Control: an unblocked compaction settles what the redaction owes.
+        assert!(compact(&mut conn).unwrap().wal_truncated);
+        assert!(!crate::maintenance::redact_reclaim_pending(&conn).unwrap());
     }
 
     /// Control for the warning above: an unblocked checkpoint is silent, so a

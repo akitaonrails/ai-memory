@@ -117,6 +117,7 @@ pub mod types;
 mod api_key_file;
 mod auth_file;
 mod codex_responses;
+mod gemini_decisions_key_fallback;
 mod quota;
 mod redirect;
 mod response;
@@ -158,6 +159,7 @@ pub use fallback::{CIRCUIT_COOLDOWN, Candidate, DEFAULT_QUOTA_COOLDOWN, Fallback
 pub use gemini::{GeminiProvider, vertex_base_url};
 pub use gemini_decisions::{
     DEFAULT_MODEL as GEMINI_DECISIONS_DEFAULT_MODEL, GeminiDecisionsReranker,
+    MAX_MODEL_BYTES as GEMINI_DECISIONS_MAX_MODEL_BYTES,
 };
 pub use google::{DEFAULT_MODEL as GOOGLE_DEFAULT_EMBED_MODEL, GoogleEmbedder};
 pub use health::{

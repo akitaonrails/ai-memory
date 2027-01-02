@@ -183,6 +183,18 @@ def test_briefing_reads_the_folder_project_when_the_server_ignores_the_remote(
         provider.shutdown()
 
 
+def test_briefing_reads_a_project_named_with_a_vowel_sign(server, client, tmp_path, monkeypatch):
+    # #3340: the server keeps U+093E in the name; the plugin must read it there.
+    repo = checkout(tmp_path / "notes", "git@lab.test:org/\u092d\u093e\u0930\u0924.git")
+    provider, _ = start_session(server, monkeypatch, repo)
+    try:
+        eventually(lambda: names(client), lambda found: "org-\u092d\u093e\u0930\u0924" in found)
+        assert provider._client.project == "org-\u092d\u093e\u0930\u0924"
+        eventually(provider._client.briefing, lambda b: b.get("counts", {}).get("sessions") == 1)
+    finally:
+        provider.shutdown()
+
+
 def test_the_server_renames_an_old_folder_project_in_place(server, client, tmp_path, monkeypatch):
     repo = checkout(tmp_path / "inplace", "git@github.com:acme/inplace.git")
     old_build_session(server, repo, "inplace")
@@ -196,22 +208,50 @@ def test_the_server_renames_an_old_folder_project_in_place(server, client, tmp_p
     )
     assert counts["observations"] >= 3
     provider.shutdown()
+    assert notices == []
 
 
-@pytest.mark.parametrize("workspace", ["default", "team", "occupied"])
-def test_the_printed_commands_repair_a_split(server, client, tmp_path, monkeypatch, workspace):
+@pytest.mark.parametrize(
+    ("workspace", "project", "steps"),
+    [
+        ("default", "shared", 1),
+        ("team", "split-team", 3),
+        ("occupied", "shared", 3),
+        ("alias", "shared", 3),
+        ("moved", "-shared project", 2),
+    ],
+)
+def test_the_printed_commands_repair_a_split(
+    server, client, tmp_path, monkeypatch, workspace, project, steps
+):
     name = f"split-{workspace}"
     repo = checkout(tmp_path / name, f"https://github.com/acme/{name}")
     old_build_session(server, repo, name)
-    if workspace == "occupied":
+    if workspace in ("occupied", "alias"):
+        # A different repository can own the old name as a Git alias even
+        # though /projects lists only the path-based name.
+        stored = name
+        params = {"workspace": workspace, "project": name}
+        if workspace == "alias":
+            stored = f"other-{name}"
+            params = {
+                "workspace": workspace,
+                "identity": f"github.com/other/{name}",
+                "identity_src": "git_remote",
+                "identity_style": "path",
+            }
         with AiMemoryClient(
-            server, token="integration-token", workspace=workspace, project=name
+            server, token="integration-token", capture_params=params
         ) as other:
-            assert other.capture("session-start", session_id="unrelated", body={"cwd": "/other"})
-            eventually(lambda: names(client, workspace), lambda found: name in found)
-            unrelated_id = names(client, workspace)[name]
+            assert other.capture(
+                "session-start", session_id=f"unrelated-{workspace}", body={"cwd": "/other"}
+            )
+            listed = eventually(lambda: names(client, workspace), lambda found: stored in found)
+            if workspace == "alias":
+                assert name not in listed
+            unrelated_id = listed[stored]
+            assert client.has_hermes_sessions(workspace, name, "/other")
     # The marker names another project, so the server cannot claim the old one.
-    project = name if workspace == "team" else "shared"
     (repo / ".ai-memory.toml").write_text(f'workspace = "{workspace}"\nproject = "{project}"\n')
     provider, notices = start_session(server, monkeypatch, repo)
     assert len(notices) == 1
@@ -227,9 +267,9 @@ def test_the_printed_commands_repair_a_split(server, client, tmp_path, monkeypat
         if "active session's project" in done.stderr:
             done = subprocess.run([BIN, *args, "--force"], env=env, capture_output=True, text=True)
         assert done.returncode == 0, f"{command}: {done.stderr}"
-    assert len(commands) == (1 if workspace == "default" else 3)
-    if workspace == "occupied":
-        assert names(client, workspace)[name] == unrelated_id
+    assert len(commands) == steps
+    if workspace in ("occupied", "alias"):
+        assert names(client, workspace)[stored] == unrelated_id
         assert client.has_hermes_sessions(workspace, name, "/other")
     assert not [found for found in names(client) if found.startswith(name)]
     counts = provider._client.briefing()["counts"]
@@ -280,7 +320,15 @@ def native_scope(directory, home):
     ],
 )
 @pytest.mark.parametrize(
-    "remote", [None, "git@github.com:Acme/API.git", "/srv/git/api.git", "gh:acme/api"]
+    "remote",
+    [
+        None,
+        "git@github.com:Acme/API.git",
+        "/srv/git/api.git",
+        "gh:acme/api",
+        # A vowel sign Rust keeps and str.isalnum drops (#3340).
+        "git@lab.test:org/\u092d\u093e\u0930\u0924.git",
+    ],
 )
 def test_the_plugin_routes_like_the_native_hook(isolated_environment, marker, remote):
     home = isolated_environment

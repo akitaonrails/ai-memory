@@ -83,4 +83,4 @@ common-error-admin = 需要管理员权限
 common-error-password-length = 至少使用 12 个字符。
 common-error-scope-pair = 工作区和项目必须同时提供
 common-error-session-required = 必须提供会话 ID
-common-error-files-remain = 数据库中的数据已删除，但部分 wiki 文件未能移除。请让管理员检查服务器日志。
+common-error-files-remain = 数据库中的数据已删除，但部分文件未能移除。请让管理员检查服务器日志。

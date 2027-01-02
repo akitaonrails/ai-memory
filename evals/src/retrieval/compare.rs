@@ -260,16 +260,21 @@ fn compare(
     let fts_cutoffs = fts
         .map(|report| measured_cutoffs(report, "FTS"))
         .transpose()?;
-    let by_id = |report: &SavedReport| -> BTreeMap<String, usize> {
-        report
-            .per_question
-            .iter()
-            .enumerate()
-            .map(|(index, question)| (question.question_id.clone(), index))
-            .collect()
+    let by_id = |report: &SavedReport, side: &str| -> Result<BTreeMap<String, usize>> {
+        let mut ids = BTreeMap::new();
+        for (index, question) in report.per_question.iter().enumerate() {
+            if ids.insert(question.question_id.clone(), index).is_some() {
+                bail!(
+                    "{side} contains duplicate question ID {}",
+                    question.question_id
+                );
+            }
+        }
+        Ok(ids)
     };
-    let (base_ids, cand_ids) = (by_id(baseline), by_id(candidate));
-    let fts_ids = fts.map(by_id);
+    let base_ids = by_id(baseline, "baseline")?;
+    let cand_ids = by_id(candidate, "candidate")?;
+    let fts_ids = fts.map(|report| by_id(report, "FTS")).transpose()?;
     let mut ks: Vec<usize> = baseline_cutoffs
         .iter()
         .chain(&candidate_cutoffs)
@@ -475,6 +480,10 @@ fn to_markdown(c: &Comparison) -> String {
         if !ids.is_empty() {
             md.push_str(&format!("; {} only in the {side}", ids.len()));
         }
+    }
+    if c.paired == 0 {
+        md.push_str("\n\nNo shared question IDs. Scores and ranking changes are unavailable.\n");
+        return md;
     }
     if c.has_recall_all {
         md.push_str(
@@ -735,6 +744,25 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_ids_are_refused_in_each_report_before_pairing() {
+        let q = question("shared", "user", Some(1));
+        let missed = question("shared", "user", None);
+        for (index, side) in ["baseline", "candidate", "FTS"].iter().enumerate() {
+            let mut runs = [vec![q.clone()], vec![q.clone()], vec![q.clone()]];
+            runs[index].push(missed.clone());
+            let [baseline, candidate, fts] = runs;
+            let error = compare_files(baseline, candidate, Some(fts))
+                .expect_err("each question ID must identify one row per report");
+            let message = error.to_string();
+            assert!(message.contains(side), "{message}");
+            assert!(
+                message.contains("duplicate question ID shared"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
     fn incompatible_cutoffs_do_not_become_zero_measurements() {
         let q = question("q", "user", Some(1));
         let error = compare_files(
@@ -907,6 +935,25 @@ mod tests {
             assert_eq!(comparison.paired, 1);
             assert!(comparison.moved.is_empty());
         }
+    }
+
+    #[test]
+    fn unpaired_reports_do_not_print_zero_scores() {
+        let left = report("left", vec![question("q1", "user", Some(1))]);
+        let right = report("right", vec![question("q2", "user", Some(1))]);
+        let empty = report("empty", vec![]);
+        for (base, candidate) in [(&left, &right), (&left, &empty), (&empty, &empty)] {
+            let md = to_markdown(&compare(base, candidate, None).unwrap());
+            assert!(md.contains("0 questions in both runs"), "{md}");
+            assert!(md.contains("No shared question IDs"), "{md}");
+            assert!(
+                !md.contains("0.000") && !md.contains("## Questions"),
+                "{md}"
+            );
+        }
+        let missed = report("missed", vec![question("q1", "user", None)]);
+        let md = to_markdown(&compare(&missed, &missed, None).unwrap());
+        assert!(md.contains("| hit@1 | 0.000 | 0.000 |"), "{md}");
     }
 
     #[test]
