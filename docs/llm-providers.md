@@ -727,28 +727,26 @@ The adapter uses the same request bounds, 1 MiB response cap, `rerank_timeout_se
 
 `reranker = "local"` (alias `"hs-rerank-1"`, or `AI_MEMORY_RERANKER=local`) runs the MIT-licensed `hindsight-ai/hs-rerank-1` 114M multilingual ModernBERT cross-encoder (98M embedding table plus 15M 8-layer transformer across `en`, `es`, `fr`, `de`, `pt`, `ja`, `ko`, and `zh`, pinned to revision `6bc7caf42bfcd5873ed76309cd0785cb1f550f51`) in process on CPU via safe Candle. It needs no API key, generative provider, or data egress. When enabled, `ai-memory serve` fetches the ~250 MB bundle (`model.safetensors`, `tokenizer.json`, `config.json`) once into `<data_dir>/models/hs-rerank-1/` and verifies all three SHA-256 digests in memory before constructing the model; offline hosts can place the three pinned files there directly, while default `reranker = unset` downloads nothing. Each `(query, title + snippet)` pair uses the same byte budgets as `llm` (`1,000` / `200` / `600` bytes, capped at `1,024` tokens) and produces a calibrated `[0, 1]` sigmoid relevance score compatible with `min_relevance`, matching the upstream `CrossEncoder` reference to four decimal places (`0.9647` vs `0.0003`) at `123 ms` median for 10 candidates and `208 ms` median for 20 candidates on an AMD Ryzen 9 7950X3D CPU. Calls record in the `rerank` workload row and `recent_runs` ring even when no generative provider is configured.
 
-**Measuring CPU contention.** The local reranker can score up to four
-candidates in parallel, and Candle can also split each matrix multiplication
-across CPU threads. On a many-core host the extra scheduling can slow down
-short queries. Try starting the server with `RAYON_NUM_THREADS=4` in its
-environment and compare it with the variable unset. Restart between runs,
-warm up the model, then replay the same `memory_query` requests with the same
-concurrency, `limit` and `rerank_overfetch`. Check the `rerank` row in
-`ai-memory status --json` for latency and successful calls. Check for timeouts
-before comparing runs, since a timed-out query keeps the original ranking.
+**Measuring CPU contention.** Since 3.8.6, concurrent searches share the
+local reranker's dedicated Rayon pool of at most four threads. If you set
+`RAYON_NUM_THREADS=4` only to limit reranking on an older release, you can drop
+that workaround. The variable still affects the global Rayon pool but
+does not resize the reranker's pool.
 
-Four is a starting point. This process-wide setting also affects other Rayon
-work in the server. It leaves the candidate count unchanged and does not cap
-total CPU use. Check the rest of your workload before keeping it.
+Warm up the model and replay the same `memory_query` requests first one at
+a time, then at your usual concurrency. Keep `limit` and `rerank_overfetch`
+fixed. Capture the `rerank` row in `ai-memory status --json` before and after
+each run and compare the [workload counters](#workload-telemetry). Check for
+timeouts before comparing latency, since a timed-out query keeps the
+original ranking.
 
 To isolate model latency from search, run the following test from a source
-checkout with and without the environment variable. It downloads the pinned
-bundle on first use, checks the reference scores and prints timings for 10
-and 20 candidates. To reuse the server's cache, set
-`AI_MEMORY_TEST_RERANK_MODELS_DIR` to `<data_dir>/models`.
+checkout. It downloads the pinned bundle on first use, checks the reference
+scores and prints timings for 10 and 20 candidates. To reuse the server's
+cache, set `AI_MEMORY_TEST_RERANK_MODELS_DIR` to `<data_dir>/models`.
 
 ```sh
-RAYON_NUM_THREADS=4 cargo test --release -p ai-memory-llm --lib \
+cargo test --release -p ai-memory-llm --lib \
   real_hs_rerank_1_matches_reference_scores_and_measures_cpu_latency \
   -- --ignored --nocapture
 ```
