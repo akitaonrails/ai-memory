@@ -122,6 +122,7 @@ cli-help-root-message-list-about = { "Listar mensagens pendentes na caixa deste 
 cli-help-root-message-list-workspace-help = { "Espaço de trabalho a examinar (padrão: escopo resolvido)" }
 cli-help-root-message-list-project-help = { "Projeto a examinar (padrão: escopo resolvido)" }
 cli-help-root-message-list-outbox-help = { "Listar mensagens enviadas ainda canceláveis em vez da caixa de entrada" }
+cli-help-root-message-list-omit-body-help = { "Omite o corpo e a evidência das mensagens; informa só o tamanho deles" }
 cli-help-root-message-list-limit-help = { "Número máximo de mensagens a listar" }
 cli-help-root-message-list-claimable-only-help = { "Lista só as mensagens da caixa de entrada que este harness e esta sessão podem retirar" }
 cli-help-root-message-list-agent-help = { "Com `--claimable-only`: o harness receptor (por exemplo codex)" }

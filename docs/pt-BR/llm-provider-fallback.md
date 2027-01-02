@@ -438,6 +438,46 @@ definido, porque o padrão local sem chave rodaria e ignoraria as chaves. A list
 fallback. O log do servidor identifica uma chave só pela posição, nunca pelo
 valor.
 
+## Fallback de chave de API do Gemini Decisions
+
+Issue: #3559
+
+`reranker = "gemini-decisions"` envia cada busca com uma chave de API.
+`gemini_decisions_fallback_api_key_envs` lista variáveis de ambiente com
+chaves de fallback para ele, como `embedding_fallback_api_key_envs` faz para o
+embedder:
+
+```toml
+reranker = "gemini-decisions"
+gemini_decisions_fallback_api_key_envs = ["GEMINI_API_KEY_B", "GEMINI_API_KEY_C"]
+```
+
+Toda busca começa pela chave primária: `GEMINI_API_KEY` (ou `GOOGLE_API_KEY`)
+no caminho direto, ou a credencial que `rerank_endpoint.api_key_env` nomeia em
+um gateway `[rerank_endpoint]`. As chaves da lista vêm depois, na ordem,
+enviadas no mesmo cabeçalho para o mesmo destino. As regras são as do
+[fallback de chave de API dos embeddings](#fallback-de-chave-de-api-dos-embeddings),
+pelo mesmo código: a falha que levaria uma chamada de embedding à próxima chave
+leva a busca à próxima chave, e qualquer outra falha, como uma requisição
+malformada, uma chave recusada, uma indisponibilidade ou um timeout, encerra a
+busca na hora e mantém a ordem da fusão.
+
+As chaves que uma busca tenta dividem o slot de LLM de primeiro plano, o corpo
+da requisição, um único registro na carga `rerank` e o prazo de
+`rerank_timeout_secs` dessa busca: uma chave posterior recebe só o tempo que as
+anteriores deixaram. Qualquer que seja a chave, a requisição nunca segue
+redirecionamento e nenhum corpo de erro do provedor sai do adaptador. Uma
+origem de teste em loopback no caminho direto não recebe chave nenhuma, nem as
+da lista.
+
+Cada nome é lido uma vez do retrato do ambiente que `Config::load` tira. Uma
+variável ausente ou vazia interrompe o `ai-memory serve` ao montar o reranker,
+nomeando a variável. Uma lista não vazia é recusada com um gateway de loopback
+sem `api_key_env`, que não recebe credencial, e ignorada com um aviso na
+inicialização por qualquer outro reranker. A lista fica no `config.toml`, como
+as outras listas de fallback. O log do servidor identifica uma chave só pela
+posição, nunca pelo valor.
+
 ## Relatório de integridade
 
 `ProviderHealth` preserva o papel global de LLM e sua lista de candidatos.

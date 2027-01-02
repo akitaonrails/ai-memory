@@ -1163,8 +1163,11 @@ impl GitAdapter {
             .ok_or_else(|| WikiError::Io(std::io::Error::other("file has no parent")))?;
         let source = std::fs::File::open(&path)?; // lgtm [rust/path-injection]
         let mut reader = std::io::BufReader::new(source);
+        // The reserved prefix `is_in_flight_write` skips: a process killed
+        // before the rename leaves this copy behind, and the next walk must
+        // not commit it.
         let mut tmp = tempfile::Builder::new()
-            .prefix(".ai-memory-tmp-")
+            .prefix(".ai-memory-tmp.")
             .tempfile_in(parent)?;
         let mut changed = 0_u64;
         let mut line = Vec::new();
@@ -1255,7 +1258,9 @@ impl GitAdapter {
             return Ok(scan);
         }
         let prefix_text = slash_path(prefix);
-        let mut seen = std::collections::HashSet::new();
+        // Whether each version read so far matched. Git gives equal contents one
+        // id, so a renamed or copied file meets its blob again at another path.
+        let mut seen = std::collections::HashMap::<git2::Oid, bool>::new();
         let mut seen_dirs = std::collections::HashSet::new();
         let mut seen_paths = std::collections::HashSet::new();
         let mut paths = BTreeSet::new();
@@ -1322,20 +1327,25 @@ impl GitAdapter {
                     }
                     seen_paths.insert(path.clone());
                 }
-                if !seen.insert(entry.id()) {
-                    return git2::TreeWalkResult::Ok;
-                }
-                let blob = match repo.find_blob(entry.id()) {
-                    Ok(blob) => blob,
-                    Err(error) => {
-                        failed = Some(error);
-                        return git2::TreeWalkResult::Abort;
+                let matched = match seen.get(&entry.id()) {
+                    Some(&matched) => matched,
+                    None => {
+                        let blob = match repo.find_blob(entry.id()) {
+                            Ok(blob) => blob,
+                            Err(error) => {
+                                failed = Some(error);
+                                return git2::TreeWalkResult::Abort;
+                            }
+                        };
+                        scan.blobs += 1;
+                        // Lossy: a version with a stray invalid byte must not
+                        // hide the credential beside it.
+                        let matched = matches(&String::from_utf8_lossy(blob.content()));
+                        seen.insert(entry.id(), matched);
+                        matched
                     }
                 };
-                scan.blobs += 1;
-                // Lossy: a version with a stray invalid byte must not hide
-                // the credential beside it.
-                if matches(&String::from_utf8_lossy(blob.content())) {
+                if matched {
                     paths.insert(path);
                 }
                 git2::TreeWalkResult::Ok
@@ -2834,6 +2844,43 @@ mod tests {
         for rel in parked {
             assert_eq!(head_blob(&adapter, rel), None, "{rel} was committed");
         }
+    }
+
+    /// A process killed during a ledger rewrite leaves the staging copy on
+    /// disk. The name is taken from a real rewrite, so this fails when the
+    /// rewrite stops using a prefix the walk skips (#3527).
+    #[test]
+    fn a_staging_copy_left_by_a_ledger_rewrite_is_never_staged() {
+        let (_tmp, root, adapter) = committed(&[("ws/proj/a.md", "a")]);
+        write(&root, "ws/proj/log-2026-09.md", LEDGER_BODY);
+        let ledger = root.join("ws/proj/log-2026-09.md");
+        let staging_names = || -> Vec<String> {
+            std::fs::read_dir(root.join("ws/proj"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .filter(|name| !name.ends_with(".md"))
+                .collect()
+        };
+        let mut during = Vec::new();
+        let rewrite = |line: &str| {
+            during = staging_names();
+            Some(format!("{line}, rewritten"))
+        };
+        let changed = adapter
+            .rewrite_lines_checked(&ledger, |_| true, rewrite)
+            .unwrap();
+        assert_eq!(changed, Some(1));
+        assert_eq!(during.len(), 1, "one staging copy: {during:?}");
+        assert!(staging_names().is_empty(), "the rename consumed it");
+
+        let left = format!("ws/proj/{}", during[0]);
+        write(&root, &left, "a ledger half rewritten");
+        write(&root, "ws/proj/c.md", "c");
+        adapter.age_last_walk();
+        adapter.commit_all("walk after a killed rewrite").unwrap();
+
+        assert_eq!(head_blob(&adapter, "ws/proj/c.md").as_deref(), Some("c"));
+        assert_eq!(head_blob(&adapter, &left), None, "{left} was committed");
     }
 
     #[test]

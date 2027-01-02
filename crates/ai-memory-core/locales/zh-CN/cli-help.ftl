@@ -122,6 +122,7 @@ cli-help-root-message-list-about = { "列出此项目信箱中待领取的消息
 cli-help-root-message-list-workspace-help = { "要查看的工作区（默认为解析出的范围）" }
 cli-help-root-message-list-project-help = { "要查看的项目（默认为解析出的范围）" }
 cli-help-root-message-list-outbox-help = { "列出已发送且仍可取消的消息，而不是收件箱" }
+cli-help-root-message-list-omit-body-help = { "省略消息正文和证据，只报告其长度" }
 cli-help-root-message-list-limit-help = { "最多列出的消息数量" }
 cli-help-root-message-list-claimable-only-help = { "仅列出此 harness 和会话可以领取的收件箱消息" }
 cli-help-root-message-list-agent-help = { "与 `--claimable-only` 一起使用：接收消息的 harness（例如 codex）" }

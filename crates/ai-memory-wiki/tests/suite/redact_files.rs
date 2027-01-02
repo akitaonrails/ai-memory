@@ -274,6 +274,36 @@ async fn the_history_scan_finds_a_value_in_the_old_name_of_a_renamed_directory()
     );
 }
 
+/// Git stores equal contents once, so a page renamed without a change and a
+/// copy in another project share one version. Every path that held it is
+/// listed, and the version is still read only once.
+#[tokio::test]
+async fn the_history_scan_lists_every_path_that_held_the_same_version() {
+    let fx = fixture().await;
+    let body = format!("uses {CANARY}\n");
+    let old = put(&fx, fx.proj, "old.md", &body);
+    fx.before.commit_all_async("first").await.unwrap();
+    std::fs::rename(&old, old.with_file_name("new.md")).unwrap();
+    put(&fx, fx.other, "copy.md", &body);
+    // Control: equal contents that do not match stay out of the list.
+    put(&fx, fx.other, "clean.md", "clean\n");
+    put(&fx, fx.other, "clean-copy.md", "clean\n");
+    fx.before.commit_all_async("second").await.unwrap();
+
+    let in_project = |project: ProjectId, name: &str| format!("{}/{project}/{name}", fx.ws);
+    let scan = |scope| fx.after.scan_history_for_redaction(scope, 1_000);
+    let own = scan(Some((fx.ws, fx.proj))).await.unwrap();
+    let renamed = ["new.md", "old.md"].map(|name| in_project(fx.proj, name));
+    assert_eq!(own.paths, renamed);
+    assert_eq!(own.blobs, 1, "{own:?}");
+
+    let everything = scan(None).await.unwrap();
+    let mut expected = own.paths;
+    expected.push(in_project(fx.other, "copy.md"));
+    expected.sort();
+    assert_eq!(everything.paths, expected);
+}
+
 /// Git also keeps names: the path of a page, and the checkpoint message that
 /// repeats it, outlive the page itself. A scoped scan reports neither for
 /// another project.

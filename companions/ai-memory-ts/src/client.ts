@@ -23,6 +23,7 @@ import {
   handoffMetadata,
   list,
   message,
+  messageSummary,
   nullableStr,
   num,
   observationHit,
@@ -65,6 +66,7 @@ import type {
   ListHandoffsArgs,
   ListHandoffsResult,
   ListMessagesArgs,
+  ListMessageSummariesResult,
   ListMessagesResult,
   MessageReceipt,
   MessageReceiptArgs,
@@ -900,7 +902,32 @@ export class MessagesNamespace {
 
   /** List pending messages in the inbox (default) or outbox. Calls `memory_message_list`. */
   async list(args?: ListMessagesArgs, options?: CallOptions): Promise<ListMessagesResult> {
-    const where = "messages.list";
+    const o = await this.#list(args, options, "messages.list", true);
+    return { messages: requiredList(o, "messages", "memory_message_list", message), raw: o };
+  }
+
+  /**
+   * List the same messages as {@link MessagesNamespace.list} without their
+   * bodies and evidence, with their lengths instead, so polling an inbox does
+   * not pull every body. Calls `memory_message_list` with `include_body=false`.
+   */
+  async listSummaries(
+    args?: ListMessagesArgs,
+    options?: CallOptions,
+  ): Promise<ListMessageSummariesResult> {
+    const o = await this.#list(args, options, "messages.listSummaries", false);
+    return {
+      messages: requiredList(o, "messages", "memory_message_list", messageSummary),
+      raw: o,
+    };
+  }
+
+  async #list(
+    args: ListMessagesArgs | undefined,
+    options: CallOptions | undefined,
+    where: string,
+    includeBody: boolean,
+  ): Promise<Raw> {
     const a = argsObject(args, where);
     const scope = this.#core.scope(a.scope, where);
     if (a.box !== undefined && a.box !== "inbox" && a.box !== "outbox") {
@@ -930,12 +957,12 @@ export class MessagesNamespace {
         agent: a.agent,
         session_id: a.sessionId,
         environment: a.environment,
+        include_body: includeBody ? undefined : false,
       }),
       false,
       options,
     );
-    const o = record(decoded, "memory_message_list");
-    return { messages: requiredList(o, "messages", "memory_message_list", message), raw: o };
+    return record(decoded, "memory_message_list");
   }
 
   /**

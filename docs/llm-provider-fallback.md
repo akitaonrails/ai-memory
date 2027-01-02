@@ -435,6 +435,44 @@ which use no API key, and also when `embedding_provider` is unset, because the
 keyless local default would otherwise run and ignore the keys. The list lives
 in `config.toml`, like the other fallback lists. The server log names a key only by its position, never by its value.
 
+## Gemini Decisions API key fallback
+
+Issue: #3559
+
+`reranker = "gemini-decisions"` sends each search with one API key.
+`gemini_decisions_fallback_api_key_envs` lists environment variables that hold
+fallback keys for it, the way `embedding_fallback_api_key_envs` does for the
+embedder:
+
+```toml
+reranker = "gemini-decisions"
+gemini_decisions_fallback_api_key_envs = ["GEMINI_API_KEY_B", "GEMINI_API_KEY_C"]
+```
+
+Every search starts with the primary key: `GEMINI_API_KEY` (or
+`GOOGLE_API_KEY`) on the direct path, or the credential
+`rerank_endpoint.api_key_env` names on a `[rerank_endpoint]` gateway. The
+listed keys follow in order, sent in the same header to the same destination.
+The rules are those of the [embedding API key fallback](#embedding-api-key-fallback),
+through the same code: a failure that would move an embedding call to its next
+key moves the search to the next key, and any other failure, such as a bad
+request, a rejected key, an outage or a timeout, ends the search at once and
+keeps the fused order.
+
+The keys one search tries share its foreground LLM slot, its request body, one
+`rerank` workload record and the `rerank_timeout_secs` budget: a later key gets
+only the time the earlier ones left. Whichever key sends it, the request never
+follows a redirect and no upstream error body leaves the adapter. A loopback
+test origin on the direct path gets no key, the listed ones included.
+
+Each name is read once from the environment snapshot `Config::load` takes. A
+missing or empty variable stops `ai-memory serve` when it builds the reranker,
+naming the variable. A non-empty list is refused with a loopback gateway that
+has no `api_key_env`, since that gateway gets no credential, and ignored with a
+startup warning under any other reranker. The list lives in `config.toml`, like
+the other fallback lists. The server log names a key only by its position,
+never by its value.
+
 ## Health reporting
 
 `ProviderHealth` preserves the global LLM role and its candidate list.

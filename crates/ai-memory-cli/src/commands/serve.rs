@@ -4562,6 +4562,13 @@ fn configure_consolidator(
             );
         }
     }
+    if !config.gemini_decisions_fallback_api_key_envs.is_empty()
+        && reranker_backend != Some(RerankerBackend::GeminiDecisions)
+    {
+        tracing::warn!(
+            "gemini_decisions_fallback_api_key_envs is set but reranker is not `gemini-decisions`; it is ignored"
+        );
+    }
     // Only these two backends read past the 600-byte snippet budget. Every
     // other one would truncate a body prefix back to 600 bytes, so it would
     // judge the page's opening instead of the FTS window around the match.
@@ -4665,6 +4672,10 @@ fn configure_consolidator(
                      url (or http to a loopback IP) and, for a non-loopback url, \
                      rerank_endpoint.api_key_env",
                 )?
+                .with_fallback_api_keys(
+                    config.gemini_decisions_fallback_api_keys()?,
+                    Duration::from_secs(config.llm_quota_cooldown_secs),
+                )?
                 .with_timeout_secs(config.rerank_timeout_secs)
                 .with_health(provider_health.clone())
                 .with_scheduler(llm_scheduler.clone());
@@ -4690,6 +4701,10 @@ fn configure_consolidator(
                         .gemini_decisions_model
                         .as_deref()
                         .unwrap_or(ai_memory_llm::GEMINI_DECISIONS_DEFAULT_MODEL),
+                )?
+                .with_fallback_api_keys(
+                    config.gemini_decisions_fallback_api_keys()?,
+                    Duration::from_secs(config.llm_quota_cooldown_secs),
                 )?
                 .with_timeout_secs(config.rerank_timeout_secs)
                 .with_health(provider_health.clone())

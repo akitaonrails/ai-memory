@@ -804,6 +804,20 @@ pub struct Config {
     /// reranker. Validated at load. Set with
     /// `AI_MEMORY_GEMINI_DECISIONS_MODEL`.
     pub gemini_decisions_model: Option<String>,
+    /// `gemini_decisions_fallback_api_key_envs`: names of environment
+    /// variables holding fallback API keys for `reranker =
+    /// "gemini-decisions"`, tried in order after its primary key
+    /// (`GEMINI_API_KEY` / `GOOGLE_API_KEY`, or `rerank_endpoint.api_key_env`
+    /// on a gateway) on the failures that move
+    /// `embedding_fallback_api_key_envs` to its next key. A rejected
+    /// credential (`401`) or any other failure never moves on. Each name is
+    /// read once from the environment snapshot `Config::load` takes; a
+    /// missing or empty one stops `serve`, and so does a non-empty list with
+    /// a keyless loopback gateway. Other rerankers ignore it with a startup
+    /// warning. Empty (the default) keeps one key. TOML only, no
+    /// `AI_MEMORY_*` equivalent. See
+    /// `docs/llm-provider-fallback.md#gemini-decisions-api-key-fallback`.
+    pub gemini_decisions_fallback_api_key_envs: Vec<String>,
     /// Opt-in post-RRF reranker for `memory_query`.
     /// `llm` uses the configured generative provider; `decisions-choice` uses
     /// OpenAI Decisions with OPENAI_API_KEY and an explicit llm_model, or the
@@ -2114,6 +2128,7 @@ impl Default for Config {
             rerank_endpoint: RerankEndpointSettings::default(),
             rerank_llm_format: ai_memory_llm::LlmRerankFormat::default(),
             gemini_decisions_model: None,
+            gemini_decisions_fallback_api_key_envs: Vec::new(),
             runtime_env: RuntimeEnv::default(),
         }
     }
@@ -4742,14 +4757,30 @@ impl Config {
         }
         self.embedding_fallback_api_key_envs
             .iter()
-            .map(|name| self.resolve_embedding_fallback_key(name))
+            .map(|name| self.resolve_fallback_api_key("embedding_fallback_api_key_envs", name))
+            .collect()
+    }
+
+    /// The fallback API keys `gemini_decisions_fallback_api_key_envs` names,
+    /// in order, for `GeminiDecisionsReranker::with_fallback_api_keys`. Empty
+    /// when the list is.
+    ///
+    /// # Errors
+    /// Names a listed variable that is missing or empty.
+    pub fn gemini_decisions_fallback_api_keys(&self) -> LlmResult<Vec<SecretString>> {
+        self.gemini_decisions_fallback_api_key_envs
+            .iter()
+            .map(|name| {
+                self.resolve_fallback_api_key("gemini_decisions_fallback_api_key_envs", name)
+            })
             .collect()
     }
 
     /// Read once from the environment snapshot taken by `Config::load`, like
     /// `[[llm_fallbacks]].api_key_env`; a listed name that resolves to
-    /// nothing fails startup instead of silently shortening the chain.
-    fn resolve_embedding_fallback_key(&self, name: &str) -> LlmResult<SecretString> {
+    /// nothing fails startup instead of silently shortening the chain. The
+    /// error names `setting`, the list that holds `name`.
+    fn resolve_fallback_api_key(&self, setting: &str, name: &str) -> LlmResult<SecretString> {
         let value = self
             .runtime_env
             .var_os(name)
@@ -4758,8 +4789,7 @@ impl Config {
             .map(|value| SecretString::from(value.to_string()))
             .ok_or_else(|| {
                 LlmError::NotConfigured(format!(
-                    "embedding_fallback_api_key_envs names {name}, but that environment \
-                     variable is missing or empty"
+                    "{setting} names {name}, but that environment variable is missing or empty"
                 ))
             })
     }
@@ -10355,6 +10385,91 @@ input_token_safety_margin = {margin}
             let err = cfg.embedding_fallback_api_keys(provider).unwrap_err();
             assert!(err.to_string().contains(provider.name()), "{err}");
         }
+    }
+
+    #[test]
+    fn gemini_decisions_fallback_api_key_envs_parse_from_toml_and_resolve_in_order() {
+        let tmp = TempDir::new().unwrap();
+        let dd = tmp.path().join("data");
+        std::fs::create_dir_all(&dd).unwrap();
+        let config_path = dd.join("config.toml");
+        std::fs::write(
+            &config_path,
+            "reranker = \"gemini-decisions\"\n\
+             gemini_decisions_fallback_api_key_envs = [\"GEMINI_KEY_C\", \"GEMINI_KEY_B\"]\n",
+        )
+        .unwrap();
+        let runtime_env = RuntimeEnv::with_process_env_for_tests(&[
+            ("GEMINI_KEY_B", "key-b"),
+            ("GEMINI_KEY_C", "key-c"),
+        ]);
+        let cfg = Config::load_with_runtime_env(Some(&config_path), Some(dd), runtime_env).unwrap();
+        assert_eq!(
+            cfg.gemini_decisions_fallback_api_key_envs,
+            ["GEMINI_KEY_C", "GEMINI_KEY_B"]
+        );
+        let keys: Vec<String> = cfg
+            .gemini_decisions_fallback_api_keys()
+            .unwrap()
+            .iter()
+            .map(|key| key.expose_secret().to_string())
+            .collect();
+        assert_eq!(keys, ["key-c", "key-b"]);
+
+        let unset = Config::load_with_runtime_env(
+            None,
+            Some(tmp.path().join("other")),
+            RuntimeEnv::default(),
+        )
+        .unwrap();
+        assert!(unset.gemini_decisions_fallback_api_key_envs.is_empty());
+        assert!(
+            unset
+                .gemini_decisions_fallback_api_keys()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// A listed variable that is unset or blank stops startup under the name
+    /// of the list that holds it, never with a key value; the embedding list
+    /// shares the resolver and keeps its own name.
+    #[test]
+    fn gemini_decisions_fallback_api_key_envs_name_a_missing_or_empty_variable() {
+        let runtime_env = RuntimeEnv::with_process_env_for_tests(&[
+            ("FALLBACK_A", "key-a"),
+            ("FALLBACK_BLANK", " "),
+        ]);
+        for unusable in ["FALLBACK_MISSING", "FALLBACK_BLANK"] {
+            let cfg = Config {
+                reranker: Some("gemini-decisions".into()),
+                gemini_decisions_fallback_api_key_envs: vec!["FALLBACK_A".into(), unusable.into()],
+                runtime_env: runtime_env.clone(),
+                ..Config::default()
+            };
+            let err = cfg
+                .gemini_decisions_fallback_api_keys()
+                .expect_err("an unusable fallback key variable must stop startup")
+                .to_string();
+            assert!(
+                err.contains(&format!(
+                    "gemini_decisions_fallback_api_key_envs names {unusable}, but that \
+                     environment variable is missing or empty"
+                )),
+                "{err}"
+            );
+            assert!(!err.contains("key-a"), "{err}");
+        }
+
+        let embedding = google_embedding_config_with_reserves(&["FALLBACK_MISSING"], &[]);
+        let err = embedding
+            .embedding_fallback_api_keys(EmbedderChoice::Google)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "provider not configured: embedding_fallback_api_key_envs names FALLBACK_MISSING, \
+             but that environment variable is missing or empty"
+        );
     }
 
     #[test]

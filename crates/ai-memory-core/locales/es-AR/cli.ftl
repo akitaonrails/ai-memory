@@ -80,6 +80,7 @@ cli-message-id = { "    " }id: { $value0 }
 cli-message-for-session = { "    " }solo la sesión { $value0 } puede tomarlo
 cli-message-for-environment = { "    " }solo el entorno { $value0 } puede tomarlo
 cli-message-expires-at = { "    " }vence el { $value0 }
+cli-message-body-chars = { "    " }cuerpo: { $value0 } caracteres
 cli-message-broadcast = { "    " }difusión: cada sesión puede tomarlo una vez
 cli-message-broadcast-claimed = { "    " }difusión: ya lo tomaste
 cli-message-server-does-not-filter-claimable-mail = este servidor no admite --claimable-only; actualizalo o listá sin la opción

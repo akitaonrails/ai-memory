@@ -211,7 +211,7 @@ Methods: `messages.send`
 
 ## `memory_message_list`
 
-Methods: `messages.list`, `messages.receipt`
+Methods: `messages.list`, `messages.listSummaries`, `messages.receipt`
 
 | Wire name | SDK name |
 |---|---|
@@ -221,6 +221,7 @@ Methods: `messages.list`, `messages.receipt`
 | `limit` | `limit` |
 | `after_id` | `afterId` |
 | `claimable_only` | `claimableOnly` |
+| `include_body` | `includeBody` |
 | `receipt_for` | `receiptFor` |
 | `agent` | `agent` |
 | `session_id` | `sessionId` |

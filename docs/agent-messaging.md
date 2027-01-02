@@ -215,6 +215,16 @@ The filter applies to the inbox only. The response carries `claimable_only:
 true` when the filter ran; the CLI refuses an answer without it, which is what
 an older server that ignores the parameter returns.
 
+### Listing messages without their bodies
+
+Pass `include_body: false` to `memory_message_list`, or `include_body=false` to
+`GET /messages`, to list only the metadata. CLI users can pass
+`message list --omit-body --json`. Each entry omits `body` and `evidence` and
+includes `body_chars`, the number of Unicode characters in the body. If the
+message has evidence, `evidence_chars` gives its length. The same messages are
+returned in the same order, with any combination of filtering and pagination.
+The default still returns the full content, as does `memory_message_pop`.
+
 ### Checking your own claim after a lost response
 
 A pop can commit on the server and still lose its response on the way back,

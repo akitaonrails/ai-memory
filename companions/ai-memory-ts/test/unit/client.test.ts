@@ -1055,6 +1055,42 @@ describe("messages", () => {
     });
   });
 
+  it("listSummaries asks for no bodies and reads their lengths", async () => {
+    const { server, memory } = setup();
+    const { body: _body, evidence: _evidence, ...meta } = payloads.messageRow;
+    server.tools.set("memory_message_list", () => ({
+      messages: [
+        { ...meta, body_chars: 11, evidence_chars: 17 },
+        { ...meta, body_chars: 3 },
+      ],
+    }));
+    const listed = await memory.messages.listSummaries({ box: "outbox", limit: 3 });
+    assert.deepEqual(server.lastArgs(), {
+      workspace: "demo",
+      project: "app",
+      box: "outbox",
+      limit: 3,
+      include_body: false,
+    });
+    assert.equal(listed.messages[0]?.bodyChars, 11);
+    assert.equal(listed.messages[0]?.evidenceChars, 17);
+    assert.equal(listed.messages[0]?.subject, "hi");
+    assert.equal(listed.messages[0]?.intent, "action_requested");
+    assert.equal("body" in (listed.messages[0] ?? {}), false);
+    assert.equal("evidence" in (listed.messages[0] ?? {}), false);
+    assert.equal(listed.messages[1]?.evidenceChars, null);
+
+    server.tools.set("memory_message_list", () => ({ messages: [meta] }));
+    await assert.rejects(memory.messages.listSummaries(), ProtocolError);
+    await assert.rejects(
+      memory.messages.listSummaries({ claimableOnly: true, box: "outbox" }),
+      ArgumentError,
+    );
+    server.tools.set("memory_message_list", () => ({ messages: [payloads.messageRow] }));
+    await memory.messages.list();
+    assert.equal(server.lastArgs()?.["include_body"], undefined);
+  });
+
   it("list, pop and cancel decode their results", async () => {
     const { server, memory } = setup();
     server.tools.set("memory_message_list", () => ({ messages: [payloads.messageRow] }));
@@ -1409,6 +1445,25 @@ describe("capability gating", () => {
     assert.deepEqual(server.lastArgs(), { workspace: "demo", project: "app", limit: 3 });
   });
 
+  it("an older server lists bodies and refuses listSummaries before the call", async () => {
+    const { server, memory } = setup();
+    const schema = server.schemas["memory_message_list"];
+    assert.ok(schema !== undefined);
+    delete schema.properties["include_body"];
+    server.serverVersion = "3.8.6";
+    server.tools.set("memory_message_list", () => ({ messages: [payloads.messageRow] }));
+
+    await assert.rejects(memory.messages.listSummaries(), (error: unknown) => {
+      assert.ok(error instanceof UnsupportedServerError);
+      assert.equal(error.feature, "memory_message_list.include_body");
+      return true;
+    });
+    assert.equal(server.toolCalls().length, 0);
+
+    const listed = await memory.messages.list();
+    assert.equal(listed.messages[0]?.body, "please do X");
+  });
+
   it("probes once per client and re-probes after refresh", async () => {
     const { server, memory } = setup();
     server.tools.set("memory_status", () => payloads.status);
@@ -1617,6 +1672,7 @@ describe("wire names", () => {
       memory.messages.send({ to: OTHER, from: SCOPE, toEnvironment: "laptop", body: "b" }),
       memory.messages.list({ box: "inbox", limit: 1, afterId: "m" }),
       memory.messages.list({ claimableOnly: true, agent: "codex", sessionId: "s", environment: "laptop" }),
+      memory.messages.listSummaries({ box: "inbox", limit: 1 }),
       memory.messages.receipt({ messageId: "m", agent: "codex", sessionId: "s" }),
       memory.messages.pop({ messageId: "m", agent: "codex", sessionId: "s", environment: "laptop" }),
       memory.messages.cancel({ messageId: "m" }),

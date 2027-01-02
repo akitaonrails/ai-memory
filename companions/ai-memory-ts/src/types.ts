@@ -1211,6 +1211,17 @@ export interface Message {
   readonly raw: Raw;
 }
 
+/**
+ * A listed message without its body and evidence, from
+ * {@link MessagesNamespace.listSummaries}. Pop the message to read the text.
+ */
+export interface MessageSummary extends Omit<Message, "body" | "evidence"> {
+  /** Length of the body in Unicode characters. */
+  readonly bodyChars: number;
+  /** Length of the evidence in Unicode characters, or `null` when there is none. */
+  readonly evidenceChars: number | null;
+}
+
 /** Arguments of {@link MessagesNamespace.list}. */
 export interface ListMessagesArgs extends ScopedArgs {
   /** `inbox` (default): mail addressed here. `outbox`: mail sent from here. */
@@ -1240,6 +1251,14 @@ export interface ListMessagesArgs extends ScopedArgs {
 export interface ListMessagesResult {
   /** Pending messages. */
   readonly messages: readonly Message[];
+  /** The server's decoded JSON. */
+  readonly raw: Raw;
+}
+
+/** Result of {@link MessagesNamespace.listSummaries}. */
+export interface ListMessageSummariesResult {
+  /** Pending messages, without bodies. */
+  readonly messages: readonly MessageSummary[];
   /** The server's decoded JSON. */
   readonly raw: Raw;
 }

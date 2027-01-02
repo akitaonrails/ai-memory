@@ -1379,6 +1379,42 @@ async fn message_list(#[case] outbox: bool) {
     assert_human(&cli(root.path(), &fixture.url, &args).await, true, 4);
 }
 
+/// `--omit-body` prints each body's length, and drops a body that an older
+/// server sends anyway.
+#[rstest::rstest]
+#[case::new_server(json!({"body_chars": 11}))]
+#[case::older_server(json!({"body": "hidden text"}))]
+#[tokio::test]
+async fn message_list_without_bodies(#[case] fields: Value) {
+    let mut message = message();
+    let entry = message.as_object_mut().unwrap();
+    entry.remove("body");
+    entry.extend(fields.as_object().unwrap().clone());
+    let fixture = Fixture::json("/admin/messages", json!({"messages": [message]})).await;
+    let root = tempfile::tempdir().unwrap();
+    let args = [
+        "message",
+        "list",
+        "--workspace",
+        "ws",
+        "--project",
+        "proj",
+        "--omit-body",
+    ];
+    let output = cli(root.path(), &fixture.url, &args).await;
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("    body: 11 characters\n"), "{stdout:?}");
+    assert!(!stdout.contains("hidden text"), "{stdout:?}");
+
+    let json_args = [&args[..], &["--json"]].concat();
+    let output = cli(root.path(), &fixture.url, &json_args).await;
+    assert!(output.status.success(), "{output:?}");
+    let listed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(listed[0]["body_chars"], 11, "{listed}");
+    assert!(listed[0].get("body").is_none(), "{listed}");
+}
+
 #[tokio::test]
 async fn message_send() {
     let fixture = Fixture::json("/admin/messages/send", json!({"message_id": TEXT})).await;

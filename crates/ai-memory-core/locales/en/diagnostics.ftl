@@ -1164,3 +1164,4 @@ diag-hermes-config-merge = cannot merge this Hermes config.yaml without changing
 diag-hermes-plugin-lifecycle = Hermes plugin detected. Review the existing ai-memory { $event } hook before applying the tool hooks
 diag-hermes-hook-store = Could not store the hook credential. Leaving Hermes config.yaml unchanged.
 diag-hermes-hook-approval = Approve the hooks in Hermes and restart the gateway.
+diag-invalid-message-list-response = invalid message list response

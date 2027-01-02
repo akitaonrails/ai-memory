@@ -13,6 +13,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added `include_body=false` to `memory_message_list` and `GET /messages`, and
+  `ai-memory message list --omit-body`, to list pending mail without bodies and
+  evidence. Each entry carries `body_chars` and, when it has evidence,
+  `evidence_chars` instead. The same messages are listed in the same order, and
+  `memory_message_pop` still returns the body. The TypeScript SDK adds
+  `messages.listSummaries`. (#3551)
 - Added `[run] jail_bearer_token_file` to configure a dedicated
   least-privilege bearer token file (for example an `aim_` API key) that
   `ai-memory run` injects as `AI_MEMORY_AUTH_TOKEN` when re-execing inside
@@ -83,7 +89,7 @@ version in [`docs/changelog/`](docs/changelog/):
   those of a store upgraded with data as owed once). Those bytes are
   reported by every later run until `--compact`, or another
   compaction, removes them. Root-only on a multi-user
-  server; see `docs/lifecycle-ops.md`. (#3279)
+  server; see `docs/lifecycle-ops.md`. (#3279, #3525, #3527)
 - Added a truncation report to `message send` and `POST /messages/send`.
   When the server shortens the body, subject or evidence, the sender now
   sees the original and stored character counts for each affected field. (#2411, #3210)
@@ -145,6 +151,16 @@ version in [`docs/changelog/`](docs/changelog/):
   think less than the others without switching model. Each candidate sends its
   own value, else its task's, else `llm_reasoning_effort`. Without the new key
   nothing changes. (#3424)
+- Added `gemini_decisions_fallback_api_key_envs`, names of environment
+  variables holding fallback API keys for `reranker = "gemini-decisions"`, on
+  the direct path and through a `[rerank_endpoint]` gateway. Every search
+  starts with the primary key (`GEMINI_API_KEY`, `GOOGLE_API_KEY` or
+  `rerank_endpoint.api_key_env`); when that key fails in a way another key can
+  answer, the same search moves to the next listed key, under the rules of
+  `embedding_fallback_api_key_envs`. A bad request, a rejected key, an outage
+  or a timeout still ends the search at once and keeps the fused order. A
+  listed variable that is unset stops `serve`. Empty, the default, changes
+  nothing. (#3559)
 
 ### Changed
 

@@ -528,6 +528,12 @@
           "string"
         ]
       },
+      "include_body": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
       "limit": {
         "type": [
           "integer",
