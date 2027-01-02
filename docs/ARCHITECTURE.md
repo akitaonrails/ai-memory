@@ -1191,8 +1191,11 @@ ranker, as `memory_query(global=true)` is.
 
 For long prompts (an estimated 128 terms or more), the page search orders
 `pages_fts` matches by rank and then rowid. This lets SQLite filter by
-scope, version and expiry before sorting. Shorter queries keep FTS5's
-native rank ordering. Both paths keep repeated terms and their BM25 weight.
+scope, version and expiry before sorting. The raw observation fallback
+uses the same ordering on `observations_fts` so it can filter out other
+projects interleaved in the project's rowid range and sessions excluded
+by the owner filter before scoring. Shorter queries keep FTS5's native
+rank ordering. Both paths keep repeated terms and their BM25 weight.
 
 `/web/search` takes `kind` and `tier` filters, while `memory_query` and scoped
 `GET`/`POST /api/v1/search` (`#2492`) take `kind`, `tier`, literal `path_prefix`,
