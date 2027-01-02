@@ -11,6 +11,13 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed WikiSync panicking when a pipe reader stopped during a `plan` or
+  `export` report or after `sync --apply` printed its plan. A closed pipe
+  during a page conflict no longer interrupts other imports or the state
+  save. (#3567)
+
 ## [3.8.7] - 2027-01-02
 
 ### Fixed

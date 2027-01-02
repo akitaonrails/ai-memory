@@ -106,6 +106,8 @@ struct Fixture {
     /// a second project on one server whose listing is successfully empty
     /// (#1708) instead of a 404.
     any_project: bool,
+    /// Close the CLI's report pipe only after it printed its initial plan.
+    close_on_mcp: Mutex<Option<std::io::PipeReader>>,
     /// Arguments of every MCP tool call, in order.
     mcp_calls: Mutex<Vec<serde_json::Value>>,
     /// Request order for the legacy stateful transport, when exercised.
@@ -147,6 +149,7 @@ impl Fixture {
             legacy_listing: false,
             full_listing_status: None,
             any_project: false,
+            close_on_mcp: Mutex::new(None),
             mcp_calls: Mutex::new(Vec::new()),
             mcp_session: None,
             reads_by_path: Mutex::new(BTreeMap::new()),
@@ -466,6 +469,7 @@ async fn mcp_handler(
     if let Err(response) = fixture.authorize(&headers) {
         return *response;
     }
+    fixture.close_on_mcp.lock().unwrap().take();
     let accept = headers
         .get(header::ACCEPT)
         .and_then(|value| value.to_str().ok())
@@ -3370,6 +3374,68 @@ async fn git_hints_keep_the_destination_literal_for_exports_and_deletes() {
     assert!(
         export.contains(&add) && sync.contains(&rm),
         "{export}\n{sync}"
+    );
+}
+
+#[tokio::test]
+async fn plan_and_export_keep_their_result_when_the_report_pipe_closes() {
+    let (addr, _) = serve(Fixture::with_pages(vec![decision()])).await;
+    let (_tmp, dest) = temp_dest();
+    let run = |command: &[&str]| {
+        let mut args = check_args(addr, &dest, &[]);
+        args.splice(..2, command.iter().map(|s| s.to_string()));
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        wikisync_with_stdout(args, vec![], writer.into())
+    };
+    for command in ["plan", "export"] {
+        let (code, err) = run(&[command]).await;
+        assert_eq!(code, 0, "{command}: {err}");
+        assert!(!dest.exists());
+    }
+
+    let (code, err) = run(&["export", "--apply"]).await;
+    assert_eq!(code, 0, "{err}");
+    let file = dest.join("decisions/db.md");
+    assert_eq!(fs::read_to_string(&file).unwrap(), DECISION_FILE);
+
+    fs::write(&file, "local edit").unwrap();
+    let (code, err) = run(&["export", "--apply"]).await;
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("diverged locally"), "{err}");
+    assert_eq!(fs::read_to_string(file).unwrap(), "local edit");
+}
+
+#[tokio::test]
+async fn sync_apply_finishes_other_imports_when_the_report_pipe_closes_after_planning() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    let (addr, fixture) = serve(Fixture {
+        close_on_mcp: Mutex::new(Some(reader)),
+        edit_before_mcp: Some("decisions/db.md"),
+        ..Fixture::with_pages(vec![decision()])
+    })
+    .await;
+    let (_tmp, dest) = temp_dest();
+    sync(addr, &dest).await.unwrap();
+    fs::write(
+        dest.join("decisions/db.md"),
+        DECISION_FILE.replace("Use Postgres.", "Repo edit."),
+    )
+    .unwrap();
+    fs::write(dest.join("decisions/other.md"), DECISION_FILE).unwrap();
+    let mut args = check_args(addr, &dest, &[]);
+    args[1] = "--apply".into();
+    let (code, err) = wikisync_with_stdout(args, vec![], writer.into()).await;
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains("changed during this run") && err.contains("decisions/db.md"),
+        "{err}"
+    );
+    let saved = state::load(&dest).unwrap();
+    let other = fixture.page("decisions/other.md").unwrap();
+    assert_eq!(
+        saved.pages["decisions/other.md"].page_id.as_ref(),
+        Some(&other.id)
     );
 }
 
