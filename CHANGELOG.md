@@ -15,6 +15,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Stopped the Windows wiki watcher from rereading every page in a project
   when saving one file also changed its parent directory's timestamp. (#3523)
+
+## [3.8.6] - 2027-01-01
+
+### Fixed
+
 - Fixed `ai-memory-wikisync sync` importing earlier pages before the
   server rejected an unknown `tier` in a later file. Sync now refuses
   the batch during planning and `--check` reports the refusal with exit
@@ -10405,7 +10410,8 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.8.5...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.8.6...HEAD
+[3.8.6]: https://github.com/akitaonrails/ai-memory/compare/v3.8.5...v3.8.6
 [3.8.5]: https://github.com/akitaonrails/ai-memory/compare/v3.8.4...v3.8.5
 [3.8.4]: https://github.com/akitaonrails/ai-memory/compare/v3.8.3...v3.8.4
 [3.8.3]: https://github.com/akitaonrails/ai-memory/compare/v3.8.2...v3.8.3
