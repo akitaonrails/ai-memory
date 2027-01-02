@@ -99,7 +99,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Fixed incomplete handoff listings when a root caller reused the wrong
   owner option. `api.handoffs` now points to `allOwners`, and
-  `handoffs.list` and `handoffs.history` point to `anyOwner`.
+  `handoffs.list` and `handoffs.history` point to `anyOwner`. (#3543)
 
 - Fixed `api.handoffs` silently ignoring `after` and `acceptedBySession`.
   It now raises `ArgumentError` and points to `handoffs.list` or
