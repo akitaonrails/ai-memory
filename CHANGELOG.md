@@ -161,6 +161,10 @@ version in [`docs/changelog/`](docs/changelog/):
   or a timeout still ends the search at once and keeps the fused order. A
   listed variable that is unset stops `serve`. Empty, the default, changes
   nothing. (#3559)
+- Added AtomCode as an MCP-only client: `install-mcp --client atomcode` merges
+  the server into `$ATOMCODE_HOME/mcp.json` (default `~/.atomcode/mcp.json`),
+  and `uninstall` removes it. The Docker wrappers forward `ATOMCODE_HOME`.
+  (#3291)
 
 ### Changed
 

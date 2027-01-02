@@ -500,6 +500,7 @@ mod slow {
         "zed",
         "muse",
         "prime-agent",
+        "atomcode",
     ];
 
     /// A fresh `init`: every guarded route refuses an unauthenticated
