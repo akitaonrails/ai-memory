@@ -99,6 +99,7 @@ export class Core {
   readonly defaultScope: Scope | undefined;
   #session: Promise<SessionInfo> | undefined;
   #index: Promise<ToolIndex> | undefined;
+  #refresh = 0;
 
   constructor(transport: Transport, defaultScope: Scope | undefined) {
     this.transport = transport;
@@ -133,10 +134,23 @@ export class Core {
     for (;;) {
       const pending = current();
       const session = this.#session;
-      const info = await waitForShared(pending, options);
-      // A refresh replaces both the session and its schemas. Check the
-      // feature and send in one turn so they always use the same session.
-      if (this.#session === session) return send(info);
+      const refresh = this.#refresh;
+      // Only a shared probe failure can become stale. Keep the caller's
+      // own cancellation and timeout outside that result.
+      const result = await waitForShared(
+        pending.then(
+          (info) => ({ info }),
+          (error: unknown) => ({ error }),
+        ),
+        options,
+      );
+      if ("error" in result) {
+        // A failed probe also clears the cache. Only follow an explicit refresh.
+        if (this.#refresh === refresh || this.#session === undefined) throw result.error;
+      } else if (this.#session === session) {
+        // Check the feature and send in one turn on the same session.
+        return send(result.info);
+      }
       if (deadline !== undefined) {
         const remaining = Math.ceil(deadline - performance.now());
         if (remaining <= 0) throw new TimeoutError("timed out waiting for initialization", false);
@@ -153,9 +167,10 @@ export class Core {
 
   #probe(): Promise<ToolIndex> {
     if (this.#index === undefined) {
+      const refresh = this.#refresh;
       const probe = this.#withCurrent(
         () => this.#initialize(),
-        (info) => probeTools(this.transport, info),
+        (info) => refresh === this.#refresh ? probeTools(this.transport, info) : this.#probe(),
       );
       const session = this.#session;
       this.#index = probe;
@@ -174,6 +189,7 @@ export class Core {
 
   /** Drop the handshake and tool index so refresh opens a new session. */
   forgetToolIndex(): void {
+    this.#refresh++;
     this.#session = undefined;
     this.#index = undefined;
   }
