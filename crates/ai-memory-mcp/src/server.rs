@@ -851,6 +851,9 @@ pub struct AiMemoryServer {
     /// `scope: "profile"` writes and deletes target and whether a query unions
     /// a workspace or private profile (`docs/design-cross-project-profile.md`).
     profile: ai_memory_core::profile::ProfileSettings,
+    /// Bound on the retrieval phase of `memory_query`, excluding opt-in LLM
+    /// answer synthesis.
+    query_timeout: Duration,
     // Read by the `#[tool_handler]` macro expansion; rustc's dead-code
     // analysis can't see that, so the lint must be allowed explicitly.
     #[allow(dead_code)]
@@ -870,6 +873,10 @@ const PENDING_QUERY_SIGNALS_TTL: Duration = Duration::from_secs(15 * 60);
 /// Upper bound on how many pinned latest pages `memory_query(pin_first=true)`
 /// prepends, so standing context never crowds out the search result entirely.
 const PIN_FIRST_MAX: usize = 10;
+
+/// Bound on `memory_query` retrieval so a slow read cannot block callers
+/// indefinitely. Opt-in LLM answer synthesis runs outside this budget.
+const DEFAULT_MEMORY_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 struct MemoryScopeArg {
@@ -1395,6 +1402,35 @@ struct MemoryQueryResponse {
     /// measured at all without `explain`.
     #[serde(skip_serializing_if = "Option::is_none")]
     timings: Option<ai_memory_store::StreamTimings>,
+    /// Present and `true` only when retrieval exceeded the query timeout.
+    /// Omitted on normal responses so existing JSON output is unchanged.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    timed_out: bool,
+}
+
+/// Result of the timeout-bounded retrieval phase of `memory_query`.
+enum QueryRetrievalOutcome {
+    /// A `global` or `as_of` query answers directly from retrieval.
+    Response(MemoryQueryResponse),
+    /// A project/`scopes` query continues to optional answer synthesis outside
+    /// the retrieval timeout.
+    Normal(NormalQueryRetrieval),
+}
+
+/// Normal-path retrieval data returned from the timeout-bounded phase of
+/// `memory_query`.
+struct NormalQueryRetrieval {
+    hits: Vec<QueryHit>,
+    raw_hits: Vec<ai_memory_store::ObservationHit>,
+    global_scope_hits: Vec<QueryHit>,
+    streams_active: Option<Vec<&'static str>>,
+    timings: Option<ai_memory_store::StreamTimings>,
+    relevance_filter_unavailable: Option<String>,
+    rerank_score_by_id: std::collections::HashMap<PageId, f32>,
+    active_streams: Vec<&'static str>,
+    query_signal_scope: Option<(WorkspaceId, ProjectId)>,
+    limit: usize,
+    min_relevance: Option<f32>,
 }
 
 /// Response for `memory_recent`. `hits` carries the current project's recent
@@ -2859,6 +2895,7 @@ impl AiMemoryServer {
             trusted_proxy_identity: false,
             per_user_slots: false,
             profile: ai_memory_core::profile::ProfileSettings::default(),
+            query_timeout: DEFAULT_MEMORY_QUERY_TIMEOUT,
             tool_router: Self::tool_router(),
         }
     }
@@ -2877,6 +2914,14 @@ impl AiMemoryServer {
     #[must_use]
     pub fn with_answer_context_budget(mut self, max_context_tokens: Option<usize>) -> Self {
         self.answer_max_context_tokens = max_context_tokens;
+        self
+    }
+
+    /// Override the `memory_query` retrieval timeout for tests.
+    #[cfg(test)]
+    #[must_use]
+    fn with_query_timeout(mut self, timeout: Duration) -> Self {
+        self.query_timeout = timeout;
         self
     }
 
@@ -4303,7 +4348,8 @@ impl AiMemoryServer {
             && args.global.is_none()
             && !as_of_present
             && self.active_project.default_global_for(&aps_actor);
-        if args.global.unwrap_or(false) || recall_global {
+        let global_query = args.global.unwrap_or(false) || recall_global;
+        if global_query {
             if !args.scopes.is_empty()
                 || args
                     .workspace
@@ -4329,37 +4375,6 @@ impl AiMemoryServer {
                     None,
                 ));
             }
-            let fts_started = explain.then(std::time::Instant::now);
-            let global_hits = self
-                .reader
-                .search_pages_with_meta(
-                    args.query.clone(),
-                    limit,
-                    include_expired.then_some(i64::MIN),
-                    Self::caller_from_parts(Some(&parts)),
-                    filter,
-                )
-                .await
-                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-            let timings = fts_started.map(|started| ai_memory_store::StreamTimings {
-                fts_ms: Some(started.elapsed().as_secs_f64() * 1000.0),
-                ..Default::default()
-            });
-            return ok_json(&MemoryQueryResponse {
-                hits: Vec::new(),
-                answer: None,
-                answer_context: None,
-                answer_unavailable: args.answer.unwrap_or(false).then(|| {
-                    "answer synthesis is not supported for global (cross-project) queries"
-                        .to_string()
-                }),
-                relevance_filter_unavailable: None,
-                raw_hits: Vec::new(),
-                global_hits,
-                global_scope_hits: Vec::new(),
-                streams_active: explain.then(|| vec!["fts"]),
-                timings,
-            });
         }
         if !args.scopes.is_empty()
             && (args
@@ -4382,7 +4397,9 @@ impl AiMemoryServer {
         // ingestion windows alive at T, fused with the default path's
         // RRF. Vector, graph, and the raw-observation fallback stay out
         // of audit mode.
-        if let Some(raw_as_of) = args.as_of.as_deref().filter(|s| !s.trim().is_empty()) {
+        let as_of_instant = if let Some(raw_as_of) =
+            args.as_of.as_deref().filter(|s| !s.trim().is_empty())
+        {
             // Time-travel fuses the entity timeline with version-filtered FTS;
             // it does not run the reranker, so there is no calibrated score to
             // apply an explicit floor to (#2038).
@@ -4393,59 +4410,102 @@ impl AiMemoryServer {
                     None,
                 ));
             }
-            let instant: jiff::Timestamp = raw_as_of.trim().parse().map_err(|e| {
+            Some(raw_as_of.trim().parse::<jiff::Timestamp>().map_err(|e| {
                 McpError::invalid_params(format!("as_of must be an ISO-8601 instant: {e}"), None)
-            })?;
-            let (ws, proj) = self
-                .effective_ids_for_read_args_with_actor(
-                    args.workspace.as_deref(),
-                    args.project.as_deref(),
-                    &aps_actor,
-                    Self::caller_from_parts(Some(&parts)),
-                )
-                .await?;
-            // This is a single-project read, so the project's own stored
-            // default applies when the call gave no explicit `limit` (#2038).
-            let limit = self.effective_query_limit(args.limit, ws, proj).await;
-            let fused = self
-                .reader
-                .search_pages_for_project_at_filtered(
-                    ws,
-                    proj,
-                    args.query.clone(),
-                    limit,
-                    instant.as_microsecond(),
-                    explain,
-                    filter,
-                )
-                .await
-                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-            return ok_json(&MemoryQueryResponse {
-                hits: fused
-                    .into_iter()
-                    .map(|(hit, details)| QueryHit {
-                        hit,
-                        score_details: details,
-                        workspace: None,
-                        project: None,
-                        scope: None,
-                        evidence: None,
-                    })
-                    .collect(),
-                answer: None,
-                answer_context: None,
-                answer_unavailable: args.answer.unwrap_or(false).then(|| {
-                    "answer synthesis is not supported for as_of (time-travel) queries".to_string()
-                }),
-                relevance_filter_unavailable: None,
-                raw_hits: Vec::new(),
-                global_hits: Vec::new(),
-                global_scope_hits: Vec::new(),
-                streams_active: explain.then(|| vec!["entity", "fts"]),
-                // Time travel fuses inside one store call; no per-stream split.
-                timings: None,
-            });
-        }
+            })?)
+        } else {
+            None
+        };
+        let timeout_ms = self.query_timeout.as_millis();
+        let retrieval = tokio::time::timeout(self.query_timeout, async {
+            if global_query {
+                let fts_started = explain.then(std::time::Instant::now);
+                let global_hits = self
+                    .reader
+                    .search_pages_with_meta(
+                        args.query.clone(),
+                        limit,
+                        include_expired.then_some(i64::MIN),
+                        Self::caller_from_parts(Some(&parts)),
+                        filter,
+                    )
+                    .await
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                let timings = fts_started.map(|started| ai_memory_store::StreamTimings {
+                    fts_ms: Some(started.elapsed().as_secs_f64() * 1000.0),
+                    ..Default::default()
+                });
+                return Ok(QueryRetrievalOutcome::Response(MemoryQueryResponse {
+                    hits: Vec::new(),
+                    answer: None,
+                    answer_context: None,
+                    answer_unavailable: args.answer.unwrap_or(false).then(|| {
+                        "answer synthesis is not supported for global (cross-project) queries"
+                            .to_string()
+                    }),
+                    relevance_filter_unavailable: None,
+                    raw_hits: Vec::new(),
+                    global_hits,
+                    global_scope_hits: Vec::new(),
+                    streams_active: explain.then(|| vec!["fts"]),
+                    timings,
+                    timed_out: false,
+                }));
+            }
+
+            if let Some(instant) = as_of_instant.as_ref() {
+                let (ws, proj) = self
+                    .effective_ids_for_read_args_with_actor(
+                        args.workspace.as_deref(),
+                        args.project.as_deref(),
+                        &aps_actor,
+                        Self::caller_from_parts(Some(&parts)),
+                    )
+                    .await?;
+                // This is a single-project read, so the project's own stored
+                // default applies when the call gave no explicit `limit` (#2038).
+                let limit = self.effective_query_limit(args.limit, ws, proj).await;
+                let fused = self
+                    .reader
+                    .search_pages_for_project_at_filtered(
+                        ws,
+                        proj,
+                        args.query.clone(),
+                        limit,
+                        instant.as_microsecond(),
+                        explain,
+                        filter,
+                    )
+                    .await
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                return Ok(QueryRetrievalOutcome::Response(MemoryQueryResponse {
+                    hits: fused
+                        .into_iter()
+                        .map(|(hit, details)| QueryHit {
+                            hit,
+                            score_details: details,
+                            workspace: None,
+                            project: None,
+                            scope: None,
+                            evidence: None,
+                        })
+                        .collect(),
+                    answer: None,
+                    answer_context: None,
+                    answer_unavailable: args.answer.unwrap_or(false).then(|| {
+                        "answer synthesis is not supported for as_of (time-travel) queries"
+                            .to_string()
+                    }),
+                    relevance_filter_unavailable: None,
+                    raw_hits: Vec::new(),
+                    global_hits: Vec::new(),
+                    global_scope_hits: Vec::new(),
+                    streams_active: explain.then(|| vec!["entity", "fts"]),
+                    // Time travel fuses inside one store call; no per-stream split.
+                    timings: None,
+                    timed_out: false,
+                }));
+            }
 
         let query = args.query.clone();
         // Resolve the single-project coordinate up-front for the default path
@@ -4859,7 +4919,7 @@ impl AiMemoryServer {
         // the query appears once, and the combined list is re-truncated to the
         // requested limit so the total stays bounded. Default off → this branch
         // never runs and the ordering is byte-identical.
-        let mut hits = if args.pin_first.unwrap_or(false) && resolved_scopes.is_none() {
+        let hits = if args.pin_first.unwrap_or(false) && resolved_scopes.is_none() {
             let (ws, proj) = self
                 .effective_ids_for_read_args_with_actor(
                     args.workspace.as_deref(),
@@ -4898,6 +4958,59 @@ impl AiMemoryServer {
                     .collect(),
             );
         }
+        Ok(QueryRetrievalOutcome::Normal(NormalQueryRetrieval {
+            hits,
+            raw_hits,
+            global_scope_hits,
+            streams_active,
+            timings,
+            relevance_filter_unavailable,
+            rerank_score_by_id,
+            active_streams,
+            query_signal_scope,
+            limit,
+            min_relevance,
+        }))
+        })
+        .await;
+        let outcome = match retrieval {
+            Ok(result) => result?,
+            Err(_elapsed) => {
+                tracing::warn!(
+                    timeout_ms = u64::try_from(timeout_ms).unwrap_or(u64::MAX),
+                    "memory_query timed out"
+                );
+                return ok_json(&MemoryQueryResponse {
+                    hits: Vec::new(),
+                    answer: None,
+                    answer_unavailable: None,
+                    relevance_filter_unavailable: None,
+                    answer_context: None,
+                    raw_hits: Vec::new(),
+                    global_hits: Vec::new(),
+                    global_scope_hits: Vec::new(),
+                    streams_active: explain.then(Vec::new),
+                    timings: None,
+                    timed_out: true,
+                });
+            }
+        };
+        let NormalQueryRetrieval {
+            mut hits,
+            raw_hits,
+            mut global_scope_hits,
+            streams_active,
+            timings,
+            relevance_filter_unavailable,
+            rerank_score_by_id,
+            active_streams,
+            query_signal_scope,
+            limit,
+            min_relevance,
+        } = match outcome {
+            QueryRetrievalOutcome::Response(response) => return ok_json(&response),
+            QueryRetrievalOutcome::Normal(retrieval) => retrieval,
+        };
         // Opt-in dialectic answer (off by default). Only when the caller set
         // `answer=true` do we touch the LLM at all — this is the invariant-#13
         // guard: with `answer` unset/false the provider (if any) is never
@@ -5010,6 +5123,7 @@ impl AiMemoryServer {
             global_scope_hits,
             streams_active,
             timings,
+            timed_out: false,
         };
         // Opt-in per-session retrieval history (#2038): record the single-
         // project path best-effort, never failing the query. Off by default;
@@ -12658,6 +12772,37 @@ mod tests {
     /// so a regression back to that bug is what this fixture would surface.
     struct TaskAwareEmbedder;
 
+    /// An embedder whose query embedding never resolves, so the retrieval
+    /// timeout can be exercised deterministically without slow SQLite work.
+    struct PendingEmbedder;
+
+    #[async_trait::async_trait]
+    impl Embedder for PendingEmbedder {
+        fn provider(&self) -> &'static str {
+            "pending-test"
+        }
+
+        fn model(&self) -> &str {
+            "pending-test-model"
+        }
+
+        fn dim(&self) -> u32 {
+            2
+        }
+
+        async fn embed(&self, _text: &str) -> ai_memory_llm::LlmResult<Vec<f32>> {
+            Ok(vec![1.0, 0.0])
+        }
+
+        async fn embed_document(&self, _text: &str) -> ai_memory_llm::LlmResult<Vec<f32>> {
+            Ok(vec![1.0, 0.0])
+        }
+
+        async fn embed_query(&self, _text: &str) -> ai_memory_llm::LlmResult<Vec<f32>> {
+            std::future::pending().await
+        }
+    }
+
     #[async_trait::async_trait]
     impl Embedder for TaskAwareEmbedder {
         fn provider(&self) -> &'static str {
@@ -17616,6 +17761,98 @@ mod tests {
                 .all(|ms| ms.as_f64().is_some_and(|ms| ms >= 0.0)),
             "{value}"
         );
+    }
+
+    #[tokio::test]
+    async fn memory_query_times_out_slow_retrieval() {
+        let (_tmp, _store, server, _ws, _pj) = setup_server().await;
+        let server = server
+            .with_embedder(Arc::new(PendingEmbedder))
+            .with_query_timeout(Duration::from_millis(5));
+        let result = server
+            .memory_query(
+                Parameters(QueryArgs {
+                    kind: None,
+                    tier: None,
+                    path_prefix: None,
+                    tag: None,
+                    query: "karpathy".into(),
+                    limit: Some(5),
+                    project: None,
+                    scopes: Vec::new(),
+                    workspace: None,
+                    global: None,
+                    include_expired: None,
+                    include_superseded: None,
+                    pin_first: None,
+                    explain: None,
+                    as_of: None,
+                    answer: None,
+                    min_relevance: None,
+                    reasoning: None,
+                }),
+                OptionalParts(test_parts_default()),
+            )
+            .await
+            .expect("a retrieval timeout is a successful response, not an error");
+        let text = result
+            .content
+            .first()
+            .and_then(|c| c.as_text())
+            .expect("timeout returns JSON text")
+            .text
+            .clone();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["timed_out"], serde_json::json!(true), "{text}");
+        assert_eq!(value["hits"], serde_json::json!([]), "{text}");
+        assert!(
+            value["raw_hits"]
+                .as_array()
+                .is_none_or(|raw_hits| raw_hits.is_empty()),
+            "raw_hits must be empty: {text}"
+        );
+        assert!(value.get("answer").is_none(), "{text}");
+    }
+
+    #[tokio::test]
+    async fn memory_query_normal_response_omits_timed_out() {
+        let (_tmp, _store, server, _ws, _pj) = setup_server().await;
+        let result = server
+            .memory_query(
+                Parameters(QueryArgs {
+                    kind: None,
+                    tier: None,
+                    path_prefix: None,
+                    tag: None,
+                    query: "karpathy".into(),
+                    limit: Some(5),
+                    project: None,
+                    scopes: Vec::new(),
+                    workspace: None,
+                    global: None,
+                    include_expired: None,
+                    include_superseded: None,
+                    pin_first: None,
+                    explain: None,
+                    as_of: None,
+                    answer: None,
+                    min_relevance: None,
+                    reasoning: None,
+                }),
+                OptionalParts(test_parts_default()),
+            )
+            .await
+            .unwrap();
+        let text = result
+            .content
+            .first()
+            .and_then(|c| c.as_text())
+            .expect("normal query returns JSON text")
+            .text
+            .clone();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(value.get("timed_out").is_none(), "{text}");
+        assert!(text.contains("foo.md"), "expected hit; got {text}");
     }
 
     #[tokio::test]
