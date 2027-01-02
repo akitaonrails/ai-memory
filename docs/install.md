@@ -99,7 +99,10 @@ sh install.sh
 
 Relative `AI_MEMORY_BIN_DIR` and `AI_MEMORY_LIB_DIR` paths are resolved from
 the directory where you start `install.sh`. A trailing slash on
-`AI_MEMORY_LIB_DIR` is optional.
+`AI_MEMORY_LIB_DIR` is optional. If the link directory is missing from `PATH`,
+the installer prints a setup command and a suggested `PATH` export with
+absolute paths. You can paste either command from another directory, even
+when the path contains spaces or quotes.
 
 Running `install.sh` again replaces its own release in place, and it deletes
 the old lib dir to do so. Before downloading, it therefore refuses a lib dir

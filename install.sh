@@ -42,6 +42,15 @@ die() {
     exit 1
 }
 
+# Print a path as one shell word. A literal apostrophe must sit outside
+# single quotes, between the closing and reopening quotes.
+shell_path() {
+    case "$1" in
+        *[!a-zA-Z0-9_./-]*) printf "'%s'" "$(printf '%s\n' "$1" | sed "s/'/'\\\\''/g")" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
 detect_target() {
     if [ -n "${AI_MEMORY_INSTALL_TARGET:-}" ]; then
         case "$AI_MEMORY_INSTALL_TARGET" in
@@ -215,6 +224,11 @@ main() {
     release_base="${release_base%/}"
     version="${AI_MEMORY_VERSION:-latest}"
 
+    # The setup and PATH hints must still work from a different directory.
+    case "$bin_dir" in
+        /*) ;;
+        *) bin_dir="$(pwd -P)/$bin_dir" ;;
+    esac
     # A relative link target is resolved from the link's directory.
     case "$lib_dir" in
         /*) ;;
@@ -312,13 +326,11 @@ main() {
 
     say "installed $("$link" --version 2>/dev/null || echo ai-memory) to $lib_dir"
     say "linked $link"
-    # Off PATH, a bare `ai-memory setup` would fail with "command not found",
-    # so the next step names the link itself.
     case ":${PATH:-}:" in
         *":$bin_dir:"*) say "next: ai-memory setup" ;;
         *)
-            say "$bin_dir is not on PATH; add it, e.g. export PATH=\"$bin_dir:\$PATH\""
-            say "next: $link setup"
+            say "$bin_dir is not on PATH; add it, e.g. export PATH=$(shell_path "$bin_dir"):\"\$PATH\""
+            say "next: $(shell_path "$link") setup"
             ;;
     esac
 }
