@@ -22,6 +22,9 @@ version in [`docs/changelog/`](docs/changelog/):
 - Preserved literal template markers in the macOS menu bar LaunchAgent's
   binary and home paths when rendering its plist. (#3529)
 
+- Routed `export-okf` to the server profile selected by the checkout, matching
+  the server used to read and write that project's pages. (#3530)
+
 ## [3.8.6] - 2027-01-01
 
 ### Fixed
