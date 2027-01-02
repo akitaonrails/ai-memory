@@ -17,6 +17,10 @@ version in [`docs/changelog/`](docs/changelog/):
   prompts for cron, subagent, and flush contexts. These contexts can use
   project-scoped recall without creating or writing a memory session. (#3524)
 
+- Fixed the TypeScript SDK opening an MCP session for a tool call with an
+  invalid `timeoutMs`. Wrapped methods and `callTool` now reject the call
+  with `ConfigError` before sending a request. (#3541)
+
 ## [3.8.6] - 2027-01-01
 
 ### Fixed

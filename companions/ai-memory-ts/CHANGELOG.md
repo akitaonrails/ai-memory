@@ -87,6 +87,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   has an incompatible type. A body edit could erase every tag when a YAML
   list included a number. The caller can replace or clear the field explicitly. (#3228)
 
+- Rejected an invalid `timeoutMs` before starting MCP initialization for
+  wrapped tool calls and `callTool`. These calls used to start a handshake
+  even though they failed with `ConfigError`. (#3541)
+
 - Kept the shared tool list and cached capabilities when a caller requested
   a refresh with an already aborted signal or an invalid timeout. (#3487)
 

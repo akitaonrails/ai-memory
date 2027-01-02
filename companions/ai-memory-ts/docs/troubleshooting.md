@@ -7,7 +7,7 @@ token.
 
 | Class | `code` | Typical cause |
 |---|---|---|
-| `ConfigError` | `config` | bad server URL or token option |
+| `ConfigError` | `config` | bad server URL, token option, or timeout |
 | `ArgumentError` | `argument` | an argument failed validation before sending |
 | `ScopeError` | `scope` | no scope, half a scope, or a scope with `global: true` |
 | `TransportError` | `transport` | connection refused, DNS, TLS, or a redirect |
@@ -24,6 +24,11 @@ token.
 | `ToolError` | `tool` | the tool reported its own failure |
 | `ProtocolError` | `protocol` | the answer did not have the expected shape |
 | `UnsupportedServerError` | `unsupported_server` | the server lacks a tool or argument the call needs |
+
+## ConfigError
+
+Set `timeoutMs` to an integer from 1 to 2,147,483,647 milliseconds. A tool
+call with an invalid timeout fails before the SDK opens an MCP session.
 
 ## AuthError
 
