@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed the document importer joining adjacent XLSX tables when a
   spreadsheet writer omitted the blank rows between them. Even a gap of
-  a million rows adds just one blank line. (#3069)
+  a million rows adds just one blank line. (#3568)
 
 ## [3.8.7] - 2027-01-02
 
