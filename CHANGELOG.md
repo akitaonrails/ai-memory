@@ -25,6 +25,10 @@ version in [`docs/changelog/`](docs/changelog/):
 - Routed `export-okf` to the server profile selected by the checkout, matching
   the server used to read and write that project's pages. (#3530)
 
+- Fixed the web inbox erasing a draft when an earlier send finished.
+  Editing the subject or body while waiting now keeps both fields, the
+  character count and keyboard focus. (#3536)
+
 ## [3.8.6] - 2027-01-01
 
 ### Fixed

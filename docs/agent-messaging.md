@@ -705,6 +705,10 @@ the subject and 8,000 in the body. A character such as 📬 counts once. If
 you paste more than the limit, the field keeps the entire draft and the
 browser blocks sending or saving until you shorten it.
 
+The composer sends the subject and body you submitted. If you edit either
+field while waiting for confirmation, both fields keep the updated draft.
+Otherwise a successful send clears them.
+
 The destination harness is stored as `to_agent`. A matching agent claims the
 message with `memory_message_pop`, passing `agent: "codex"` for example when
 session metadata does not identify the harness, or with

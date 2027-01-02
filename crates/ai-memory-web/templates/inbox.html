@@ -74,6 +74,8 @@
     if(button.disabled)return;
     var from=fromProject.selectedOptions[0],destination=toProject.selectedOptions[0],to=toAgent.selectedOptions[0];
     if(!from||!destination||!to||!to.dataset.agent||to.dataset.workspace!==destination.dataset.workspace||to.dataset.project!==destination.dataset.project)return;
+    var subject=document.getElementById("message-subject");
+    var sent={from_workspace:from.dataset.workspace,from_project:from.dataset.project,to_workspace:to.dataset.workspace,to_project:to.dataset.project,to_agent:to.dataset.agent,subject:subject.value,body:body.value};
     sending=true;updateSendButton();result.textContent={{ i18n.js("web-queuing-message")|safe }};result.className="";
     {% include "_js_cookie.html" %}
     var token=document.getElementById("message-access-token"),headers={"Content-Type":"application/json","X-Ai-Memory-UI":"1","X-CSRF-Token":decodeURIComponent(cookie("ai_memory_csrf")||"")};
@@ -81,14 +83,21 @@
     var controller=new AbortController(),timeout=setTimeout(function(){
 {% include "_js_api_errors.html" %}controller.abort();},15000);
     try{
-      var response=await fetch(new URL("messages",document.baseURI),{method:"POST",credentials:"same-origin",signal:controller.signal,headers:headers,body:JSON.stringify({from_workspace:from.dataset.workspace,from_project:from.dataset.project,to_workspace:to.dataset.workspace,to_project:to.dataset.project,to_agent:to.dataset.agent,subject:document.getElementById("message-subject").value,body:body.value})});
+      var response=await fetch(new URL("messages",document.baseURI),{method:"POST",credentials:"same-origin",signal:controller.signal,headers:headers,body:JSON.stringify(sent)});
       if(response.redirected)throw new Error({{ i18n.js("web-your-session-expired-sign-in-again-before-sending")|safe }});
       var data=await response.json();if(!response.ok)throw new Error(apiError(data,{{ i18n.js("web-the-message-could-not-be-queued")|safe }}));
       document.dispatchEvent(new Event("inbox:changed"));
-      result.className="send-success";result.textContent=(""+{{ i18n.js("web-message-queued-for")|safe }}+" ")+to.dataset.agent+". Reference: "+data.message_id;body.value="";document.getElementById("message-subject").value="";document.getElementById("message-count").textContent="0 / 8,000";
+      result.className="send-success";result.textContent=(""+{{ i18n.js("web-message-queued-for")|safe }}+" ")+sent.to_agent+". Reference: "+data.message_id;
+      // The sender can start another draft before this request finishes.
+      if(subject.value===sent.subject&&body.value===sent.body){
+        subject.value="";body.value="";document.getElementById("message-count").textContent="0 / 8,000";
+      }
       var link=document.createElement("a"),url=new URL("inbox",document.baseURI);url.searchParams.set("workspace",from.dataset.workspace);url.searchParams.set("project",from.dataset.project);url.searchParams.set("box","outbox");link.href=url.href;link.textContent={{ i18n.js("web-view-sent-messages")|safe }};result.appendChild(document.createTextNode(" "));result.appendChild(link);
     }catch(error){result.className="send-error";result.textContent=error.name==="AbortError"?{{ i18n.js("web-delivery-is-unconfirmed-check-sent-before-trying-again-to-avoid-a-duplicate")|safe }}:(error.message||{{ i18n.js("web-delivery-is-unconfirmed-check-sent-before-trying-again")|safe }});}
-    finally{clearTimeout(timeout);if(token)token.value="";sending=false;updateSendButton();result.focus();}
+    finally{
+      clearTimeout(timeout);if(token)token.value="";sending=false;updateSendButton();
+      if(document.activeElement!==subject&&document.activeElement!==body)result.focus();
+    }
   });
 })();
 </script>
