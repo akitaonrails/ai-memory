@@ -16,6 +16,9 @@ version in [`docs/changelog/`](docs/changelog/):
 - Kept the release heading link when viewing one version of the bundled
   changelog as HTML or Markdown. (#3411)
 
+- Stopped the Windows wiki watcher from rereading every page in a project
+  when saving one file also changed its parent directory's timestamp. (#3523)
+
 ## [3.8.6] - 2027-01-01
 
 ### Fixed
