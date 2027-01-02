@@ -595,6 +595,17 @@ const GEMINI_SENTINEL: &str = "SYNTHETIC_GEMINI_API_KEY_SENTINEL";
 
 /// Loopback stand-in for `POST /v1beta/decisions` (Gemini Decisions `score`).
 async fn gemini_decisions_responder() -> (String, Seen) {
+    gemini_decisions_responder_failing(&[]).await
+}
+
+/// Like `gemini_decisions_responder`, except that a request whose
+/// `x-goog-api-key` appears in `failing` gets that status and `{}`, so a test
+/// can fail one key and let another answer.
+async fn gemini_decisions_responder_failing(failing: &[(&str, u16)]) -> (String, Seen) {
+    let failing: Vec<(String, u16)> = failing
+        .iter()
+        .map(|(key, status)| ((*key).to_owned(), *status))
+        .collect();
     let seen: Seen = Arc::default();
     let recorded = seen.clone();
     let app = axum::Router::new().route(
@@ -602,6 +613,7 @@ async fn gemini_decisions_responder() -> (String, Seen) {
         axum::routing::post(
             move |headers: HeaderMap, body: axum::Json<serde_json::Value>| {
                 let recorded = recorded.clone();
+                let failing = failing.clone();
                 async move {
                     let api_key = headers
                         .get("x-goog-api-key")
@@ -610,7 +622,18 @@ async fn gemini_decisions_responder() -> (String, Seen) {
                         headers.get(axum::http::header::AUTHORIZATION).is_none(),
                         "Gemini Decisions must authenticate via x-goog-api-key, not Authorization"
                     );
+                    let status = failing
+                        .iter()
+                        .find(|(key, _)| api_key.as_deref() == Some(key.as_str()))
+                        .map(|(_, status)| *status);
                     recorded.lock().unwrap().push((api_key, body.0));
+                    if let Some(status) = status {
+                        return (
+                            StatusCode::from_u16(status).unwrap(),
+                            axum::Json(serde_json::json!({})),
+                        )
+                            .into_response();
+                    }
                     axum::Json(serde_json::json!({
                         "answers": {
                             "c1": {
@@ -638,6 +661,7 @@ async fn gemini_decisions_responder() -> (String, Seen) {
                             "total_tokens": 210
                         }
                     }))
+                    .into_response()
                 }
             },
         ),
@@ -845,10 +869,14 @@ impl CapturedLog {
     }
 
     fn lines_about_the_model_key(&self) -> Vec<String> {
+        self.lines_mentioning("gemini_decisions_model")
+    }
+
+    fn lines_mentioning(&self, needle: &str) -> Vec<String> {
         String::from_utf8(self.0.lock().unwrap().clone())
             .unwrap()
             .lines()
-            .filter(|line| line.contains("gemini_decisions_model"))
+            .filter(|line| line.contains(needle))
             .map(str::to_owned)
             .collect()
     }
@@ -958,6 +986,172 @@ async fn gemini_decisions_model_is_ignored_with_a_warning_by_other_rerankers() {
         assert_eq!(warnings.len(), 1, "{reranker:?}: {warnings:?}");
         assert!(
             warnings[0].contains("reranker is not `gemini-decisions`; it is ignored"),
+            "{reranker:?}: {warnings:?}"
+        );
+    }
+}
+
+const GEMINI_FALLBACK_SENTINEL: &str = "SYNTHETIC_GEMINI_FALLBACK_KEY_SENTINEL";
+
+/// A gateway whose `rerank_endpoint.api_key_env` credential is
+/// `GATEWAY_SENTINEL`, with `listed` as the fallback key variables. The
+/// ambient Gemini and OpenAI keys are present on purpose: neither may be sent.
+fn gemini_gateway_with_fallback_keys(url: &str, listed: &[&str]) -> Config {
+    Config {
+        gemini_decisions_fallback_api_key_envs: listed
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect(),
+        runtime_env: RuntimeEnv::with_process_env_for_tests(&[
+            ("GATEWAY_TEST_KEY", GATEWAY_SENTINEL),
+            ("GEMINI_FALLBACK_TEST_KEY", GEMINI_FALLBACK_SENTINEL),
+        ])
+        .and_openai_api_key_for_tests(SENTINEL)
+        .and_gemini_api_key_for_tests(GEMINI_SENTINEL),
+        ..endpoint_config(
+            "gemini-decisions",
+            format!("{url}/v1beta/decisions"),
+            "gateway/gemini-decision-alias",
+        )
+    }
+}
+
+/// Adversarial: when the `rerank_endpoint.api_key_env` credential fails in a
+/// way another key can answer, the same search moves to the listed key on the
+/// same gateway. The ambient `GEMINI_API_KEY` and `OPENAI_API_KEY` are never
+/// sent, and health records one rerank call.
+#[tokio::test]
+async fn gemini_decisions_gateway_falls_back_to_the_listed_keys_without_ambient_keys() {
+    let (url, seen) = gemini_decisions_responder_failing(&[(GATEWAY_SENTINEL, 429)]).await;
+    let health = ProviderHealth::default();
+    let config = gemini_gateway_with_fallback_keys(&url, &["GEMINI_FALLBACK_TEST_KEY"]);
+    let setup = configure(&config, fixture().await, &health).unwrap();
+    let stage = setup.server.rerank_stage().unwrap();
+    assert_eq!(rank(&stage).await, ["c", "b", "a"]);
+
+    let keys: Vec<Option<String>> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(key, _)| key.clone())
+        .collect();
+    for ambient in [GEMINI_SENTINEL, SENTINEL] {
+        assert!(
+            !keys.contains(&Some(ambient.to_owned())),
+            "an ambient key reached the gateway: {keys:?}"
+        );
+    }
+    assert_eq!(
+        keys,
+        [GATEWAY_SENTINEL, GEMINI_FALLBACK_SENTINEL].map(|key| Some(key.to_owned()))
+    );
+
+    let snapshot = health.snapshot();
+    let row = snapshot
+        .llm_workloads
+        .iter()
+        .find(|row| row.workload == LlmWorkload::Rerank)
+        .unwrap();
+    assert_eq!((row.calls, row.successes, row.errors), (1, 1, 0));
+}
+
+/// A listed variable that is unset stops startup on the direct path and on a
+/// gateway, naming the variable and never a key; with every listed variable
+/// set, both paths start.
+#[tokio::test]
+async fn gemini_decisions_fallback_keys_refuse_startup_when_a_listed_variable_is_unset() {
+    let listed = ["GEMINI_FALLBACK_TEST_KEY", "GEMINI_FALLBACK_UNSET"];
+    let gateway = gemini_gateway_with_fallback_keys("http://127.0.0.1:9", &listed);
+    let direct = Config {
+        rerank_endpoint: crate::config::RerankEndpointSettings::default(),
+        ..gemini_gateway_with_fallback_keys("http://127.0.0.1:9", &listed)
+    };
+    for config in [gateway, direct] {
+        let error = match configure(&config, fixture().await, &ProviderHealth::default()) {
+            Ok(_) => panic!("an unset fallback key variable must refuse startup"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(
+            error.contains("gemini_decisions_fallback_api_key_envs names GEMINI_FALLBACK_UNSET"),
+            "{error}"
+        );
+        for secret in [
+            GATEWAY_SENTINEL,
+            GEMINI_FALLBACK_SENTINEL,
+            GEMINI_SENTINEL,
+            SENTINEL,
+        ] {
+            assert!(!error.contains(secret), "{error}");
+        }
+
+        let all_set = Config {
+            gemini_decisions_fallback_api_key_envs: vec![listed[0].to_owned()],
+            ..config
+        };
+        let setup = configure(&all_set, fixture().await, &ProviderHealth::default())
+            .expect("fallback keys whose variables are set must start");
+        assert_eq!(
+            setup.server.rerank_stage().unwrap().reranker().name(),
+            "gemini-decisions"
+        );
+    }
+}
+
+/// Adversarial: a loopback gateway without `rerank_endpoint.api_key_env` gets
+/// no credential, and fallback keys would start sending it one, so they refuse
+/// startup; without them the same gateway starts.
+#[tokio::test]
+async fn gemini_decisions_fallback_keys_refuse_startup_with_a_keyless_gateway() {
+    let mut config =
+        gemini_gateway_with_fallback_keys("http://127.0.0.1:9", &["GEMINI_FALLBACK_TEST_KEY"]);
+    config.rerank_endpoint.api_key_env = None;
+    let error = match configure(&config, fixture().await, &ProviderHealth::default()) {
+        Ok(_) => panic!("fallback keys on a keyless gateway must refuse startup"),
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(
+        error.contains("Gemini Decisions fallback API keys need a primary credential"),
+        "{error}"
+    );
+    for secret in [
+        GATEWAY_SENTINEL,
+        GEMINI_FALLBACK_SENTINEL,
+        GEMINI_SENTINEL,
+        SENTINEL,
+    ] {
+        assert!(!error.contains(secret), "{error}");
+    }
+
+    config.gemini_decisions_fallback_api_key_envs.clear();
+    configure(&config, fixture().await, &ProviderHealth::default())
+        .expect("a keyless loopback gateway without fallback keys must start");
+}
+
+/// Any reranker other than `gemini-decisions` (or none) ignores the list with
+/// one startup warning and never reads the variables it names, so an unset
+/// one stops nothing.
+#[tokio::test]
+async fn gemini_decisions_fallback_keys_are_ignored_with_a_warning_by_other_rerankers() {
+    for reranker in [Some("decisions-choice"), None] {
+        let config = Config {
+            reranker: reranker.map(str::to_owned),
+            gemini_decisions_fallback_api_key_envs: vec!["GEMINI_FALLBACK_UNSET".into()],
+            ..choice_config("http://127.0.0.1:9", 20)
+        };
+        let fixture = fixture().await;
+        let log = CapturedLog::default();
+        let guard = log.install();
+        let setup = configure(&config, fixture, &ProviderHealth::default())
+            .expect("an ignored fallback key list must not stop startup");
+        drop(guard);
+        if let Some(stage) = setup.server.rerank_stage() {
+            assert_eq!(stage.reranker().model(), "gpt-6-luna");
+        }
+        let warnings = log.lines_mentioning("gemini_decisions_fallback_api_key_envs");
+        assert_eq!(warnings.len(), 1, "{reranker:?}: {warnings:?}");
+        assert!(
+            warnings[0].contains("WARN")
+                && warnings[0].contains("reranker is not `gemini-decisions`; it is ignored"),
             "{reranker:?}: {warnings:?}"
         );
     }
