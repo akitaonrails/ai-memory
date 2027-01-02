@@ -83,7 +83,7 @@ version in [`docs/changelog/`](docs/changelog/):
   those of a store upgraded with data as owed once). Those bytes are
   reported by every later run until `--compact`, or another
   compaction, removes them. Root-only on a multi-user
-  server; see `docs/lifecycle-ops.md`. (#3279)
+  server; see `docs/lifecycle-ops.md`. (#3279, #3527)
 - Added a truncation report to `message send` and `POST /messages/send`.
   When the server shortens the body, subject or evidence, the sender now
   sees the original and stored character counts for each affected field. (#2411, #3210)
@@ -212,11 +212,6 @@ version in [`docs/changelog/`](docs/changelog/):
   another project or another operator's run imported them. A purge is refused with `409` while a managed run holds the
   session, and a later sync of a purged session stores nothing. A message that
   another project has not read yet is deleted too. (#3279)
-
-- Fixed `ai-memory redact --rescrub` staging a rewritten hook ledger under a
-  name that checkpoints did not skip. A server killed during the rewrite left
-  that copy behind, and the next full checkpoint committed raw ledger text to
-  the wiki's git history. (#3527)
 
 - Fixed the TypeScript SDK's `api.search` and `api.searchExplain` treating
   `null` filters and limits as the string `"null"` on GET requests. JavaScript
