@@ -865,7 +865,11 @@ export class MessagesNamespace {
     requireText(a.body, "body", where);
     if (a.expiresAt !== undefined) requireText(a.expiresAt, "expiresAt", where);
     if (a.toEnvironment !== undefined) requireText(a.toEnvironment, "toEnvironment", where);
-    if (a.broadcast === true && a.toSession !== undefined) {
+    const broadcast = a.broadcast ?? false;
+    if (typeof broadcast !== "boolean") {
+      throw new ArgumentError(`${where}: broadcast must be a boolean or null`);
+    }
+    if (broadcast && a.toSession !== undefined) {
       throw new ArgumentError(`${where}: broadcast cannot be combined with toSession`);
     }
     const decoded = await this.#core.invoke(
@@ -877,7 +881,7 @@ export class MessagesNamespace {
         to_session: a.toSession,
         to_environment: a.toEnvironment,
         expires_at: a.expiresAt,
-        broadcast: a.broadcast === true ? true : undefined,
+        broadcast: broadcast ? true : undefined,
         from_workspace: from.workspace,
         from_project: from.project,
         from_agent: a.fromAgent,

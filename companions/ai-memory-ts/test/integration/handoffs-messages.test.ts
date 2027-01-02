@@ -155,6 +155,21 @@ describe("messages against a real server", () => {
     assert.equal(cancelled.cancelled, 2);
   });
 
+  it("keeps a malformed broadcast out of the queue and delivers a valid one to both sessions", async () => {
+    const to = { workspace: "it-hm", project: "announcements" };
+    const first = await server.seedSession(to.workspace, to.project, "first-reader");
+    const second = await server.seedSession(to.workspace, to.project, "second-reader");
+    const mail = { to, body: "main moved" };
+    await assert.rejects(root.messages.send({ ...mail, broadcast: "true" } as never), ArgumentError);
+    assert.deepEqual((await root.messages.list({ scope: to })).messages, []);
+
+    const sent = await root.messages.send({ ...mail, broadcast: true });
+    for (const sessionId of [first, second]) {
+      const { message } = await root.messages.pop({ scope: to, sessionId });
+      assert.equal(message?.id, sent.messageId);
+    }
+  });
+
   it("an unknown recipient is refused, not created", async () => {
     await assert.rejects(
       root.messages.send({ to: { workspace: "it-hm", project: "nobody" }, body: "x" }),

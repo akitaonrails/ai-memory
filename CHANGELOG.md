@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the TypeScript SDK sending an ordinary message when a JavaScript
+  caller passed a string such as `"true"` for `broadcast`. The SDK now
+  rejects the call before queuing a message. (#3572)
+
 ## [3.8.7] - 2027-01-02
 
 ### Fixed

@@ -960,6 +960,19 @@ describe("handoffs", () => {
 });
 
 describe("messages", () => {
+  it("rejects an invalid broadcast flag before queueing ordinary mail", async () => {
+    const { server, memory } = setup();
+    server.tools.set("memory_message_send", () => ({ message_id: payloads.MESSAGE_ID }));
+    const mail = { to: OTHER, body: "main moved" };
+    for (const broadcast of ["true", "false", 1, 0]) {
+      await assert.rejects(memory.messages.send({ ...mail, broadcast } as never), ArgumentError);
+    }
+    assert.equal(server.requests.length, 0);
+
+    await memory.messages.send({ ...mail, broadcast: null } as never);
+    assert.equal(server.lastArgs()["broadcast"], undefined);
+  });
+
   it("send marks broadcast mail and refuses it with toSession", async () => {
     const { server, memory } = setup();
     server.tools.set("memory_message_send", () => ({

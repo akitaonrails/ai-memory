@@ -226,7 +226,12 @@ await memory.messages.send({
 const { message } = await memory.messages.pop({ scope: { workspace: "acme", project: "infra" } });
 ```
 
-The recipient project must already exist. Each message is popped once.
+The recipient project must already exist. By default, the first session to
+pop a message takes it. To let each eligible session pop it once, pass
+`broadcast: true` to `messages.send` and `sessionId` to `messages.pop`.
+For JavaScript callers, `broadcast: null` keeps the default. A string such
+as `"true"` raises `ArgumentError` before the SDK sends a request.
+
 `messages.list` inspects pending mail without claiming (`afterId` pages past
 large queues), and `messages.cancel` retracts what this project sent. Sending into or popping a
 restricted project's inbox needs `write` access on it
