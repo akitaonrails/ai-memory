@@ -7064,10 +7064,10 @@ async fn web_inbox_marks_broadcast_mail() {
     assert_eq!(body.matches(note).count(), 1, "{body}");
 }
 
-/// The inbox page shows a sender-declared intent (#2986) and nothing for
-/// mail sent without one.
+/// Received and Sent show the sender's classification and any evidence
+/// (#1428) alongside the optional intent (#2986).
 #[tokio::test]
-async fn web_inbox_shows_the_senders_declared_intent() {
+async fn web_inbox_shows_the_senders_declared_intent_and_evidence() {
     let (_tmp, store, wiki) = setup().await;
     let ws = store
         .writer
@@ -7089,6 +7089,7 @@ async fn web_inbox_shows_the_senders_declared_intent() {
     let (status, body) = get_text(&web, "/inbox?workspace=default&project=recipient", None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(!body.contains("Sender intent:"), "{body}");
+    assert!(!body.contains("Sender evidence"), "{body}");
     store
         .writer
         .insert_message(sanitized(ai_memory_core::NewAgentMessage {
@@ -7103,21 +7104,31 @@ async fn web_inbox_shows_the_senders_declared_intent() {
             to_session: None,
             subject: Some("Rerun".to_owned()),
             body: "please rerun the tests".to_owned(),
-            nature: ai_memory_core::MessageNature::Unknown,
+            nature: ai_memory_core::MessageNature::Measured,
             intent: Some(ai_memory_core::MessageIntent::ActionRequested),
             to_environment: None,
-            evidence: None,
+            evidence: Some("suite <unit>\n2 failures".to_owned()),
             expires_at: None,
             broadcast: false,
         }))
         .await
         .unwrap();
-    let (_, body) = get_text(&web, "/inbox?workspace=default&project=recipient", None).await;
-    assert_eq!(
-        body.matches("Sender intent: action_requested").count(),
-        1,
-        "{body}"
-    );
+    for path in [
+        "/inbox?workspace=default&project=recipient",
+        "/inbox?workspace=default&project=sender&box=outbox",
+    ] {
+        let (status, body) = get_text(&web, path, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.matches("Sender intent: action_requested").count(), 1);
+        assert_eq!(body.matches("Sender classification: measured").count(), 1);
+        assert_eq!(body.matches("Sender classification: unknown").count(), 1);
+        assert_eq!(body.matches("Sender evidence").count(), 1);
+        assert!(body.contains("suite &lt;unit&gt;\n2 failures"));
+        // The resume editor reads the body, so evidence must stay separate.
+        assert!(body.contains(r#"<p class="message-body">please rerun the tests</p>"#));
+    }
+    let (_, empty) = get_text(&web, "/inbox?workspace=default&project=sender", None).await;
+    assert!(!empty.contains("2 failures"));
 }
 
 /// The inbox page names the environment that alone may collect a message

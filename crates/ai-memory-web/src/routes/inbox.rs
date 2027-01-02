@@ -278,6 +278,8 @@ pub(crate) async fn handler(
                 environment: m.to_environment.map(String::from).unwrap_or_default(),
                 expires: m.expires_at.map(|at| at.to_string()).unwrap_or_default(),
                 broadcast: m.broadcast,
+                nature: m.nature.as_str(),
+                evidence: m.evidence,
                 intent: m
                     .intent
                     .map(|intent| intent.as_str().to_owned())

@@ -33,6 +33,9 @@ version in [`docs/changelog/`](docs/changelog/):
   sessions. The extension keeps MCP tools registered but skips capture and
   handoff requests in copies marked with `T3_PI_CACHE_SESSION_ID`. (#3534)
 
+- Fixed the Received and Sent views in `/web/inbox` omitting the sender's
+  classification and supporting evidence when expanding a message. (#3556)
+
 ## [3.8.6] - 2027-01-01
 
 ### Fixed
