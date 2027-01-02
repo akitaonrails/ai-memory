@@ -147,8 +147,11 @@ from hook paths.
    transaction.
    If a harness is cut off before `SessionEnd`, the next `SessionStart` also
    looks for the most recently active substantive open session in the same
-   project and ownership boundary. It renders a read-only recovery snapshot
-   from the newest 64 stored observations, capped at 6,000 characters. A
+   project and ownership boundary. An ended session counts as open only for
+   work after its end that its close count (`ended_observation_count`) does
+   not already cover, so a timestamp repair cannot reopen it. It renders a
+   read-only recovery snapshot from the newest 64 stored observations, capped
+   at 6,000 characters. A
    handoff that covers the newest work suppresses the snapshot, and when a
    handoff is delivered, other uncovered work stays a metadata-only pointer.
    The source stays open (parallel agents are valid), no extra handoff row is
@@ -160,7 +163,9 @@ from hook paths.
    that summary into a richer durable page or fans out into a
    multi-page batch under `concepts/`, `decisions/`, `gotchas/`. Consolidation
    prompts preserve the source material's dominant natural language and ask
-   the model to connect related pages with path-based wikilinks. The existing
+   the model to connect related pages with path-based wikilinks. The
+   auto-improve reviewer prompt carries the same guidance and names the
+   existing pages its input lists as link targets. The existing
    titles block pairs each title with its project-relative path. A title
    and path that do not fit the block's budget are omitted together.
    When the model still links a page by its title (`[[Rotate service logs]]`),
@@ -258,7 +263,11 @@ from hook paths.
    the hit shows the page's own snippet. If
    compiled wiki pages miss entirely in default, explicit project, or explicit
    `scopes` mode, bounded raw observation FTS returns fallback `raw_hits`, from
-   sessions the caller may read under that same rule. Hits only the vector
+   sessions the caller may read under that same rule. The primary and CJK
+   indexes search between the project's first and last observation rowids
+   in one read snapshot. Other projects can write inside that range, so
+   both queries still check workspace, project and session owner.
+   Hits only the vector
    streams (or graph neighbours of theirs) found count as a miss here: those
    streams have no similarity floor and answer every query once a page has an
    embedding;
@@ -280,7 +289,10 @@ from hook paths.
    scope, using observation-sized transactions. Calls and `session_usage` are
    retained. Dry-run counts without deleting. Zero disables it.
 7. The forget sweep runs on demand and on the server's `[maintenance]`
-   schedule: pages past their frontmatter `expires_at:` TTL are
+   schedule. It scans current pages in path order, releasing the reader
+   between batches of 1,024. Each batch sees a fresh snapshot. Pages added
+   behind the cursor or beyond the initial last path wait for the next pass.
+   Pages past their frontmatter `expires_at:` TTL are
    hard-deleted through the wiki layer (file + rows, pin or not);
    pages with `retention < cold_threshold` are evicted through the wiki layer,
    which removes the authoritative file and leaves a decay tombstone;
@@ -364,7 +376,8 @@ newest prompt, tool, stop or compaction observation over the last seven days
 (`ReaderPool::recent_session_activity`, owner-filtered on the session row). It
 adds a notice when the newest one is not the receiver's own session, neither
 ended nor wrote a handoff after that work (a per-turn checkpoint baton covers
-the turn it closed), and is newer than both the receiver's own work and any
+the turn it closed; work the session's close count already covers counts as
+ended), and is newer than both the receiver's own work and any
 handoff being delivered. The notice carries only the agent kind, session id, age and
 scope names, never captured text, and points at
 `memory_read_session_observations`. A client that re-fetches on every prompt
@@ -424,7 +437,9 @@ lookup, and a project the capture would claim or promote is reported under the
 name it will carry. It creates, claims, renames, caches and publishes nothing,
 so a scope no capture has opened is a `404`. The caller needs Read on the
 project; a refusal is a `403` that names no project. A `managed_run` query is
-a `400`. The Hermes plugin, which reads through the name-keyed `/api/v1`
+a `400`, as are marker aliases the capture would drop. Empty `workspace` and
+`project` values and a `project_src` without a `project` are ignored, as the
+capture ignores them. The Hermes plugin, which reads through the name-keyed `/api/v1`
 routes, asks it after its session-start capture and keeps its local guess
 when the answer is not a `200`.
 
@@ -783,6 +798,7 @@ prunable rather than only after it ages in place.
 | `observations_cjk_fts` | Derived unigram/bigram companion for unspaced CJK observation text and its normalized Arabic-script runs; V114 rebuilds the rows of Arabic text stored before #2426 (#2439). It follows the same transactional write, scope, owner-visibility, raw fallback, timeline, and session-vote boundaries as `observations_fts`. |
 | `workstreams`, `managed_runs`, `workstream_native_sessions` | Optional lease state plus per-harness native source and delivery cursors for `ai-memory run`. |
 | `workstream_events`, `workstream_events_fts` | Append-only normalized visible transcript events and full-text search; immutable sanitized source batches also live under `raw/workstreams/`. |
+| `workstream_events` session index | V133 (#3364) indexes `(agent_kind, native_session_id, workstream_id)` so `purge-session` and its preview can list one harness's native sessions from the index and fetch events by all three keys. |
 | `links` | Wikilink / markdown cross-references. `to_page_id` (a global PageId) is nullable for unresolved forward links. `to_workspace` / `to_project` carry a cross-project scope (NULL = the source page's own project). A bare Markdown link on a nested page stores the root or the sibling page it resolves to; when a page appears or disappears, the writer re-extracts the links of the same-project pages that depend on it in that transaction (`relink.rs`, #2954). |
 | `handoffs` | Typed cross-agent handoff records (open / accepted / expired). V101 `manual` marks a `memory_handoff_begin` handoff, which may now carry the caller's own session (#2014); a row with `manual = 1` or no `from_session_id` is manual: project-wide for cwd matching, preferred at delivery, and never refreshed or swept as an automatic baton. V129 `scope_inferred` records whether the project of a manual handoff was guessed (1) or named, matched or taken from the caller's session (0); NULL means not recorded (#2620). |
 | `page_embeddings` | Optional vector rows for latest pages, with `(provider, model, dim)` denormalised so hybrid search can ignore stale vectors after an embedding config change and report missing-embedding diagnostics. |
@@ -1194,6 +1210,12 @@ once and hands the same embedder and rerank stage to the MCP server and to
 `LlmSlotScheduler` for LLM-backed rerankers) is shared, so the web search cannot
 add provider calls past it. A search with no scope stays the cross-project FTS5
 ranker, as `memory_query(global=true)` is.
+
+For long prompts (an estimated 128 terms or more), the page search orders
+`pages_fts` matches by rank and then rowid. This lets SQLite filter by
+scope, version and expiry before sorting. Shorter queries keep FTS5's
+native rank ordering. Both paths keep repeated terms and their BM25 weight.
+
 `/web/search` takes `kind` and `tier` filters, while `memory_query` and scoped
 `GET`/`POST /api/v1/search` (`#2492`) take `kind`, `tier`, literal `path_prefix`,
 and exact `tag` filters. Every stream applies its `PageFilter` in its own query,
@@ -1258,6 +1280,7 @@ purge-project               rename-project       move-project
 merge-project               move-session          uninstall
 upgrade                     auth                  user
 completions                 handoffs             purge-session
+consolidate-backfill
 backfill-session-summaries
 compact                     api-key              export-okf
 message                     doctor               backfill
@@ -1388,7 +1411,10 @@ that touch the relevant area.
    cognee #2840.)
 8. **`{provider, model, dim}` denormalised next to every embedding.**
    Warn and ignore stale vectors on mismatch until re-embedding completes.
-   (agentmemory #469.)
+   (agentmemory #469.) A model rename the provider documents as keeping the
+   embedding space is not a mismatch: the table in `ai-memory-llm::google`
+   (`gemini-embedding-2-preview` -> `gemini-embedding-2`) lets `serve` relabel
+   those rows through the writer at startup instead of re-embedding them.
 9. **Live-process check before direct-disk lifecycle ops.** `ai-memory reset`,
    `restore`, `reindex`, and `uninstall --purge-data` consult `sysinfo`; the
    uninstall guard is conditional on `--purge-data`. `backup` is a thin HTTP
@@ -1432,7 +1458,7 @@ vars prefixed `AI_MEMORY_*`; lists such as `[[llm_fallbacks]]` are config-only.
 
 ```toml
 language = "en"                    # human-facing terminal language: "en", "pt-BR",
-                                   # "es-AR" or "zh-CN"; --language overrides it. JSON,
+                                   # "es-AR", "zh-CN" or "tr"; --language overrides it. JSON,
                                    # MCP and stored content keep their format
                                    # (docs/localization.md)
 bind = "127.0.0.1:49374"
@@ -1674,7 +1700,8 @@ enabled = false                  # true: skip low-information session pages from
                                  # never delete); zero-LLM. false = no filtering.
 # min_chars = 16                 # near-empty floor (non-whitespace chars)
 # min_entropy_bits_per_char = 2.0
-# max_repetition_ratio = 0.7     # 1 - distinct/total tokens above this ⇒ skip
+# max_repetition_ratio = 0.7     # 1 - distinct/total tokens above this ⇒ skip,
+                                 # if the text has fewer than 32 distinct tokens
 # repetition_min_tokens = 6      # repetition check applies only above this
 
 [retrieval]                       # ranking signals; observation_stream and tool_result_weight are on by default
@@ -1725,7 +1752,8 @@ tool_result_weight = 0.85          # bounded authority multiplier (0.0..=1.0; 1.
                                   # this is not a ranking signal). Omit the whole section for
                                   # byte-identical behaviour on every existing install.
 # stopwords = []                  # words dropped from a bare natural-language FTS query
-                                  # before the OR-join. Three states:
+                                  # before the OR-join. The CJK and Arabic index uses the
+                                  # same list before splitting or normalizing terms. Three states:
                                   #   - key absent (the default): the built-in English list
                                   #     (a/an/and/the/…, ~60 entries) — unchanged behaviour.
                                   #   - stopwords = []: disables the filter entirely, English
@@ -1935,6 +1963,7 @@ AI_MEMORY_RERANKER         optional `local` (alias `hs-rerank-1`), `llm`,
                            `decisions-choice`, `gemini-decisions`, or `rerank-api`; reranks
                            project/scopes query candidates
 AI_MEMORY_RERANK_LLM_FORMAT optional reply shape for reranker=llm: `indexed` (default) or `array`
+AI_MEMORY_GEMINI_DECISIONS_MODEL optional model for direct reranker=gemini-decisions (default `gemini-decision-1`)
 AI_MEMORY_RERANK_TIMEOUT_SECS optional rerank budget in seconds (default 20, minimum 1)
 AI_MEMORY_RERANK_OVERFETCH optional rerank candidates per requested hit (default 3, 1..=3)
 COPILOT_GITHUB_TOKEN       optional GitHub token for copilot
@@ -1996,7 +2025,9 @@ deadline.
 table (`consolidation`, `bootstrap`, `auto_improve`, `experience`, `dream`,
 `lint`, `profile`, `rerank`, `query_answer`) builds its own primary (including
 optional per-task `headers`, `#2553`) and `fallbacks` chain at startup with the
-same validation and credential rules.
+same validation and credential rules. Each candidate's reasoning effort is its
+own `reasoning_effort`, else the task's, else `llm_reasoning_effort`, fixed when
+the chain is built.
 `ai_memory_llm::LlmProviders::get(workload)` returns that chain or, for a task
 without a table, the shared default chain. A task chain never appends the
 global fallbacks or inherits the global endpoint, and a task table works with

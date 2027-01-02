@@ -65,6 +65,10 @@ pub(crate) struct ProjectRow {
     pub(crate) project_name: String,
     pub(crate) page_count: u64,
     pub(crate) last_updated: Option<String>,
+    // The picker needs session activity, but list-projects serializes this
+    // row directly and has a page-only timestamp in its JSON contract.
+    #[serde(default, skip_serializing)]
+    pub(crate) last_activity: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +94,7 @@ struct Candidate {
     source: CandidateSource,
     page_count: Option<u64>,
     last_updated: Option<String>,
+    last_activity: Option<jiff::Timestamp>,
     activity_us: Option<i64>,
 }
 
@@ -103,7 +108,10 @@ impl Candidate {
         match self.page_count {
             Some(count) => format!(
                 "{} | {count} page{} | {path}",
-                humanize_age(self.last_updated.as_deref()),
+                self.last_activity.map_or_else(
+                    || humanize_age(self.last_updated.as_deref()),
+                    |then| super::humanize_age_secs((jiff::Timestamp::now() - then).as_secs()),
+                ),
                 if count == 1 { "" } else { "s" }
             ),
             None => format!("local only | {path}"),
@@ -442,11 +450,16 @@ fn candidate_from(
     row: Option<&ProjectRow>,
     local_activity: Option<&str>,
 ) -> Candidate {
+    let last_activity = row
+        .and_then(|row| row.last_activity.as_deref())
+        .and_then(|raw| raw.parse::<jiff::Timestamp>().ok());
     Candidate {
         workspace,
         project,
-        activity_us: row
-            .and_then(|row| timestamp_us(row.last_updated.as_deref()))
+        last_activity,
+        activity_us: last_activity
+            .map(jiff::Timestamp::as_microsecond)
+            .or_else(|| row.and_then(|row| timestamp_us(row.last_updated.as_deref())))
             .or_else(|| timestamp_us(local_activity))
             .or_else(|| directory_modified_us(&path)),
         page_count: row.map(|row| row.page_count),
@@ -464,6 +477,7 @@ fn push_candidate(candidates: &mut Vec<Candidate>, candidate: Candidate) {
         if existing.page_count.is_none() && candidate.page_count.is_some() {
             existing.page_count = candidate.page_count;
             existing.last_updated = candidate.last_updated;
+            existing.last_activity = candidate.last_activity;
             existing.activity_us = candidate.activity_us;
         }
         return;
@@ -1384,6 +1398,43 @@ mod tests {
     }
 
     #[test]
+    fn show_uses_recent_session_activity_for_order_and_age() {
+        let now = jiff::Timestamp::now().to_string();
+        let page = "2020-01-01T00:00:00Z";
+        let recent = now.as_str();
+        for (activity, updated, expected) in [
+            (Some(recent), Some(page), recent),
+            (Some(recent), None, recent),
+            (None, Some(page), page),
+            (Some("invalid"), Some(page), page),
+        ] {
+            let mut data = serde_json::json!({
+                "workspace_name": "default", "project_name": "app",
+                "page_count": u64::from(updated.is_some()), "last_updated": updated,
+            });
+            if let Some(raw) = activity {
+                data["last_activity"] = raw.into();
+            }
+            let row: ProjectRow = serde_json::from_value(data).unwrap();
+            let picked = candidate_from(
+                PathBuf::from("checkout"),
+                "default".to_owned(),
+                "app".to_owned(),
+                CandidateSource::Registry,
+                Some(&row),
+                Some("2019-01-01T00:00:00Z"),
+            );
+            assert_eq!(picked.activity_us, timestamp_us(Some(expected)));
+            let age = humanize_age(Some(expected));
+            assert!(picked.detail().starts_with(&age), "{}", picked.detail());
+            assert_eq!(picked.last_updated.as_deref(), updated);
+            // list-projects serializes this same row directly.
+            let json = serde_json::to_value(row).unwrap();
+            assert!(json.get("last_activity").is_none());
+        }
+    }
+
+    #[test]
     fn registry_activity_orders_projects_when_server_metadata_is_unavailable() {
         let timestamp = "2026-08-01T12:00:00Z";
         let candidate = candidate_from(
@@ -1543,6 +1594,7 @@ mod tests {
             source: CandidateSource::Scan,
             page_count: None,
             last_updated: None,
+            last_activity: None,
             activity_us: None,
         };
         std::fs::write(
@@ -1575,6 +1627,7 @@ mod tests {
             source: CandidateSource::Registry,
             page_count: None,
             last_updated: None,
+            last_activity: None,
             activity_us: None,
         };
         let scope = |project: &str| ManagedProjectScope {

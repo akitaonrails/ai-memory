@@ -11,7 +11,7 @@
 //! and can fall back to the stored OIDC device-flow token used by native hooks.
 
 use std::fmt;
-use std::io::{BufWriter, Read as _, Seek as _, Write as _};
+use std::io::{BufRead as _, BufReader, BufWriter, Read as _, Seek as _, Write as _};
 use std::path::Path;
 use std::time::Duration;
 
@@ -965,11 +965,29 @@ fn probe_failure_cause(error: &reqwest::Error) -> String {
     }
 }
 
+/// Check the tar records and the gzip trailer in one pass without extracting
+/// files. A gateway can gzip its own HTML response, so a good CRC alone is
+/// insufficient. A valid empty tar still contains a zero block.
+fn check_downloaded_archive(reader: impl std::io::Read) -> std::io::Result<()> {
+    let mut decoded = BufReader::new(flate2::read::GzDecoder::new(reader));
+    if decoded.fill_buf()?.is_empty() {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    let mut archive = tar::Archive::new(decoded);
+    // Let tar handle long names and sparse files while skipping file bodies.
+    for entry in archive.entries()? {
+        entry?;
+    }
+    // Tar stops at the first zero block, before gzip verifies its trailer.
+    std::io::copy(&mut archive.into_inner(), &mut std::io::sink())?;
+    Ok(())
+}
+
 /// POST an empty body to `<endpoint>{path}`, streaming the response to `dest`.
 ///
-/// Intended for routes returning gzip archives, such as `POST /admin/backup`.
+/// Intended for routes returning gzipped tar archives, such as `POST /admin/backup`.
 /// On non-2xx the response body is consumed and returned as an error string.
-/// A complete download that is a valid gzip stream atomically replaces the
+/// A complete download that passes the tar and gzip checks atomically replaces the
 /// destination path and returns the number of bytes written. A destination
 /// symlink is replaced rather than modifying the file it points to. Replacement
 /// symlinks and new destinations use private permissions; only existing regular
@@ -978,7 +996,7 @@ fn probe_failure_cause(error: &reqwest::Error) -> String {
 /// # Errors
 /// Returns an error when the connection fails, the response is non-2xx,
 /// the body cannot be read or written, the gzip signature is missing, or the
-/// gzip stream is corrupt or truncated.
+/// tar or gzip stream is corrupt or truncated.
 pub async fn post_to_file(endpoint: &ServerEndpoint, path: &str, dest: &Path) -> Result<u64> {
     let client = http_client();
     let url = endpoint.build_url(path);
@@ -1021,18 +1039,13 @@ pub async fn post_to_file(endpoint: &ServerEndpoint, path: &str, dest: &Path) ->
     if signature != GZIP_SIGNATURE {
         anyhow::bail!("{}", endpoint.i18n.text("cli-archive-download-not-gzip"));
     }
-    // The signature only proves the first bytes; a complete body can still
-    // carry a corrupt CRC or a truncated trailer, which `restore` would reject
-    // after this archive had already replaced a usable one. Decode the staged
-    // file to its end — that validates the CRC and length trailer — before the
-    // rename. Bounded memory: the inflated output streams into a sink (#2206).
+    // Check the staged file before it can replace a usable archive (#2206).
     {
         let staged = temporary.as_file_mut();
         staged
             .rewind()
             .context(endpoint.i18n.text("cli-archive-download-reading-signature"))?;
-        let mut decoder = flate2::read::GzDecoder::new(std::io::BufReader::new(staged));
-        std::io::copy(&mut decoder, &mut std::io::sink())
+        check_downloaded_archive(staged)
             .context(endpoint.i18n.text("cli-archive-download-corrupt-gzip"))?;
     }
     // Keep the staged file private until the complete response passes the check.
@@ -2945,11 +2958,41 @@ mod tests {
         encoder.finish().unwrap()
     }
 
-    /// A complete `200` whose gzip body is valid is persisted, replacing a
+    fn tar_body() -> Vec<u8> {
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        let content = b"hello\n";
+        header.set_size(content.len() as u64);
+        tar.append_data(&mut header, "wiki/example.md", &content[..])
+            .unwrap();
+        tar.into_inner().unwrap()
+    }
+
+    #[tokio::test]
+    async fn post_to_file_rejects_invalid_tar_inside_valid_gzip() {
+        let tar = tar_body();
+        // A gateway page, an empty gzip stream, and a tar cut inside its file.
+        for payload in [b"<html>Maintenance</html>".as_slice(), b"", &tar[..513]] {
+            for path in ["/admin/backup", "/admin/export-okf"] {
+                let url = archive_server(gzip(payload)).await;
+                let endpoint = ServerEndpoint::from_pair(Some(url), None);
+                let temp = tempfile::tempdir().unwrap();
+                let dest = temp.path().join("saved.tar.gz");
+                let previous = gzip(&tar);
+                std::fs::write(&dest, &previous).unwrap();
+
+                let err = post_to_file(&endpoint, path, &dest).await.unwrap_err();
+                assert!(format!("{err:#}").contains("tar"), "{err:#}");
+                assert_eq!(std::fs::read(&dest).unwrap(), previous);
+            }
+        }
+    }
+
+    /// A complete `200` with a valid tar.gz body is persisted, replacing a
     /// previous archive — the control the corruption cases are measured against.
     #[tokio::test]
     async fn post_to_file_persists_a_valid_gzip_archive() {
-        let good = gzip(b"wiki/example.md\nhello\n");
+        let good = gzip(&tar_body());
         let url = archive_server(good.clone()).await;
         let endpoint = ServerEndpoint::from_pair(Some(url), None);
         let temp = tempfile::tempdir().unwrap();
@@ -2968,7 +3011,7 @@ mod tests {
     /// would have replaced it with bytes `restore` then refuses.
     #[tokio::test]
     async fn post_to_file_rejects_a_corrupt_gzip_and_keeps_the_previous_archive() {
-        let mut bad = gzip(b"wiki/example.md\nhello\n");
+        let mut bad = gzip(&tar_body());
         let crc_byte = bad.len() - 8;
         bad[crc_byte] ^= 1;
         let url = archive_server(bad).await;
@@ -2991,7 +3034,7 @@ mod tests {
     /// rejected and the previous archive survives (#2206).
     #[tokio::test]
     async fn post_to_file_rejects_a_truncated_gzip_trailer_and_keeps_the_previous_archive() {
-        let full = gzip(b"wiki/example.md\nhello\n");
+        let full = gzip(&tar_body());
         let truncated = full[..full.len() - 8].to_vec();
         let url = archive_server(truncated).await;
         let endpoint = ServerEndpoint::from_pair(Some(url), None);

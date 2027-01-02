@@ -19,6 +19,9 @@ fn run(home: &Path, args: &[&str]) -> Output {
         .args(args)
         .env("HOME", home)
         .env("USERPROFILE", home)
+        // An unwritable data dir sends the log file to the temp dir instead;
+        // keep that copy inside this test's directory.
+        .env("TMPDIR", home)
         .output()
         .unwrap()
 }

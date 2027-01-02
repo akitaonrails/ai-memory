@@ -24,7 +24,7 @@ fn names_word(text: &str, word: &str) -> bool {
 #[test]
 fn assistant_capture_help_and_rejection_include_antigravity_and_pi() {
     let temp = tempfile::tempdir().unwrap();
-    for language in ["en", "pt-BR", "es-AR", "zh-CN"] {
+    for language in ["en", "pt-BR", "es-AR", "zh-CN", "tr"] {
         let installer = || {
             let mut command = super::e2e_support::hermetic(BIN);
             command
@@ -1000,6 +1000,23 @@ async fn check_diff_accepts_a_closed_stdout(#[case] output_flags: &[&str]) {
     assert!(output.stderr.is_empty(), "{output:?}");
 }
 
+#[rstest::rstest]
+#[case::saved(&[])]
+#[case::preview(&["--dry-run"])]
+#[tokio::test]
+async fn lint_accepts_a_closed_stdout(#[case] flags: &[&str]) {
+    let fixture = Fixture::json(
+        "/admin/lint",
+        json!({"findings": [{"kind": "broken_link", "severity": "warning"}]}),
+    )
+    .await;
+    let mut args = vec!["lint", "--workspace", "ws", "--project", "proj", "--no-llm"];
+    args.extend_from_slice(flags);
+    let output = run_with_closed_stdout(&fixture.url, &args).await;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
 /// A popped message is already claimed and there is no unclaim, so a closed
 /// stdout must neither panic (exit 101) nor pass for success: the output goes
 /// to stderr and the command fails naming the claimed id (#3292).
@@ -1023,6 +1040,56 @@ async fn message_pop_keeps_the_claimed_message_when_stdout_is_closed(
     assert!(stderr.contains("the only copy of this body"), "{stderr}");
     assert!(
         stderr.contains(&format!("Message {ID} was claimed from ws/proj's inbox")),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}
+
+/// Non-broken-pipe stdout write failures (such as a full device) happen after
+/// the server has already claimed the message, so the CLI must still fall back
+/// to stderr, identify the claimed message and inbox, and preserve the OS error
+/// (#3476).
+#[cfg(target_os = "linux")]
+#[rstest::rstest]
+#[case::human(&[])]
+#[case::json(&["--json"])]
+#[tokio::test]
+async fn message_pop_keeps_the_claimed_message_when_stdout_is_full(#[case] output_flags: &[&str]) {
+    let mut message = message();
+    message["id"] = json!(ID);
+    message["body"] = json!("the only copy of this body");
+    let fixture = Fixture::json("/admin/messages/pop", json!({"message": message})).await;
+    let mut args = vec!["message", "pop", "--workspace", "ws", "--project", "proj"];
+    args.extend_from_slice(output_flags);
+
+    let root = tempfile::tempdir().unwrap();
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let output = tokio::time::timeout(
+        Duration::from_secs(30),
+        command(root.path(), &fixture.url, &args)
+            .env("RUST_LOG", "off")
+            .stdout(std::process::Stdio::from(full))
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+            .wait_with_output(),
+    )
+    .await
+    .expect("CLI exceeded the fixture deadline")
+    .unwrap();
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("the only copy of this body"), "{stderr}");
+    assert!(
+        stderr.contains(&format!("Message {ID} was claimed from ws/proj's inbox")),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("No space left on device") || stderr.contains("os error 28"),
         "{stderr}"
     );
     assert!(!stderr.contains("panicked"), "{stderr}");
@@ -1060,6 +1127,64 @@ async fn one_time_secrets_fail_when_stdout_is_closed(
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains(remedy), "{stderr}");
+    assert!(!stderr.contains(secret), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}
+
+/// A write that fails for another reason than a closed pipe (a full device)
+/// loses the one-time secret too, so the error must still name the remedy and
+/// never move the secret to stderr (#3476).
+#[cfg(target_os = "linux")]
+#[rstest::rstest]
+#[case::api_key_add(
+    &["api-key", "add", "--username", "user", "--label", "label"], "/admin/api-credentials",
+    json!({"credential": {"id": "key-1", "user_id": "user", "label": "label", "created_at": 0},
+        "token": "aim_fixture_secret"}),
+    "aim_fixture_secret", "ai-memory api-key rotate key-1")]
+#[case::user_add(
+    &["user", "add-human", "--username", "user"], "/admin/human-users",
+    json!({"user": {"id": "user", "username": "user", "created_at": 0},
+        "temporary_password": "fixture-temporary-secret"}),
+    "fixture-temporary-secret", "ai-memory user reset-password user")]
+#[tokio::test]
+async fn one_time_secrets_name_the_remedy_when_stdout_is_full(
+    #[case] args: &[&str],
+    #[case] path: &str,
+    #[case] body: Value,
+    #[case] secret: &str,
+    #[case] remedy: &str,
+    #[values(false, true)] json: bool,
+) {
+    let fixture = Fixture::json(path, body).await;
+    let mut args = args.to_vec();
+    if json {
+        args.push("--json");
+    }
+    let root = tempfile::tempdir().unwrap();
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let output = tokio::time::timeout(
+        Duration::from_secs(30),
+        command(root.path(), &fixture.url, &args)
+            .env("RUST_LOG", "off")
+            .stdout(std::process::Stdio::from(full))
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+            .wait_with_output(),
+    )
+    .await
+    .expect("CLI exceeded the fixture deadline")
+    .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(remedy), "{stderr}");
+    assert!(
+        stderr.contains("No space left on device") || stderr.contains("os error 28"),
+        "{stderr}"
+    );
     assert!(!stderr.contains(secret), "{stderr}");
     assert!(!stderr.contains("panicked"), "{stderr}");
 }
@@ -1568,7 +1693,29 @@ async fn handoff_refusal_stderr() {
         .await
         .unwrap()
         .unwrap();
+    wait_for_boot_backfill(&root.path().join("data")).await;
     assert_human(&output, true, 1);
+}
+
+/// The first `session-start` in a checkout leaves a detached boot backfill
+/// running after the hook exits. Removing the data dir under it lets the
+/// worker recreate `data/logs` in the shared temp dir, so wait until it
+/// releases the in-flight claim the hook took for it. Best effort: the
+/// worker's own server probe may take up to 30 s on a loaded host, and a
+/// leftover log directory is not worth failing this test over.
+async fn wait_for_boot_backfill(data_dir: &Path) {
+    let state = data_dir.join("backfill-state");
+    let in_flight = || {
+        std::fs::read_dir(&state).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().ends_with(".inflight"))
+        })
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
+    while in_flight() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 #[cfg(unix)]
@@ -1632,6 +1779,42 @@ async fn audit_known_findings(#[case] check: &str, #[case] replacements: usize) 
         &cli(root.path(), &fixture.url, &["audit-contamination"]).await,
         true,
         replacements,
+    );
+}
+
+#[rstest::rstest]
+#[case::default("", None, "--from-workspace default")]
+#[case::marker(r#"workspace = "team space""#, None, "--from-workspace 'team space'")]
+#[case::leading_dash(r#"workspace = "-team""#, None, "--from-workspace=-team")]
+#[case::explicit(r#"workspace = "other""#, Some("chosen"), "--from-workspace chosen")]
+#[tokio::test]
+async fn move_session_confirmation_keeps_the_resolved_source_workspace(
+    #[case] marker: &str,
+    #[case] explicit: Option<&str>,
+    #[case] source: &str,
+) {
+    let fixture = Fixture::json("/admin/move-session", json!({"sessions": []})).await;
+    let root = tempfile::tempdir().unwrap();
+    git2::Repository::init(root.path()).unwrap();
+    std::fs::write(root.path().join(".ai-memory.toml"), marker).unwrap();
+    let mut args = vec![
+        "move-session",
+        "--from-project",
+        "scratch",
+        "--to",
+        "target",
+    ];
+    if let Some(workspace) = explicit {
+        args.extend(["--from-workspace", workspace]);
+    }
+    let output = cli(root.path(), &fixture.url, &args).await;
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(&format!(
+            "ai-memory move-session --from-project scratch {source} --to target --confirm"
+        )),
+        "{stdout}"
     );
 }
 

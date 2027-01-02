@@ -36,6 +36,7 @@ candle-core = { workspace = true, optional = true }
 candle-nn = { workspace = true, optional = true }
 candle-transformers = { workspace = true, optional = true }
 tokenizers = { workspace = true, optional = true }
+rayon = { workspace = true, optional = true }
 
 [features]
 default = ["local-embeddings"]
@@ -44,6 +45,7 @@ local-embeddings = [
     "dep:candle-nn",
     "dep:candle-transformers",
     "dep:tokenizers",
+    "dep:rayon",
 ]
 
 [dev-dependencies]

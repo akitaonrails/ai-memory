@@ -816,3 +816,149 @@ async fn gemini_decisions_gateway_refuses_unsafe_endpoints_without_leaking_keys(
         );
     }
 }
+
+/// Captures the warnings `configure_consolidator` logs on this thread.
+#[derive(Clone, Default)]
+struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLog {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl CapturedLog {
+    fn install(&self) -> tracing::subscriber::DefaultGuard {
+        let writer = self.clone();
+        tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
+        )
+    }
+
+    fn lines_about_the_model_key(&self) -> Vec<String> {
+        String::from_utf8(self.0.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("gemini_decisions_model"))
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+fn direct_gemini_config(model: Option<&str>) -> Config {
+    Config {
+        reranker: Some("gemini-decisions".into()),
+        gemini_decisions_model: model.map(str::to_owned),
+        runtime_env: RuntimeEnv::with_gemini_api_key_for_tests(GEMINI_SENTINEL),
+        ..Config::default()
+    }
+}
+
+/// The direct path sends `gemini_decisions_model` when set and keeps
+/// `gemini-decision-1` when unset; neither case warns.
+#[tokio::test]
+async fn gemini_decisions_direct_uses_the_configured_model_and_keeps_the_default() {
+    assert_eq!(
+        ai_memory_llm::GEMINI_DECISIONS_DEFAULT_MODEL,
+        "gemini-decision-1",
+        "the built-in default must not move without a maintainer decision"
+    );
+    for (model, expected) in [
+        (Some("gemini-decision-2"), "gemini-decision-2"),
+        (None, "gemini-decision-1"),
+    ] {
+        let fixture = fixture().await;
+        let log = CapturedLog::default();
+        let guard = log.install();
+        let setup = configure(
+            &direct_gemini_config(model),
+            fixture,
+            &ProviderHealth::default(),
+        )
+        .expect("direct gemini-decisions with a key must configure");
+        drop(guard);
+        let stage = setup.server.rerank_stage().unwrap();
+        assert_eq!(stage.reranker().name(), "gemini-decisions");
+        assert_eq!(stage.reranker().model(), expected, "{model:?}");
+        assert!(
+            log.lines_about_the_model_key().is_empty(),
+            "{:?}",
+            log.lines_about_the_model_key()
+        );
+    }
+}
+
+/// Adversarial: with `[rerank_endpoint]`, the gateway's model and credential
+/// win over `gemini_decisions_model` and `GEMINI_API_KEY`; the ignored key is
+/// reported once at startup.
+#[tokio::test]
+async fn gemini_decisions_gateway_ignores_the_model_key_with_a_warning() {
+    let (url, seen) = gemini_decisions_responder().await;
+    let mut config = endpoint_config(
+        "gemini-decisions",
+        format!("{url}/v1beta/decisions"),
+        "gateway/gemini-decision-alias",
+    );
+    config.gemini_decisions_model = Some("gemini-decision-2".into());
+    config.runtime_env = config
+        .runtime_env
+        .and_gemini_api_key_for_tests(GEMINI_SENTINEL);
+    let fixture = fixture().await;
+    let log = CapturedLog::default();
+    let guard = log.install();
+    let setup = configure(&config, fixture, &ProviderHealth::default()).unwrap();
+    drop(guard);
+
+    let warnings = log.lines_about_the_model_key();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("WARN")
+            && warnings[0].contains("[rerank_endpoint] is configured")
+            && warnings[0].contains("rerank_endpoint.model is sent instead"),
+        "{warnings:?}"
+    );
+
+    let stage = setup.server.rerank_stage().unwrap();
+    assert_eq!(stage.reranker().model(), "gateway/gemini-decision-alias");
+    assert_eq!(rank(&stage).await, ["c", "b", "a"]);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0.as_deref(), Some(GATEWAY_SENTINEL));
+    assert_eq!(seen[0].1["model"], "gateway/gemini-decision-alias");
+}
+
+/// Any reranker other than `gemini-decisions` (or none) ignores the key with
+/// a startup warning, like `rerank_llm_format` under a non-`llm` reranker.
+#[tokio::test]
+async fn gemini_decisions_model_is_ignored_with_a_warning_by_other_rerankers() {
+    for reranker in [Some("decisions-choice"), None] {
+        let config = Config {
+            reranker: reranker.map(str::to_owned),
+            gemini_decisions_model: Some("gemini-decision-2".into()),
+            ..choice_config("http://127.0.0.1:9", 20)
+        };
+        let fixture = fixture().await;
+        let log = CapturedLog::default();
+        let guard = log.install();
+        let setup = configure(&config, fixture, &ProviderHealth::default()).unwrap();
+        drop(guard);
+        if let Some(stage) = setup.server.rerank_stage() {
+            assert_eq!(stage.reranker().model(), "gpt-6-luna");
+        }
+        let warnings = log.lines_about_the_model_key();
+        assert_eq!(warnings.len(), 1, "{reranker:?}: {warnings:?}");
+        assert!(
+            warnings[0].contains("reranker is not `gemini-decisions`; it is ignored"),
+            "{reranker:?}: {warnings:?}"
+        );
+    }
+}

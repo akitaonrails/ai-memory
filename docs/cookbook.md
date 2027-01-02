@@ -97,7 +97,11 @@ ai-memory lint
 `check-diff` lists pages linked to files changed on your branch since it
 diverged from `origin/main`. Matches in `_rules/`, `decisions/`, and
 `gotchas/` sort first. `lint` reports `code_stale` when a linked file is
-missing or has changed since its recorded commit.
+missing or has changed since its recorded commit. For a file still on disk,
+it checks the working copy even after `git rm --cached` or when the index
+marks it `assume-unchanged` or `skip-worktree`. Git line-ending conversions
+still apply. A file omitted by sparse checkout keeps its usual fallback to
+`HEAD`.
 
 For a manual check from the checkout, substitute the page's recorded commit
 and source-file path.
@@ -378,6 +382,9 @@ compacted or merged stays in git and the supersession chain, recoverable with
   `memory_lint` / `ai-memory lint` runs also flag `ungrounded` compiled pages
   whose cited `page_sources` observations were all pruned or purged and
   `code_stale` pages whose `source_files` drifted in git.
+  If the server completes the pass and a reader such as `head` closes the
+  pipe early, `ai-memory lint` exits with status 0. Other output errors
+  still cause a nonzero exit.
 - **Review similar knowledge:** run `memory_lint` (through your agent or the
   CLI); with embeddings configured it emits `similarity_candidate` findings
   for same-topic page pairs, advisory only. Similarity reads shared vocabulary
@@ -607,10 +614,11 @@ ai-memory run --yolo claude
   the resolved server URL and URL base path, including a remote server from
   `config.toml`. A root bearer read from `config.toml` or
   `bearer_token_file` is not exposed to the managed harness; the launch stops
-  instead. For an authenticated server, give the launch a least-privilege API
-  token with `AI_MEMORY_AUTH_TOKEN=... ai-memory run --jail ...`, or run
-  without the jail. An explicitly supplied environment token already belongs
-  to the child-process boundary and is forwarded.
+  instead. For an authenticated server, point `[run].jail_bearer_token_file` in
+  `config.toml` at a separate least-privilege token file (such as an `aim_` API
+  key), supply `AI_MEMORY_AUTH_TOKEN=... ai-memory run --jail ...` for one
+  launch, or run without the jail. An explicitly supplied environment token
+  always wins over `[run].jail_bearer_token_file`.
 - **A project `.ai-jail` wins.** If the directory you launch from has its own
   `.ai-jail`, ai-jail loads it as-is: no checklist, and a bare `--jail` adds
   no toggles; `--jail=…` still applies its list on top. A project file cannot
@@ -706,37 +714,31 @@ which has three consequences on a solo server:
   `profile`, `user`, `move-session`). Credentials that outlive the command
   (`run` auto-wiring and the `upgrade` hook refresh) still come from
   `bearer_token_file`, unless `AI_MEMORY_SERVER_URL` is exported too: then
-  the env URL and env token are kept together. Inject the key only for
-  `--jail` or `--yolo` `run`
-  launches (unless `--no-jail` is set) with a small bash function:
+  the env URL and env token are kept together. Point
+  `[run].jail_bearer_token_file` at the `aim_` token file in `config.toml` so
+  `ai-memory run` injects it automatically on `--jail` (and when you accept the
+  `--yolo` jail offer) without a shell wrapper:
 
-  ```bash
-  ai-memory() {
-      local want_jail=0 no_jail=0 arg
-      if [ "${1:-}" = "run" ] && [ -z "${AI_MEMORY_AUTH_TOKEN:-}" ] && [ -r "$HOME/.config/ai-memory/jail.token" ]; then
-          for arg in "${@:2}"; do
-              case "$arg" in
-                  --) break ;;
-                  --no-jail) no_jail=1 ;;
-                  --jail|--jail=*|--yolo) want_jail=1 ;;
-              esac
-          done
-      fi
-      if [ "$want_jail" -eq 1 ] && [ "$no_jail" -eq 0 ]; then
-          AI_MEMORY_AUTH_TOKEN="$(<"$HOME/.config/ai-memory/jail.token")" command ai-memory "$@"
-      else
-          command ai-memory "$@"
-      fi
-  }
+  ```toml
+  [run]
+  jail_bearer_token_file = "/home/<you>/.config/ai-memory/jail.token"
   ```
 
-  Launches with `--jail` or `--yolo` (without `--no-jail`) receive only the
-  `aim_` key, while admin commands and plain runs keep using
-  `bearer_token_file`. The re-exec inside `ai-jail`'s private home runs with
-  `AI_MEMORY_RUN_AUTOWIRE=false`, so it never rewrites host harness configs
-  mounted via `--agent-state`, and auto-wiring preserves existing `mcp-bridge`
-  entries instead of downgrading them to static HTTP entries with an inline
-  token. When a kept bridge points at another server than the configured
+  A relative path resolves against the data directory (matching
+  `[auth].bearer_token_file`). `ai-memory` refuses to launch if
+  `jail_bearer_token_file` points to `[auth].bearer_token_file`, holds the same
+  secret as `[auth]`, or is missing/blank. An explicit `AI_MEMORY_AUTH_TOKEN`
+  in the environment still overrides it for one launch, and setting
+  `AI_MEMORY_SERVER_URL` in the environment disables it so the file's key is
+  never sent to another server.
+
+  Launches inside `ai-jail` receive only the `aim_` key, while admin commands
+  and unjailed runs keep using `bearer_token_file`. The re-exec inside
+  `ai-jail`'s private home runs with `AI_MEMORY_RUN_AUTOWIRE=false`, so it
+  never rewrites host harness configs mounted via `--agent-state`, and
+  auto-wiring preserves existing `mcp-bridge` entries instead of downgrading
+  them to static HTTP entries with an inline token. When a kept bridge points
+  at another server than the configured
   `server_url`, the launch prints its URL and the file to edit. Wire each harness once outside `--jail` (or with
   `ai-memory install-mcp --client <harness> --apply`) so unjailed runs use
   `bearer_token_file` and jailed runs use `AI_MEMORY_AUTH_TOKEN`.

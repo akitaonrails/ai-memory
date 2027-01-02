@@ -154,6 +154,8 @@ struct Counts {
     pages_all: u64,
     sessions: u64,
     observations: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    evidence_rows: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -197,6 +199,8 @@ struct EmbeddingTriple {
     model: String,
     dim: u32,
     count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    latest_count: Option<u64>,
 }
 
 /// Run the `status` subcommand.
@@ -631,12 +635,7 @@ fn json_report(
         "data_dir": report.data_dir,
         "bind": report.bind,
         "db_path": report.db_path,
-        "counts": {
-            "pages_latest": report.counts.pages_latest,
-            "pages_all": report.counts.pages_all,
-            "sessions": report.counts.sessions,
-            "observations": report.counts.observations,
-        },
+        "counts": report.counts,
         "derived": report.derived,
         "storage": report.storage,
         "providers": report.providers,
@@ -797,6 +796,47 @@ mod tests {
     }
 
     #[test]
+    fn status_json_keeps_evidence_and_latest_embedding_counts() {
+        let endpoint = ServerEndpoint::from_pair(Some("http://127.0.0.1:49374".into()), None);
+        for (evidence_rows, latest_count) in [(5, 2), (0, 0)] {
+            let response = serde_json::json!({
+                "version": CLIENT_VERSION,
+                "data_dir": "/data",
+                "bind": "127.0.0.1:49374",
+                "db_path": "/data/db/memory.sqlite",
+                "counts": ai_memory_store::StatusCounts {
+                    pages_latest: 3, pages_all: 9, sessions: 3, observations: 10, evidence_rows
+                },
+                "derived": ai_memory_store::DerivedIndexStatus {
+                    embedding_rows: 8,
+                    embedding_triples: vec![ai_memory_store::EmbeddingTripleCount {
+                        provider: "demo".into(),
+                        model: "demo".into(),
+                        dim: 8,
+                        count: 8,
+                        latest_count,
+                    }],
+                    ..Default::default()
+                },
+            });
+            let value = json_report(
+                serde_json::from_value(response.clone()).unwrap(),
+                SpoolHealth::default(),
+                0,
+                0,
+                0,
+                None,
+                "denylist",
+                &endpoint,
+                crate::local_auth::AuthPosture::NoneLoopback,
+                None,
+            );
+            assert_eq!(value["counts"], response["counts"]);
+            assert_eq!(value["derived"], response["derived"]);
+        }
+    }
+
+    #[test]
     fn status_json_keeps_existing_fields_and_adds_recovery_compatibly() {
         let report_json = serde_json::json!({
             "version": "2.6.0",
@@ -808,7 +848,8 @@ mod tests {
                 "pages_rows": 0, "pages_fts_rows": 0,
                 "observations_rows": 0, "observations_fts_rows": 0,
                 "latest_pages_missing_embeddings": 0,
-                "embedding_rows": 0, "embedding_triples": [],
+                "embedding_rows": 1,
+                "embedding_triples": [{"provider": "demo", "model": "demo", "dim": 8, "count": 1}],
                 "links_from_latest_pages": 0,
                 "unresolved_links_from_latest_pages": 0,
                 "stale_links_from_latest_pages": 0
@@ -857,6 +898,12 @@ mod tests {
         }
         assert_eq!(value["recovery"]["journal_pending"], 2);
         assert_eq!(value["counts"]["observations"], 4);
+        assert!(value["counts"].get("evidence_rows").is_none());
+        assert!(
+            value["derived"]["embedding_triples"][0]
+                .get("latest_count")
+                .is_none()
+        );
         assert!(
             value.get("consolidation").is_none(),
             "an older server has no queue, and its shape is unchanged: {value}"

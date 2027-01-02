@@ -1419,3 +1419,92 @@ async fn every_name_column_can_be_read_with_and_without_a_scope() {
         );
     }
 }
+
+/// Query signals and entity names store a lowercased copy of what was
+/// captured, so an exact value typed in its original case must still find
+/// them, and a run that leaves one must not report itself clean.
+#[tokio::test]
+async fn an_exact_value_is_found_in_the_lowercased_copies() {
+    const VALUE: &str = "Hunter2-Legacy-Secret";
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = scope(&store, "default", "alpha").await;
+    let page_id = store
+        .writer
+        .upsert_page(NewPage {
+            workspace_id: a.0,
+            project_id: a.1,
+            path: PagePath::new("notes/deploy.md").unwrap(),
+            title: "deploy".into(),
+            body: "how we deploy".into(),
+            tier: Tier::Semantic,
+            frontmatter_json: serde_json::json!({}),
+            pinned: false,
+            links: Vec::new(),
+            author_id: None,
+            expires_at: None,
+            entities: vec![VALUE.into(), "postgres".into()],
+            evidence: Vec::new(),
+            trust_class: None,
+        })
+        .await
+        .unwrap();
+    store
+        .writer
+        .record_query_page_signal(a.0, a.1, page_id, format!("login with {VALUE}"), None)
+        .await
+        .unwrap();
+    let sanitizer = Sanitizer::builtin().with_literal(VALUE).unwrap();
+    let folded = VALUE.to_lowercase();
+    let copies = |store: &Store| -> (i64, i64) {
+        let conn = raw(store);
+        let like = format!("%{folded}%");
+        let count = |sql: &str| conn.query_row(sql, params![like], |r| r.get(0)).unwrap();
+        (
+            count("SELECT count(*) FROM query_page_signals WHERE query_text LIKE ?1"),
+            count("SELECT count(*) FROM entities WHERE name LIKE ?1"),
+        )
+    };
+    assert_eq!(copies(&store), (1, 1), "control: both copies stored folded");
+
+    for table in [RedactTable::QueryPageSignals, RedactTable::Entities] {
+        let batch = RedactBatch {
+            table,
+            scope: Some(a),
+            after: None,
+            limit: 64,
+        };
+        let preview = store
+            .reader
+            .redact_stored_preview(batch, sanitizer.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            preview.rows_redacted, 1,
+            "{table:?}: the copy was not found"
+        );
+        ai_memory_store::redact_stored_apply_batch(
+            &store.reader,
+            &store.writer,
+            batch,
+            sanitizer.clone(),
+        )
+        .await
+        .unwrap();
+        let rerun = store
+            .reader
+            .redact_stored_preview(batch, sanitizer.clone())
+            .await
+            .unwrap();
+        assert_eq!(rerun.rows_redacted, 0, "{table:?}: a rerun found more");
+    }
+    assert_eq!(copies(&store), (0, 0), "a lowercased copy survived");
+    let entities: Vec<String> = raw(&store)
+        .prepare("SELECT name FROM entities WHERE project_id = ?1")
+        .unwrap()
+        .query_map(params![a.1.as_bytes()], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(entities, vec!["postgres".to_string()]);
+}

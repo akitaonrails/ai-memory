@@ -602,10 +602,11 @@ ai-memory run --yolo claude
   a URL resolvida do servidor e o caminho base da URL, incluindo um servidor remoto do
   `config.toml`. Um token root lido do `config.toml` ou de
   `bearer_token_file` não é exposto ao harness gerenciado; a inicialização é interrompida
-  em vez disso. Para um servidor autenticado, forneça à inicialização um token de API com
-  menor privilégio com `AI_MEMORY_AUTH_TOKEN=... ai-memory run --jail ...`, ou execute
-  sem a jail. Um token de ambiente fornecido explicitamente já pertence
-  ao limite do processo filho e é encaminhado.
+  em vez disso. Para um servidor autenticado, aponte `[run].jail_bearer_token_file` no
+  `config.toml` para um arquivo separado com um token de privilégio mínimo (como uma
+  chave de API `aim_`), passe `AI_MEMORY_AUTH_TOKEN=... ai-memory run --jail ...` em uma
+  execução ou execute sem a jail. Um token de ambiente fornecido explicitamente sempre
+  tem precedência sobre `[run].jail_bearer_token_file`.
 - **Um `.ai-jail` no projeto tem precedência.** Se o diretório a partir do qual você inicializa tiver seu próprio
   `.ai-jail`, o ai-jail o carrega como está: sem lista de verificação, e um `--jail` simples não adiciona
   opções; `--jail=…` ainda aplica sua lista por cima. Um arquivo de projeto não pode
@@ -702,33 +703,27 @@ com três consequências em um servidor solo:
   (`api-key`, `profile`, `user`, `move-session`). Credenciais que duram além do
   comando (o auto-wire do `run` e a atualização de hooks do `upgrade`)
   continuam vindo de `bearer_token_file`, a menos que `AI_MEMORY_SERVER_URL`
-  também esteja exportada: aí a URL e o token do ambiente ficam juntos. Injete
-  a chave apenas nas execuções `run` com `--jail` ou
-  `--yolo` (sem `--no-jail`) com uma função curta em bash:
+  também esteja exportada: aí a URL e o token do ambiente ficam juntos. Aponte
+  `[run].jail_bearer_token_file` para o arquivo da chave `aim_` no `config.toml`
+  para que o `ai-memory run` o injete automaticamente em `--jail` (e ao aceitar
+  a oferta de jaula do `--yolo`) sem função wrapper no shell:
 
-  ```bash
-  ai-memory() {
-      local want_jail=0 no_jail=0 arg
-      if [ "${1:-}" = "run" ] && [ -z "${AI_MEMORY_AUTH_TOKEN:-}" ] && [ -r "$HOME/.config/ai-memory/jail.token" ]; then
-          for arg in "${@:2}"; do
-              case "$arg" in
-                  --) break ;;
-                  --no-jail) no_jail=1 ;;
-                  --jail|--jail=*|--yolo) want_jail=1 ;;
-              esac
-          done
-      fi
-      if [ "$want_jail" -eq 1 ] && [ "$no_jail" -eq 0 ]; then
-          AI_MEMORY_AUTH_TOKEN="$(<"$HOME/.config/ai-memory/jail.token")" command ai-memory "$@"
-      else
-          command ai-memory "$@"
-      fi
-  }
+  ```toml
+  [run]
+  jail_bearer_token_file = "/home/<voce>/.config/ai-memory/jail.token"
   ```
 
-  Execuções com `--jail` ou `--yolo` (sem `--no-jail`) recebem apenas a chave
-  `aim_`, enquanto comandos admin e execuções comuns continuam usando
-  `bearer_token_file`. O re-exec dentro do home privado do `ai-jail` roda com
+  Caminhos relativos são resolvidos a partir do diretório de dados (como em
+  `[auth].bearer_token_file`). O `ai-memory` recusa iniciar se
+  `jail_bearer_token_file` apontar para `[auth].bearer_token_file`, contiver o
+  mesmo segredo de `[auth]` ou estiver ausente/vazio. Um `AI_MEMORY_AUTH_TOKEN`
+  explícito no ambiente continua sobrescrevendo o arquivo em uma execução, e
+  definir `AI_MEMORY_SERVER_URL` no ambiente o desativa para que a chave do
+  arquivo nunca seja enviada a outro servidor.
+
+  Execuções dentro do `ai-jail` recebem apenas a chave `aim_`, enquanto comandos
+  admin e execuções fora da jaula continuam usando `bearer_token_file`. O
+  re-exec dentro do home privado do `ai-jail` roda com
   `AI_MEMORY_RUN_AUTOWIRE=false`, então não reescreve arquivos de configuração
   do host montados via `--agent-state`, e o auto-wire preserva entradas
   `mcp-bridge` existentes em vez de rebaixá-las para HTTP estático com token

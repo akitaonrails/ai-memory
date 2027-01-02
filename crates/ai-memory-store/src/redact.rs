@@ -283,6 +283,9 @@ struct Spec {
     sha: Option<(usize, &'static str)>,
     on_match: OnMatch,
     pages: bool,
+    /// The columns hold a lowercased, whitespace-collapsed copy of captured
+    /// text, so an exact value is also matched in that form.
+    folded: bool,
 }
 
 const ROW_SCOPE: &str = "t.workspace_id = ?3 AND t.project_id = ?4";
@@ -307,6 +310,7 @@ const fn spec(
         sha: None,
         on_match: OnMatch::Rewrite,
         pages: false,
+        folded: false,
     }
 }
 
@@ -429,6 +433,7 @@ const RETRIEVAL_HISTORY_HITS: Spec = Spec {
 const QUERY_PAGE_SIGNALS: Spec = Spec {
     from: "query_page_signals t JOIN pages p ON p.id = t.page_id",
     key: Key::Columns(&["workspace_id", "project_id", "query_hash", "page_id"]),
+    folded: true,
     ..spec(
         "query_page_signals",
         "p.path",
@@ -622,6 +627,7 @@ const PAGE_HISTORY: Spec = Spec {
 const ENTITIES: Spec = Spec {
     from: aliased!("entities"),
     on_match: OnMatch::Delete,
+    folded: true,
     ..spec("entities", "t.id", Record::Uuid, &[Column::Text("name")])
 };
 
@@ -1046,6 +1052,13 @@ pub fn redact_stored_scan(
     sanitizer: &Sanitizer,
 ) -> StoreResult<(RedactBatchOutcome, RedactPlan)> {
     let spec = batch.table.spec();
+    let folded;
+    let sanitizer = if spec.folded {
+        folded = sanitizer.with_folded_literals();
+        &folded
+    } else {
+        sanitizer
+    };
     let (rows, next_after) = read_rows(conn, spec, batch)?;
     let mut outcome = RedactBatchOutcome {
         rows_scanned: rows.len() as u64,

@@ -18,6 +18,7 @@ on a homelab box where mistakes are harder to undo.
 | `move-project --confirm` | ✅ yes | source only in the merge case (a `Reject`-policy `purge_project` webhook can still abort the source teardown leaving everything intact) | no | Fresh destination → lossless **true move** (re-stamp `workspace_id`, keep `project_id`, rename the dir): sessions/observations/handoffs + history all survive. Destination with a same-named project → **copy+purge merge**: only latest pages migrate.  An existing same-named destination project makes this a **copy+purge merge**, which deletes the source's sessions, observations, handoffs and older page versions: it now needs `--allow-lossy-merge` as well, and without it the server answers `409` naming the counts it would discard (#1713). |
 | `merge-project [--confirm]` | ✅ yes | no | no | Same-workspace, lossless identity repair. The default is a writer-transaction dry run. `--confirm` re-stamps every history-bearing row and removes the source only after the target files are installed; open sessions and live managed runs refuse. Same-path bodies are appended into a new stale-flagged target version while both histories remain reachable. |
 | `move-session <id> --to --confirm` | ✅ yes | no | yes (move it back) | Re-stamps one session (or every session touching `--from-project`) into another project: `sessions`, `observations`, its `handoffs`, consolidation jobs and map-reduce checkpoints, auto-improve runs/claims, profile prompt candidates, ingest keys, its `retrieval_history` rows and its `sessions/<id>.md` page (along with its page feedback, query signals, entity links, and resolved page links under `--pages move`), one transaction per session; the page file moves with it (`--pages move`, default) or is retired for regeneration. Without `--confirm` it is a real dry run (rolled back). Refuses with `409` an open session or a pending consolidation job unless `--force`. |
+| [`consolidate-backfill`](#consolidate-backfill) | ✅ yes | queues confirmed session IDs | no | Preview is read-only. Confirmed work can send session data to the configured LLM. |
 | `backfill-session-summaries --ended-before-days N [--confirm]` | ✅ yes | writes rule-based `sessions/<id>.md` pages, their session summary pointers and observation watermarks | no (a later consolidation or end replaces the pointer; raw capture stays until the forget sweep) | Preview by default: a bounded, read-only selection. Only `--confirm` writes, one per-session CAS; sessions whose capture, page or eligibility changed after selection are skipped. Root-only in multi-user mode. |
 | `repair-backfill-timestamps --project --confirm` | ✅ yes | no | yes, if the operator kept the audit row or the CLI's before/after report (nothing else) | Corrects `sessions.started_at`/`ended_at` for sessions an older `backfill` imported before it carried the transcript's own event time. The CLI reads the operator's local transcripts read-only and posts candidate `(session_id, started_at, ended_at)` tuples to `POST /admin/repair-session-times`, which validates each one against `(workspace, project)` (a candidate outside that scope is `not_found` and untouched), only rewrites a row whose `started_at` postdates the candidate's own end (`not_flattened` otherwise, so a correctly hook-captured session or a re-run is a no-op), refuses negative/inverted/future-dated times, and never assigns an end time to a session still open. Without `--confirm` the server validates and reports inside a rolled-back transaction, so it is a real dry run; a confirmed run writes one `audit_log` row per request with the before/after times. Touches only the two timestamp columns of rows already in scope; `observations` and pages (including the session's own page frontmatter) are untouched. |
 | `backup --to` | ✅ yes | no | n/a | Streams a gzipped tarball of the SQLite snapshot and wiki tree. The database stays writable, but hooks can wait for ledger appends during staging. |
@@ -32,7 +33,7 @@ on a homelab box where mistakes are harder to undo.
 | `restore-page --path (--from REV \| --page-id UUID)` | ✅ yes | overwrites one markdown page version | yes (restore another retained version) | Restores one page from wiki git history or a retained SQLite page version, reindexes it, and writes a post-restore checkpoint. `--page-id` reaches source history preserved by `merge-project`; it does not restore other DB state. |
 | MCP `memory_restore_page` | ✅ yes | no (writes a new current version; the replaced one stays reachable) | yes (restore another checkpoint) | Lists a page's checkpoints, or writes one back through the `memory_write_page` path. Admin only, like `restore-page`. See [below](#mcp-memory_restore_page). |
 | `backup-agents --to` / `restore-agents --from <tarball>` | ✅ yes (client-side; never touches the server or its data dir) | no | yes (`restore-agents --apply` keeps timestamped copies of overwritten files) | Agent-config assets, not wiki/db: MCP configs (redacted unless `--include-secrets`), hook configs, instructions, skills, plugins. `backup-agents` enforces the restore limits before replacing an existing archive. Use `--agents` or `--scope` to split a selection that exceeds them. `restore-agents` is a dry run by default; `--apply` writes to disk and `--force` overwrites existing or differing targets. Non-MCP assets are restored verbatim and may contain secrets, so only `--apply` an archive whose source you trust. |
-| `restore --from <tarball> [--pre-migration-package]` | ❌ **stop the server first** | overwrites the data dir | no (without prior backup) | Refuses if any sibling `ai-memory` process is alive (sysinfo guard). Stages and verifies the archive before swapping it in, so a failed restore leaves `wiki/` and `db/` as they were (`--pre-migration-package` accepts a boot-time full data-dir pre-migration snapshot, extracting `wiki/`, `db/memory.sqlite`, `db/memory.sqlite-wal`, and `config.toml` while skipping non-data entries). Keeps an existing `config.toml` and saves the backup's as `config.toml.from-backup` unless `--with-config` is passed. From the wiki's `.git` it restores only git's data (objects, refs, logs, HEAD, the index) and writes a fresh git config; hooks, the archived config and anything else git would run or follow are left out and listed. The staged snapshot is opened with the **current** binary, so its pending migrations run before the swap: this is not a version rollback, and the boot does not guarantee a backup before migrating — before any upgrade, run `ai-memory backup` with the binary that is live, and to roll back use the older binary's (or image's) `restore`. |
+| `restore --from <tarball> [--pre-migration-package]` | ❌ **stop the server first** | overwrites the data dir | no (without prior backup) | Refuses if any sibling `ai-memory` process is alive (sysinfo guard). Stages and verifies the archive before swapping it in, so a failed restore leaves `wiki/` and `db/` as they were (`--pre-migration-package` accepts a boot-time full data-dir pre-migration snapshot, extracting `wiki/`, `db/memory.sqlite`, `db/memory.sqlite-wal`, and `config.toml` while skipping non-data entries). Keeps an existing `config.toml` and saves the backup's as `config.toml.from-backup` unless `--with-config` is passed. From the wiki's `.git` it restores only git's data (objects, refs, logs, HEAD, the index) and writes a fresh git config; hooks, the archived config and anything else git would run or follow are left out and listed, as is any file named `HEAD` elsewhere in the wiki, so a restored folder cannot act as a repository of its own. The staged snapshot is opened with the **current** binary, so its pending migrations run before the swap: this is not a version rollback, and the boot does not guarantee a backup before migrating — before any upgrade, run `ai-memory backup` with the binary that is live, and to roll back use the older binary's (or image's) `restore`. |
 | `reset --confirm` | ❌ **stop the server first** | yes, all data | no | Refuses if any sibling `ai-memory` process is alive (sysinfo guard). |
 | `reindex` | ❌ **stop the server first** | no wiki wipe; requires a clean DB | only with prior DB backup | Rebuilds pages/links/FTS from `wiki/` using `_meta.md` manifests. Refuses if SQLite already has rows so stale DB-only state cannot survive silently. |
 
@@ -890,9 +891,11 @@ sessions rooted elsewhere (mid-session routing before sticky).
 "force"?, "create"?}` or the batch form `{"from_workspace"?, "from_project",
 "workspace"?, "project", "pages"?, "confirm"?, "force"?, "create"?}`.
 `workspace` (the destination) defaults to the source workspace;
-`from_workspace` defaults to `default`. The CLI resolves `--from-project`
-like every other scope argument (marker, else literal); `--to` and
-`--to-workspace` stay literal.
+`from_workspace` defaults to `default`. For a batch, the CLI takes the source
+workspace from `--from-workspace`, the checkout marker, or `default`, in that
+order. The dry run includes the resolved `--from-workspace` in the suggested
+`--confirm` command so you can run it from another checkout on the same
+server. The destination flags `--to` and `--to-workspace` stay literal.
 
 **What moves, per session, in ONE transaction:** the `sessions` row, every
 `observations` row of the session (including any that landed in another
@@ -1129,7 +1132,8 @@ shown with that part masked.
   `[REDACTED:<kind>]` marker, so it can never corrupt the markers already
   stored. It needs the root bearer on every install, and it is never logged,
   stored in the audit log or printed in the report. JSON-escaped and
-  percent-encoded copies of the value are found too.
+  percent-encoded copies of the value are found too, and so are the
+  lowercased copies that query signals and entity names keep.
 - **Audit.** Each applied run writes one `audit_log` row (op
   `redact_rescrub`): the actor, the scope, whether a value was used, the
   counts and the `incomplete` codes. Never the value or `--allow-text`.
@@ -1254,6 +1258,31 @@ leaves with its session (`purge-session`) and with its message under
 `message purge` and `purge-project`; `merge-project` carries receipts along
 with their messages.
 
+### `consolidate-backfill`
+
+If you enabled an LLM after capturing sessions, you can review one project's
+rule-based summaries and choose which sessions to consolidate. Run as root
+against a running server. Previewing returns only IDs and a count, oldest
+first. It makes no provider calls.
+
+```bash
+ai-memory consolidate-backfill --workspace default --project demo --min-observations 8 --limit 20
+# Replace UUID with an ID you reviewed. Repeat --confirm UUID to select more.
+ai-memory consolidate-backfill --workspace default --project demo --confirm UUID
+```
+
+Confirmation lets the worker send session evidence to the configured
+consolidation provider and write a new summary version. Provider charges may
+apply. The JSON count on confirmation measures queued sessions. Check
+`ai-memory status --json` for queue progress.
+
+The minimum defaults to 8 retained observations and must be positive.
+The limit defaults to 20 and ranges from 1 to 100. Use the same settings
+when confirming. The server rechecks each ID and skips open or purged
+sessions, changed observation counts, pinned, expired or replaced pages, and
+sessions with any existing queue history. It never substitutes another ID.
+Use `backfill-session-summaries` below for sessions missing a summary.
+
 ### `backfill-session-summaries`
 
 Sessions that ended before `sessions/<id>.md` pages were written automatically can keep raw capture that `[decay] observation_retention_days` never prunes: they have neither a `summary_page_id` nor a watermark. This command writes the same rule-based page the idle auto-end writes, then stamps both fields in one compare-and-set per session. No LLM call, consolidation job or handoff is created.
@@ -1317,7 +1346,11 @@ The CLI is the only part that touches the filesystem: it re-reads the
 operator's local harness transcripts read-only (reusing `backfill`'s own
 session discovery, so it looks at exactly the sessions `backfill` itself
 would import for this checkout), and for each one computes the transcript's
-first and last event timestamp. It resolves each transcript's session id the
+first and last event timestamp. For Qwen Code, both steps honor the same
+runtime directory, including `advanced.runtimeOutputDir` in settings and
+`~` in `QWEN_RUNTIME_DIR` or `QWEN_HOME`.
+
+It resolves each transcript's session id the
 same way the hook router does (`SessionId::from_native`: a UUID native id
 as-is, any other native id hashed to a deterministic UUID v5), then posts the
 candidate `(session_id, started_at, ended_at)` list to
@@ -1616,9 +1649,10 @@ away (the client is stopped or disconnects), the worker stops at its next
 check, between SQLite copy steps or before it stages the wiki tree, and
 releases the locks. A wiki tree already being staged finishes first.
 
-The CLI replaces `--to` after receiving the full response and checking its gzip
-signature. An interrupted download or a body without that signature keeps the
-previous archive intact. Use `ai-memory backup` before making changes that may
+The CLI replaces `--to` after receiving the full response, reading the tar
+records and verifying the gzip trailer. An interrupted download or a gzipped
+gateway error page leaves the previous archive intact. These checks do not
+verify the database contents. Use `ai-memory backup` before making changes that may
 require restoring the snapshot.
 
 When invoked through the Docker host wrappers (`bin/ai-memory` and
@@ -1633,6 +1667,11 @@ non-empty archive file exists on the host, failing loudly if a remote
 (when `backup-agents` matches no assets, a matching image signals the empty
 selection so the wrapper exits `0` without creating a host archive; archive-writing
 runs and older images still enforce the host file check).
+
+For `backup`, `backup-agents` and `export-okf`, the archive goes to `--to`.
+A pipe reader that stops reading the report on stdout early leaves the
+command's exit status intact, including the empty selection above. Download
+and file errors still fail the command.
 
 This tarball is an online **data snapshot**, not a complete host image. It
 intentionally excludes `auth-tokens/`, the hook-side `auth-token` and
