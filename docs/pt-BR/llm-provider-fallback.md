@@ -39,19 +39,55 @@ recorre à chave do provedor padrão como fallback.
 Quando uma tarefa não possui perfil, ela compartilha a mesma instância de provedor padrão e a mesma
 cadeia de fallback. O perfil de uma tarefa substitui essa cadeia por seu próprio primário e seus
 fallbacks ordenados; fallbacks globais não são anexados. Perfis de tarefas funcionam quando
-o provedor global não está definido, sem habilitar outras tarefas. Configurações existentes de timeout,
-compatibilidade e raciocínio se aplicam globalmente, assim como
+o provedor global não está definido, sem habilitar outras tarefas. Configurações existentes de timeout
+e compatibilidade se aplicam globalmente, assim como
 `llm_quota_cooldown_secs` (veja
 [Exaustão de crédito e cota](#exaustão-de-crédito-e-cota)). `llm_headers`
 também se aplica a todos os candidatos, e um primário ou fallback de tarefa pode
 aplicar seus próprios `headers` por cima (veja
 [Cabeçalhos por candidato](#cabeçalhos-por-candidato)).
+O esforço de raciocínio pode variar por tarefa e por candidato (veja
+[Esforço de raciocínio por tarefa](#esforço-de-raciocínio-por-tarefa)).
 
 Campos escalares possuem formas aninhadas de variáveis de ambiente, como
-`AI_MEMORY_LLM__BOOTSTRAP__PROVIDER` e `AI_MEMORY_LLM__BOOTSTRAP__MODEL`.
+`AI_MEMORY_LLM__BOOTSTRAP__PROVIDER`, `AI_MEMORY_LLM__BOOTSTRAP__MODEL` e
+`AI_MEMORY_LLM__BOOTSTRAP__REASONING_EFFORT`.
 Listas de fallback são configuradas em `config.toml`, e não por meio de variáveis
 de ambiente. Para os campos obrigatórios de cada fallback, consulte
 [`config-properties.md`](config-properties.md#llm_fallbacks).
+
+### Esforço de raciocínio por tarefa
+
+`llm_reasoning_effort` vale para todas as cadeias, a menos que algo mais
+próximo defina `reasoning_effort`. O valor de um perfil de tarefa vale para o
+primário dela e para cada um dos seus fallbacks, e uma entrada de fallback
+(global ou de tarefa) pode definir o próprio valor. Cada candidato envia o
+primeiro valor que encontrar: o seu, depois o da tarefa, depois
+`llm_reasoning_effort`. Uma tarefa sem perfil mantém a cadeia padrão e o valor
+global. Os valores são os de `llm_reasoning_effort`, mapeados para o campo
+próprio de cada provedor; Bedrock, Copilot e Cursor não enviam nenhum.
+
+Assim, uma tarefa pode responder rápido enquanto as outras mantêm um esforço
+maior. Por exemplo, com um modelo que pensa muito por padrão, as respostas
+interativas podem pensar menos:
+
+```toml
+llm_provider = "openai"
+llm_model = "gpt-5.5"
+llm_reasoning_effort = "high"
+
+[llm.query_answer]
+provider = "openai"
+model = "gpt-5.5"
+reasoning_effort = "low"
+```
+
+`reasoning_effort` não cria um perfil de tarefa. `provider` continua
+obrigatório, então o perfil repete as configurações do provedor, e a cadeia da
+tarefa passa a ter só os próprios fallbacks, não os globais. `none` é um valor
+que o provedor recebe (desliga o raciocínio onde o backend permite), não
+"indefinido": enquanto `llm_reasoning_effort` estiver definido, uma tarefa não
+consegue voltar ao padrão do próprio modelo.
 
 ## Design original da cadeia
 

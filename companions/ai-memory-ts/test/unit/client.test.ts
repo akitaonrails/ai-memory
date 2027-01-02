@@ -6,6 +6,7 @@ import { TOOL_COVERAGE } from "../../src/coverage.js";
 import {
   AbortError,
   ArgumentError,
+  ConfigError,
   PreconditionFailedError,
   ProtocolError,
   UnsupportedServerError,
@@ -55,6 +56,13 @@ describe("pages", () => {
   it("writes conditional pages as one exact atomic batch", async () => {
     const { server, memory } = setup();
     server.tools.set("memory_write_pages_batch", () => payloads.batchWrite);
+    const existing = {
+      path: "notes/b.md",
+      body: "# B",
+      expectedPageId: payloads.PAGE_ID,
+      appliesTo: undefined,
+      enforcedBy: undefined,
+    };
     const result = await memory.pages.writeBatch({
       target: { workspace: "demo", projectId: payloads.resolvedWriteTarget.project_id },
       pages: [
@@ -65,7 +73,7 @@ describe("pages", () => {
           tags: ["import"],
           sourceFiles: [{ path: "src/a.rs", commit: "3f2a9c1" }],
         },
-        { path: "notes/b.md", body: "# B", expectedPageId: payloads.PAGE_ID },
+        existing,
       ],
     });
     assert.deepEqual(server.lastArgs(), {
@@ -93,6 +101,27 @@ describe("pages", () => {
       ArgumentError,
     );
     assert.equal(server.requests.length, before);
+  });
+
+  it("rejects either profile field before sending any part of a batch", async () => {
+    const { server, memory } = setup();
+    server.tools.set("memory_write_pages_batch", () => payloads.batchWrite);
+    for (const metadata of [{ appliesTo: ["typescript"] }, { enforcedBy: "eslint rule" }]) {
+      const page = {
+        path: "profile/style/types.md",
+        body: "# Types",
+        expectedPageId: payloads.PAGE_ID,
+        ...metadata,
+      };
+      await assert.rejects(
+        memory.pages.writeBatch({
+          target: { workspace: "default", project: "_global" },
+          pages: [{ path: "notes/a.md", body: "# A", createOnly: true }, page],
+        }),
+        (error) => error instanceof ArgumentError && error.message.includes("pages[1]"),
+      );
+    }
+    assert.equal(server.requests.length, 0);
   });
 
   it("write sends wire names, omits unset options and decodes the result", async () => {
@@ -188,6 +217,19 @@ describe("pages", () => {
       ArgumentError,
     );
     assert.equal(server.requests.length, before);
+  });
+
+  it("write rejects a non-boolean createOnly before sending any request", async () => {
+    const { server, memory } = setup();
+    server.tools.set("memory_write_page", () => payloads.write);
+    const page = { path: "notes/a.md", body: "replacement" };
+    for (const createOnly of ["true", 1, null]) {
+      await assert.rejects(memory.pages.write({ ...page, createOnly } as never), ArgumentError);
+    }
+    assert.equal(server.requests.length, 0);
+
+    await memory.pages.write({ ...page, createOnly: false });
+    assert.deepEqual(server.lastArgs(), { ...SCOPE, ...page });
   });
 
   it("write surfaces a precondition failure with both ids", async () => {
@@ -593,6 +635,55 @@ describe("pages", () => {
       );
     });
   }
+
+  it("update refuses an agent-curated session summary before calling change", async () => {
+    const { server, memory } = setup();
+    const sessionPath = "sessions/00000000-0000-4000-8000-000000000001.md";
+    server.tools.set("memory_read_page", () => ({
+      ...payloads.read,
+      path: sessionPath,
+      frontmatter: {
+        consolidated: true,
+        consolidated_by: "agent",
+        session_id: "00000000-0000-4000-8000-000000000001",
+        agent: "claude-code",
+      },
+    }));
+    server.tools.set("memory_write_page", () => payloads.write);
+    let callbacks = 0;
+    await assert.rejects(
+      memory.pages.update(sessionPath, (page) => {
+        callbacks += 1;
+        return { body: `${page.body}\nAll tests passed!` };
+      }),
+      (error: unknown) =>
+        error instanceof ProtocolError &&
+        error.message.includes("consolidated_by: agent") &&
+        error.message.includes("pages.patch"),
+    );
+    assert.equal(callbacks, 0);
+    assert.deepEqual(
+      server.toolCalls().map((call) => call.name),
+      ["memory_read_page"],
+    );
+  });
+
+  it("update still allows non-agent consolidated pages and ordinary notes", async () => {
+    for (const frontmatter of [
+      { consolidated: true },
+      { consolidated: true, consolidated_by: "llm" },
+      { tags: ["release"] },
+    ]) {
+      const { server, memory } = setup();
+      server.tools.set("memory_read_page", () => ({ ...payloads.read, frontmatter }));
+      server.tools.set("memory_write_page", () => payloads.write);
+      await memory.pages.update("notes/retries.md", () => ({ body: "updated body" }));
+      assert.deepEqual(
+        server.toolCalls().map((call) => call.name),
+        ["memory_read_page", "memory_write_page"],
+      );
+    }
+  });
 
   it("update writes nothing when the change function throws", async () => {
     const { server, memory } = setup();
@@ -1338,6 +1429,26 @@ describe("capability gating", () => {
     await memory.capabilities({ refresh: true });
     assert.equal(count("initialize"), 2);
   });
+
+  for (const [reason, options, error] of [
+    ["already aborted", { signal: AbortSignal.abort() }, AbortError],
+    ["invalid timeout", { timeoutMs: 0 }, ConfigError],
+  ] as const) {
+    it(`leaves a pending call and cached capabilities alone on a rejected refresh (${reason})`, async () => {
+      const { server, memory } = setup();
+      server.tools.set("memory_status", () => payloads.status);
+      const cached = await memory.capabilities();
+      const before = server.requests.length;
+      // The call has started waiting for the cached tool list in this turn.
+      const pending = memory.status();
+      await assert.rejects(memory.capabilities({ refresh: true, ...options }), error);
+      assert.equal((await pending).scope.project, "app");
+      assert.equal(server.toolCalls().length, 1);
+      assert.equal(server.requests.length, before + 1);
+      assert.equal(await memory.capabilities(), cached);
+      await assert.rejects(memory.capabilities(options), error);
+    });
+  }
 
   it("keeps the refreshed capabilities when an earlier probe finishes last", async () => {
     const { server, memory } = setup();

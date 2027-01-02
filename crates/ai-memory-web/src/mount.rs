@@ -376,6 +376,9 @@ async fn deny_framing(mut response: axum::response::Response) -> axum::response:
     headers
         .entry(header::CONTENT_SECURITY_POLICY)
         .or_insert(HeaderValue::from_static("frame-ancestors 'none'"));
+    headers
+        .entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert(HeaderValue::from_static("nosniff"));
     response
 }
 
@@ -1418,6 +1421,13 @@ mod tests {
                     .get("content-security-policy")
                     .map(|v| v.to_str().unwrap()),
                 Some("frame-ancestors 'none'"),
+                "{uri}"
+            );
+            assert_eq!(
+                headers
+                    .get("x-content-type-options")
+                    .map(|v| v.to_str().unwrap()),
+                Some("nosniff"),
                 "{uri}"
             );
         }

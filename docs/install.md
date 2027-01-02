@@ -3705,7 +3705,7 @@ ai-memory works in three intensity tiers:
 | **+ Cursor subscription** | Same LLM features using the logged-in Cursor Agent CLI. Read-only `--mode ask`; does not pass `--yolo` | `AI_MEMORY_LLM_PROVIDER=cursor` + `agent` on `PATH` (or `AI_MEMORY_CURSOR_AGENT`) | Uses your Cursor subscription |
 | **+ Google Cloud credits** | Same LLM features with Gemini through Vertex AI, billed to a Google Cloud project so Cloud credits pay for it | `AI_MEMORY_LLM_PROVIDER=vertex` + `gcloud auth application-default login` (or `GOOGLE_APPLICATION_CREDENTIALS`) + `GOOGLE_CLOUD_PROJECT` | Billed to your Google Cloud project |
 | **+ AWS credits** | Same LLM features with any Bedrock chat model (Claude, Nova, Llama, Mistral, …), billed to an AWS account so AWS credits pay for it | `AI_MEMORY_LLM_PROVIDER=bedrock` + `AWS_BEARER_TOKEN_BEDROCK` (a Bedrock API key) + `AWS_REGION` | Billed to your AWS account |
-| **+ LLM reranking** | At most one relevance pass over up to 30 bounded project/scopes search candidates; normal order is preserved on invalid, failed, timed-out, or concurrency-saturated responses | `AI_MEMORY_RERANKER=llm` + any configured LLM provider, or `AI_MEMORY_RERANKER=decisions-choice` + `OPENAI_API_KEY` + `llm_model` (direct OpenAI Decisions, or a `[rerank_endpoint]` gateway), or `AI_MEMORY_RERANKER=gemini-decisions` + `GEMINI_API_KEY`/`GOOGLE_API_KEY` (direct Gemini Decisions `gemini-decision-1`, or a `[rerank_endpoint]` gateway), or `AI_MEMORY_RERANKER=rerank-api` + `[rerank_endpoint]` (Cohere-style `/rerank`) | One provider call per eligible query, at most four concurrently |
+| **+ LLM reranking** | At most one relevance pass over up to 30 bounded project/scopes search candidates; normal order is preserved on invalid, failed, timed-out, or concurrency-saturated responses | `AI_MEMORY_RERANKER=llm` + any configured LLM provider, or `AI_MEMORY_RERANKER=decisions-choice` + `OPENAI_API_KEY` + `llm_model` (direct OpenAI Decisions, or a `[rerank_endpoint]` gateway), or `AI_MEMORY_RERANKER=gemini-decisions` + `GEMINI_API_KEY`/`GOOGLE_API_KEY` (direct Gemini Decisions `gemini-decision-1` or `gemini_decisions_model`, or a `[rerank_endpoint]` gateway), or `AI_MEMORY_RERANKER=rerank-api` + `[rerank_endpoint]` (Cohere-style `/rerank`) | One provider call per eligible query, at most four concurrently |
 | **+ Hybrid retrieval** | Adds vector cosine similarity to FTS5 + entity + graph RRF. Better recall on paraphrased queries | `AI_MEMORY_EMBEDDING_PROVIDER=openai` + `OPENAI_API_KEY` (or `EMBEDDING_API_KEY`) | ~$0.0001 / page on backfill |
 
 ### Recommended models (chosen as defaults)
@@ -3879,8 +3879,10 @@ Use `ai-memory auth status` to check whether a token is present and
 > do not set `AI_MEMORY_LLM_MODEL` for this backend. Consolidation / lint /
 > explore are summarisation tasks, so if the default reasoning is too heavy set
 > `AI_MEMORY_LLM_REASONING_EFFORT=none` or `low` instead, so hidden thought
-> tokens do not eat the JSON budget. Reserve high-effort reasoning for your
-> coding agent.
+> tokens do not eat the JSON budget. To change it for one task only, set
+> `reasoning_effort` in that task's `[llm.<task>]` profile
+> ([per-task reasoning effort](llm-provider-fallback.md#per-task-reasoning-effort)).
+> Reserve high-effort reasoning for your coding agent.
 
 ### Codex credential reuse
 
@@ -4297,7 +4299,7 @@ remote or uses a custom host/port.
 | `CLAUDE.md` / `AGENTS.md` (project rules) | never dropped |
 | `README.md` at the repo root | very-late |
 | `docs/**/*.md` | late |
-| Substantive git commits (body >120 chars OR conventional-commit prefix) | mid |
+| Substantive Git commits (at least 120 bytes of summary and body combined, or a recognized conventional commit prefix) | mid, oldest first |
 | Module-level `//!` doc-comments in `**/*.rs` | first to drop |
 
 **Flags:**
@@ -4324,7 +4326,14 @@ remote or uses a custom host/port.
 --exclude-code             (skip Rust module headers)
 --dry-run                  (collect + estimate but don't call LLM or write)
 --force                    (re-bootstrap, overwrites the prior manifest)
+--resume                   (reuse completed chunks of an interrupted run)
 ```
+
+Bootstrap orders docs and Rust module headers by relative path within each
+group before applying the budget. Recreating the same files in a different
+order therefore keeps the same chunk plan. If the sources or the plan change,
+`--resume` starts fresh. This can happen once when resuming a run made by
+an older version that read files in directory order.
 
 **Budgets and the estimate.** Bootstrap estimates tokens as bytes ÷ 4, which
 undercounts non-English text and code, so it fills only 80% of

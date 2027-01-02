@@ -37,7 +37,7 @@ fn coding_corpus_ignores_ambient_server_settings_but_keeps_explicit_overrides() 
                 "--sample",
                 "1",
                 "--concurrency",
-                "1",
+                "0",
                 "--candidate",
                 "--candidate-embeddings",
                 "local",
@@ -82,6 +82,9 @@ fn coding_corpus_ignores_ambient_server_settings_but_keeps_explicit_overrides() 
     let report = run(false);
     let baseline = &report["baseline"];
     let candidate = &report["candidate"];
+    // Zero has always run one worker. Both sides must record that limit.
+    assert_eq!(baseline["ingest"]["concurrency"], 1);
+    assert_eq!(candidate["ingest"]["concurrency"], 1);
     assert_eq!(candidate["mode"], "zero-llm");
     assert!(candidate.get("embedding_cache").is_none());
     assert_eq!(baseline["slices"]["overall"]["hit_at"]["10"], 1.0);
@@ -106,6 +109,33 @@ fn coding_corpus_ignores_ambient_server_settings_but_keeps_explicit_overrides() 
             .unwrap()
             .contains("AI_MEMORY_INGEST__DROP_EVENTS=user-prompt,stop")
     );
+}
+
+#[test]
+fn retrieval_checks_server_concurrency_before_loading_the_dataset() {
+    let max = tokio::sync::Semaphore::MAX_PERMITS;
+    let out = tempfile::tempdir().unwrap();
+    let run = |engine: &str, concurrency: usize| {
+        let output = Command::new(env!("CARGO_BIN_EXE_ai-memory-eval"))
+            .args(["retrieval", "--engine", engine, "--concurrency"])
+            .arg(concurrency.to_string())
+            .arg("--dataset")
+            .arg(out.path().join("missing.json"))
+            .arg("--out")
+            .arg(out.path())
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 0);
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let error = run("server", max + 1);
+    assert!(error.contains("--concurrency"), "{error}");
+    assert!(error.contains(&max.to_string()), "{error}");
+    for (engine, value) in [("server", max), ("grep", max + 1), ("raw-rag", max + 1)] {
+        let error = run(engine, value);
+        assert!(error.contains("missing.json"), "{engine}: {error}");
+    }
 }
 
 #[test]
@@ -139,6 +169,48 @@ fn retrieval_rejects_empty_selections_before_running_or_writing_reports() {
         );
         assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 0);
     }
+}
+
+#[test]
+fn retrieval_checks_cutoffs_against_the_selected_engine() {
+    let run = |extra: &[&str]| {
+        let out = tempfile::tempdir().unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_ai-memory-eval"))
+            .current_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."))
+            .args([
+                "retrieval",
+                "--dataset-variant",
+                "coding-v1",
+                "--sample",
+                "1",
+                "--server-bin",
+                "does-not-exist",
+            ])
+            .args(extra)
+            .arg("--out")
+            .arg(out.path())
+            .output()
+            .unwrap();
+        if !output.status.success() {
+            assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 0);
+        }
+        output
+    };
+    for extra in [
+        &["--ks", "0,5"][..],
+        &["--candidate", "--ks", "1,101"],
+        &["--engine", "grep", "--ks", "0"],
+    ] {
+        let result = run(extra);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && stderr.contains("--ks"),
+            "{extra:?}: {stderr}"
+        );
+    }
+    let valid = run(&["--ks", "1,100"]);
+    assert!(String::from_utf8_lossy(&valid.stderr).contains("server binary"));
+    assert!(run(&["--engine", "grep", "--ks", "101"]).status.success());
 }
 
 #[test]

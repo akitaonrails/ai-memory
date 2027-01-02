@@ -681,7 +681,6 @@ pub(crate) async fn run_sweep_at(
     if ledgers.months < 0 {
         return Err(SweepError::InvalidLedgerRetention);
     }
-    let candidates = reader.decay_candidates(workspace_id, project_id).await?;
     let breadth =
         access_breadth_for_scoring(reader, workspace_id, project_id, breadth_weight).await?;
     let now_us = now.as_microsecond();
@@ -695,24 +694,26 @@ pub(crate) async fn run_sweep_at(
     // otherwise process (invariant #2 — one materialisation, not two chances to
     // drift), and lets the remainder loop skip whatever dedup already claimed.
     let mut cold: Vec<ColdEntry> = Vec::new();
-    for c in &candidates {
-        if let Some(expires_us) = c.expires_at_us
-            && expires_us <= now_us
-        {
-            expired.push(ExpiredPage {
-                id: c.id,
-                path: c.path.as_str().to_string(),
-                expired_at: Timestamp::from_microsecond(expires_us)
-                    .map(|ts| ts.to_string())
-                    .unwrap_or_default(),
-                deleted: false,
-            });
-            continue;
-        }
-        if let Some(entry) = cold_entry_for(c, &breadth, breadth_weight, params, now_us) {
-            cold.push(entry);
-        }
-    }
+    let candidates_evaluated = reader
+        .visit_decay_candidates(workspace_id, project_id, |c| {
+            if let Some(expires_us) = c.expires_at_us
+                && expires_us <= now_us
+            {
+                expired.push(ExpiredPage {
+                    id: c.id,
+                    path: c.path.as_str().to_string(),
+                    expired_at: Timestamp::from_microsecond(expires_us)
+                        .map(|ts| ts.to_string())
+                        .unwrap_or_default(),
+                    deleted: false,
+                });
+                return;
+            }
+            if let Some(entry) = cold_entry_for(c, &breadth, breadth_weight, params, now_us) {
+                cold.push(entry);
+            }
+        })
+        .await?;
 
     // A3 cold-cluster dedup plan (read-only). Populates `merged` and the set of
     // page ids the collapse claims, so the evict/compact remainder skips them.
@@ -1081,7 +1082,7 @@ pub(crate) async fn run_sweep_at(
 
     Ok(SweepReport {
         dry_run,
-        candidates_evaluated: candidates.len(),
+        candidates_evaluated,
         evicted,
         compacted,
         merged,
@@ -1316,21 +1317,22 @@ pub(crate) async fn materialize_cold_set(
     if !breadth_weight.is_finite() || breadth_weight < 0.0 {
         return Err(SweepError::InvalidBreadthWeight);
     }
-    let candidates = reader.decay_candidates(workspace_id, project_id).await?;
     let breadth =
         access_breadth_for_scoring(reader, workspace_id, project_id, breadth_weight).await?;
     let now_us = Timestamp::now().as_microsecond();
     let mut cold = Vec::new();
-    for c in &candidates {
-        if let Some(expires_us) = c.expires_at_us
-            && expires_us <= now_us
-        {
-            continue;
-        }
-        if let Some(entry) = cold_entry_for(c, &breadth, breadth_weight, params, now_us) {
-            cold.push(entry);
-        }
-    }
+    reader
+        .visit_decay_candidates(workspace_id, project_id, |c| {
+            if let Some(expires_us) = c.expires_at_us
+                && expires_us <= now_us
+            {
+                return;
+            }
+            if let Some(entry) = cold_entry_for(c, &breadth, breadth_weight, params, now_us) {
+                cold.push(entry);
+            }
+        })
+        .await?;
     Ok(cold)
 }
 

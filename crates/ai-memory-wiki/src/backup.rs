@@ -273,7 +273,16 @@ fn reserve_archive(dest: &Path, label: &str, stamp: &str) -> WikiResult<(PathBuf
             format!("-{suffix}")
         };
         let path = dest.join(format!("ai-memory-backup-{label}-{stamp}{suffix}.tar.gz"));
-        match File::options().write(true).create_new(true).open(&path) {
+        let mut options = File::options();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            // The archive holds every page, session and message in the data
+            // dir; keep it owner-only from the first byte, never the umask.
+            options.mode(0o600);
+        }
+        match options.open(&path) {
             Ok(file) => return Ok((path, file)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error.into()),
@@ -466,6 +475,30 @@ mod tests {
             third.file_name().unwrap(),
             format!("ai-memory-backup-test-{stamp}-2.tar.gz").as_str()
         );
+    }
+
+    /// The archive holds every page, session and message in the data dir, so
+    /// it is created owner-only on Unix (never the umask's 0644) from the
+    /// first byte.
+    #[cfg(unix)]
+    #[test]
+    fn a_pre_migration_archive_is_private_from_creation() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dest = TempDir::new().unwrap();
+        let (path, file) = reserve_archive(dest.path(), "test", "20261028-120000").unwrap();
+        let mode = file.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{}", path.display());
+        drop(file);
+
+        let data = data_dir_with_content();
+        let receipt = create_pre_migration_backup(data.path(), "test", Some(dest.path())).unwrap();
+        let mode = std::fs::metadata(&receipt.archive_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "{}", receipt.archive_path.display());
     }
 
     /// The signal this field exists for: a verified archive next to a

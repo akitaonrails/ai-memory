@@ -35,7 +35,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "3.8.5"
+version = "3.8.6"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -45,16 +45,16 @@ authors = ["Fabio Akita <boss@akitaonrails.com>"]
 
 [workspace.dependencies]
 # Inter-crate dependencies.
-ai-memory-core = { path = "crates/ai-memory-core", version = "3.8.5" }
-ai-memory-store = { path = "crates/ai-memory-store", version = "3.8.5" }
-ai-memory-wiki = { path = "crates/ai-memory-wiki", version = "3.8.5" }
-ai-memory-mcp = { path = "crates/ai-memory-mcp", version = "3.8.5" }
-ai-memory-hooks = { path = "crates/ai-memory-hooks", version = "3.8.5" }
-ai-memory-llm = { path = "crates/ai-memory-llm", version = "3.8.5" }
-ai-memory-consolidate = { path = "crates/ai-memory-consolidate", version = "3.8.5" }
-ai-memory-web = { path = "crates/ai-memory-web", version = "3.8.5" }
-ai-memory-workstream = { path = "crates/ai-memory-workstream", version = "3.8.5" }
-ai-memory-test-support = { path = "crates/ai-memory-test-support", version = "3.8.5" }
+ai-memory-core = { path = "crates/ai-memory-core", version = "3.8.6" }
+ai-memory-store = { path = "crates/ai-memory-store", version = "3.8.6" }
+ai-memory-wiki = { path = "crates/ai-memory-wiki", version = "3.8.6" }
+ai-memory-mcp = { path = "crates/ai-memory-mcp", version = "3.8.6" }
+ai-memory-hooks = { path = "crates/ai-memory-hooks", version = "3.8.6" }
+ai-memory-llm = { path = "crates/ai-memory-llm", version = "3.8.6" }
+ai-memory-consolidate = { path = "crates/ai-memory-consolidate", version = "3.8.6" }
+ai-memory-web = { path = "crates/ai-memory-web", version = "3.8.6" }
+ai-memory-workstream = { path = "crates/ai-memory-workstream", version = "3.8.6" }
+ai-memory-test-support = { path = "crates/ai-memory-test-support", version = "3.8.6" }
 
 # (Workspace shared deps follow below)
 
@@ -198,6 +198,8 @@ shlex = "1.3"
 # CommonMark parser: the web renderer and the wiki's link scanner read code
 # the same way; the web crate adds the `html` feature.
 pulldown-cmark = { version = "0.13", default-features = false }
+# Match the parser's footnote labels. Already in the tree via pulldown-cmark.
+unicase = "2"
 # Server-side Mermaid renderer for /web wiki pages. `default-features = false`
 # drops its CLI and the PNG backend (resvg), which loads system fonts.
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
@@ -222,6 +224,7 @@ candle-core = "0.11.1"
 candle-nn = "0.11.1"
 candle-transformers = "0.11.1"
 tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
+rayon = "1.12"
 futures-util = "0.3"
 async-trait = "0.1"
 

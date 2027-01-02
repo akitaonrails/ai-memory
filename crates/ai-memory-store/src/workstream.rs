@@ -3289,6 +3289,17 @@ fn strip_column_prefixes(query: &str) -> String {
     let mut rest = query;
     let mut prev: Option<char> = None;
     while let Some(c) = rest.chars().next() {
+        // A label inside a phrase is searchable text. Copy each pair of
+        // quotes together so doubled quotes keep the next fragment literal.
+        if let Some(phrase) = rest.strip_prefix('"')
+            && let Some(end) = phrase.find('"')
+        {
+            let (quoted, tail) = rest.split_at(end + 2);
+            out.push_str(quoted);
+            rest = tail;
+            prev = Some('"');
+            continue;
+        }
         let starts_word = prev.is_none_or(|p| !(p.is_alphanumeric() || p == '_' || p == '/'));
         let filter_end = COLUMNS.iter().find_map(|column| {
             let name = rest.get(..column.len())?;
@@ -3397,6 +3408,10 @@ mod tests {
             "café_title:x a/body:y"
         );
         assert_eq!(strip_column_prefixes("título:x"), "título:x");
+        assert_eq!(
+            strip_column_prefixes(r#"content:"log ""Body : 測試"" title:x" OR body:done"#),
+            r#""log ""Body : 測試"" title:x" OR done"#
+        );
     }
 
     #[test]

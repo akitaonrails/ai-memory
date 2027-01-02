@@ -3762,8 +3762,10 @@ Use `ai-memory auth status` para verificar se um token está presente e
 > determinístico, portanto não defina `AI_MEMORY_LLM_MODEL` para este backend. Consolidação / lint /
 > exploração são tarefas de sumarização, então se o raciocínio padrão for muito pesado,
 > defina `AI_MEMORY_LLM_REASONING_EFFORT=none` ou `low` em vez disso, para que tokens de
-> pensamento ocultos não consumam o orçamento de JSON. Reserve raciocínio de alto esforço
-> para o seu agente de código.
+> pensamento ocultos não consumam o orçamento de JSON. Para mudar só uma tarefa, defina
+> `reasoning_effort` no perfil `[llm.<task>]` dela
+> ([esforço de raciocínio por tarefa](llm-provider-fallback.md#esforço-de-raciocínio-por-tarefa)).
+> Reserve raciocínio de alto esforço para o seu agente de código.
 
 ### Reutilização de credenciais do Codex
 

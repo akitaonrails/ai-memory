@@ -307,9 +307,11 @@ impl ApiClient {
             .headers()
             .get(reqwest::header::ETAG)
             .and_then(|value| value.to_str().ok())
-            .map(str::to_owned)
-            .or_else(|| if_none_match.map(str::to_owned));
+            .map(str::to_owned);
         if response.status() == StatusCode::NOT_MODIFIED {
+            // Only a 304 confirms the request's validator. Reusing it on a
+            // new body could hide a later restore of the original page.
+            let etag = etag.or_else(|| if_none_match.map(str::to_owned));
             return Ok(PageRead { page: None, etag });
         }
         let bytes = read_capped_bytes(response, &url).await?;

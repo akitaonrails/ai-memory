@@ -530,6 +530,35 @@ async fn rejects_response_larger_than_one_mebibyte() {
     );
 }
 
+/// The direct path sends whatever model the caller resolved
+/// (`gemini_decisions_model`, for example `gemini-decision-2`) in the JSON
+/// body, on the same fixed `/v1beta/decisions` path and with the same
+/// loopback credential rule as the default model.
+#[tokio::test]
+async fn direct_client_sends_the_configured_model_in_the_body() {
+    let server = MockServer::start().await;
+    mount(&server, scored_response()).await;
+    let adapter = GeminiDecisionsReranker::new(
+        ProviderAuth::required_api_key_from_env(
+            "GEMINI_API_KEY",
+            Some(SecretString::from(SENTINEL)),
+        ),
+        "gemini-decision-2",
+    )
+    .unwrap()
+    .with_base_url(server.uri());
+    assert_eq!(adapter.model(), "gemini-decision-2");
+    let scores = adapter.rerank("q", &candidates()).await.unwrap();
+    assert_eq!(scores.len(), 2);
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].url.path(), "/v1beta/decisions");
+    assert!(requests[0].headers.get("x-goog-api-key").is_none());
+    let sent: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(sent["model"], "gemini-decision-2");
+}
+
 #[tokio::test]
 async fn explicit_gateway_uses_its_path_and_named_x_goog_api_key() {
     let server = MockServer::start().await;

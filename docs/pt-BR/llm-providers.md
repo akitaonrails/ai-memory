@@ -184,8 +184,8 @@ outros modelos, então eles ficam em `auto` e podem responder com o JSON em
 texto, que é interpretado da mesma forma. Modelos Claude que rejeitam
 `temperature` diferente do padrão ou uma ferramenta forçada na API da
 Anthropic recebem o mesmo tratamento aqui. `AI_MEMORY_LLM_REASONING_EFFORT` não
-é enviado, e os embeddings não mudam: `bedrock` cobre apenas o provedor de
-chat. Em `[[llm_fallbacks]]`, `bedrock` lê a chave de `api_key_env` como
+é enviado, nem o `reasoning_effort` de uma tarefa ou entrada de fallback, e os
+embeddings não mudam: `bedrock` cobre apenas o provedor de chat. Em `[[llm_fallbacks]]`, `bedrock` lê a chave de `api_key_env` como
 `anthropic`, e o host de `base_url`, senão da região.
 
 ```bash
@@ -212,7 +212,9 @@ atuais: `thinkingBudget: 0` em `gemini-2.5-flash` (incluindo `-lite`),
 demais modelos para que o padrão do modelo seja usado. Defina
 `llm_reasoning_effort = "low"` ao usar `gemini-4-hydrogen` ou `gemini-4-neon`
 para consolidação ou auto-improve, evitando gastar o orçamento padrão `HIGH` de
-pensamento em cada chamada. Tokens de pensamento contam dentro de
+pensamento em cada chamada. Para baixar o esforço de uma tarefa só, defina
+`reasoning_effort` no perfil `[llm.<task>]` dela (veja
+[esforço de raciocínio por tarefa](llm-provider-fallback.md#esforço-de-raciocínio-por-tarefa)). Tokens de pensamento contam dentro de
 `maxOutputTokens`, portanto elevar o esforço em cargas estruturadas pode exigir
 um orçamento de saída maior.
 
@@ -691,7 +693,7 @@ registram um aviso na inicialização.
 
 Para chegar ao Decisions por um gateway, adicione uma tabela [`[rerank_endpoint]`](../config-properties.md#rerank_endpoint) com a `url` completa do gateway, o `model` (ou apelido) a pedir e `api_key_env`, o nome da variável com a credencial do gateway. A URL é usada como está, caminho incluído, e precisa ser `https`, ou `http` para um IP de loopback; `api_key_env` é obrigatório, exceto para um IP de loopback. Nesse caminho só a credencial nomeada é enviada, `OPENAI_API_KEY` e `llm_model` não são lidos, e uma resposta com um modelo diferente do apelido pedido é aceita (gateways resolvem apelidos) e registrada no log em nível debug. Sem a tabela nada muda: a chave continua indo só para `https://api.openai.com:443` e o modelo da resposta precisa ser igual a `llm_model`.
 
-`reranker = "gemini-decisions"` (ou `AI_MEMORY_RERANKER=gemini-decisions`) envia uma requisição tipada `POST /v1beta/decisions` para a Gemini Developer API (`https://generativelanguage.googleapis.com:443`) usando `gemini-decision-1` e `GEMINI_API_KEY` (ou `GOOGLE_API_KEY`) no cabeçalho `x-goog-api-key`, sem precisar de provedor generativo nem ler `llm_model` ou `llm_base_url`. O Vertex AI não expõe a Decisions API; apenas a Gemini Developer API (`v1beta/decisions`) é suportada diretamente. Cada consulta elegível envia uma entrada JSON compartilhada (`query` e candidatos numerados a partir de 1 com títulos e trechos limitados, sem enviar IDs internos de versão de página) e até 30 perguntas `score` de 4 níveis em paralelo (`c1`..`cN`) avaliadas em uma única passagem com zero tokens de saída. Cada pontuação esperada em `[0, 3]` é normalizada para `[0, 1]` dividindo por `3.0`, gerando relevâncias calibradas por candidato compatíveis com `min_relevance`. O adaptador aplica os mesmos limites de 64 KiB na requisição e 1 MiB na resposta, `rerank_timeout_secs`, slot de LLM de primeiro plano, telemetria da carga `rerank` (contabilizando `usage.total_input_tokens` validado e `0` tokens de saída mesmo quando `prompt_feedback.block_reason` bloqueia o prompt ou uma resposta vem malformada), desvio de proxy, ausência de retentativas e recusa de redirecionamentos do Decisions Choice. Para usar um gateway (ou substituir o modelo), configure [`[rerank_endpoint]`](../config-properties.md#rerank_endpoint): a URL é usada como escrita em `https` (ou `http` para IP de loopback) e apenas a credencial nomeada em `api_key_env` é enviada em `x-goog-api-key` (`GEMINI_API_KEY` e `GOOGLE_API_KEY` nunca são substituídas).
+`reranker = "gemini-decisions"` (ou `AI_MEMORY_RERANKER=gemini-decisions`) envia uma requisição tipada `POST /v1beta/decisions` para a Gemini Developer API (`https://generativelanguage.googleapis.com:443`) usando `gemini-decision-1` e `GEMINI_API_KEY` (ou `GOOGLE_API_KEY`) no cabeçalho `x-goog-api-key`, sem precisar de provedor generativo nem ler `llm_model` ou `llm_base_url`. Para enviar outro modelo nesse caminho direto, defina [`gemini_decisions_model`](../config-properties.md) (ou `AI_MEMORY_GEMINI_DECISIONS_MODEL`), por exemplo `gemini_decisions_model = "gemini-decision-2"`: o Google serve o [`gemini-decision-2`](https://aistudio.google.com/docs/models/gemini-decision-2) no mesmo endpoint, com o mesmo [formato de requisição](https://aistudio.google.com/docs/decisions-api#request) e o [mesmo preço](https://blog.google/innovation-and-ai/models-and-research/gemini-models/gemini-decision-2/) por token de entrada. O valor vai no campo JSON `model` e é conferido na inicialização (de 1 a 128 letras ASCII, dígitos, `.`, `-` ou `_`); destino, credencial e regras de loopback não mudam. As [notas de migração](https://aistudio.google.com/docs/decisions-api#calibration-migration) do Google dizem que os dois modelos calibram probabilidades e confiança de modo diferente, então reajuste `min_relevance` com as suas próprias consultas depois da troca. O Vertex AI não expõe a Decisions API; apenas a Gemini Developer API (`v1beta/decisions`) é suportada diretamente. Cada consulta elegível envia uma entrada JSON compartilhada (`query` e candidatos numerados a partir de 1 com títulos e trechos limitados, sem enviar IDs internos de versão de página) e até 30 perguntas `score` de 4 níveis em paralelo (`c1`..`cN`) avaliadas em uma única passagem com zero tokens de saída. Cada pontuação esperada em `[0, 3]` é normalizada para `[0, 1]` dividindo por `3.0`, gerando relevâncias calibradas por candidato compatíveis com `min_relevance`. O adaptador aplica os mesmos limites de 64 KiB na requisição e 1 MiB na resposta, `rerank_timeout_secs`, slot de LLM de primeiro plano, telemetria da carga `rerank` (contabilizando `usage.total_input_tokens` validado e `0` tokens de saída mesmo quando `prompt_feedback.block_reason` bloqueia o prompt ou uma resposta vem malformada), desvio de proxy, ausência de retentativas e recusa de redirecionamentos do Decisions Choice. Para usar um gateway, configure [`[rerank_endpoint]`](../config-properties.md#rerank_endpoint): a URL é usada como escrita em `https` (ou `http` para IP de loopback) e apenas a credencial nomeada em `api_key_env` é enviada em `x-goog-api-key` (`GEMINI_API_KEY` e `GOOGLE_API_KEY` nunca são substituídas). Nesse caminho vale `rerank_endpoint.model`, e um `gemini_decisions_model` deixado na configuração é ignorado com um aviso na inicialização.
 
 `reranker = "rerank-api"` (ou `AI_MEMORY_RERANKER=rerank-api`) envia um `POST` por consulta elegível à URL que `[rerank_endpoint]` nomeia, no formato documentado pela API de rerank v2 da Cohere: `{"model", "query", "documents", "top_n"}`, em que cada documento é o título e o trecho limitados e `top_n` é o tamanho do conjunto. Jina, vLLM (`/rerank`, `/v1/rerank`, `/v2/rerank`) e OpenRouter (`/api/v1/rerank`) aceitam o mesmo formato; a API própria da Voyage e o `/rerank` nativo do Text Embeddings Inference usam outros nomes de campo. `results[].index` e `results[].relevance_score` da resposta viram as pontuações. A Cohere documenta `relevance_score` como normalizado em `[0, 1]`, então `min_relevance` funciona com ele; uma pontuação fora dessa faixa (logits brutos de um modelo servido sem a ativação sigmoide), ou um índice ausente, duplicado ou fora da faixa, faz a chamada falhar e mantém a ordem local. A tabela exige `url` e `model`; `api_key_env` é obrigatório, exceto para um IP de loopback, e a chave de outro provedor nunca é usada no lugar. O adaptador usa os mesmos limites de requisição, o teto de 1 MiB na resposta, `rerank_timeout_secs`, o slot de LLM de primeiro plano, a telemetria da carga `rerank`, o desvio de proxy e a recusa de redirecionamentos do Decisions Choice.
 
@@ -731,7 +733,9 @@ perfil `[llm.<task>]` para ela (consulte `config.default.toml`); todas as outras
 usam o provedor global e sua cadeia de fallback. `[[llm_fallbacks]]`, `[llm.<task>]`
 e `[[llm.<task>.fallbacks]]` também aceitam um mapa opcional `headers` sobreposto sem
 distinção de maiúsculas/minúsculas sobre `llm_headers` global para roteamento em
-gateways ou cabeçalhos customizados de autenticação.
+gateways ou cabeçalhos customizados de autenticação, e um `reasoning_effort`
+opcional que substitui `llm_reasoning_effort` naquela cadeia de tarefa ou
+candidato.
 
 Embeddings são opcionais e separados do provedor de LLM. Defina
 `AI_MEMORY_EMBEDDING_PROVIDER=openai`, `voyage`, `google`/`gemini`,
@@ -754,6 +758,19 @@ para chaves reserva do mesmo provedor: liste os nomes das variáveis de ambiente
 `embedding_fallback_api_key_envs`. Os vetores mantêm a mesma identidade
 `{provider, model, dim}`, então nada é reprocessado. Veja
 [Fallback de chave de API dos embeddings](llm-provider-fallback.md#fallback-de-chave-de-api-dos-embeddings).
+
+O Google descontinuou o `gemini-embedding-2-preview` em 6 de novembro de 2026 e
+encaminha as chamadas dele para o `gemini-embedding-2`, que documenta como o
+mesmo espaço de embeddings: "no other code changes or vector re-indexing are
+needed" ([página do modelo](https://aistudio.google.com/docs/models/gemini-embedding-2-preview)).
+Defina `embedding_model = "gemini-embedding-2"`. Na partida seguinte o servidor
+regrava para o nome novo, numa transação, o rótulo dos vetores gravados sob o
+nome preview com o mesmo provedor e a mesma dimensão, e registra quantos mudou;
+nada é reprocessado. Um armazenamento que uma versão anterior já tinha
+reprocessado em parte sob o nome novo converge do mesmo jeito. Enquanto o nome
+preview continuar configurado, a partida registra um aviso com o nome que o
+substitui. A regravação só vai de um nome descontinuado para o sucessor que o
+Google documenta; qualquer outra troca de modelo continua exigindo reprocessar.
 
 Modelos de embedding assimétricos, treinados com uma instrução diferente para
 consultas e para o texto que está sendo indexado, precisam que essa instrução seja adicionada ao

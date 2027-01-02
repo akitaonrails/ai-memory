@@ -481,3 +481,196 @@ async fn a_handoff_at_the_newest_work_covers_the_interrupted_candidate() {
     baton(61, NOW + 500);
     assert_eq!(interrupted(&store, OwnerFilter::Unattributed).await, None);
 }
+
+/// A timestamp repair moves a session's end back before observations that
+/// predate it in the store; the close count still covers every row, so the
+/// read views keep the session closed. A later prompt still reopens it.
+#[tokio::test]
+async fn an_end_whose_count_covers_every_observation_stays_closed() {
+    let (_tmp, store) = open_seeded();
+    let conn = Connection::open(store.db_path()).unwrap();
+    // Session 31 closed over its two rows (work at NOW + 300, end at
+    // NOW + 310); the repair then moves its times before both.
+    conn.execute(
+        "UPDATE sessions SET ended_observation_count = 2 WHERE id = ?1",
+        params![&id(31)[..]],
+    )
+    .unwrap();
+    repair_times(&store, 31, NOW + 40, NOW + 50).await;
+    let ended_ids = |list: &[ai_memory_store::SessionSummary]| -> Vec<u8> {
+        list.iter()
+            .filter(|s| s.ended_at.is_some())
+            .map(|s| s.session_id.as_bytes()[15])
+            .collect()
+    };
+    let closed = store
+        .reader
+        .sessions_for_scope(ws(), proj_a(), OwnerFilter::Unattributed, false, 10, 0)
+        .await
+        .unwrap();
+    assert!(
+        ended_ids(&closed).contains(&31),
+        "repaired end stays closed"
+    );
+    let activity = store
+        .reader
+        .recent_session_activity(ws(), proj_a(), OwnerFilter::Unattributed, ts(NOW), 10)
+        .await
+        .unwrap();
+    assert!(
+        activity
+            .iter()
+            .find(|a| a.session_id.as_bytes()[15] == 31)
+            .unwrap()
+            .ended
+    );
+    assert_eq!(
+        interrupted(&store, OwnerFilter::Unattributed)
+            .await
+            .map(|c| c.0),
+        Some(30)
+    );
+    conn.execute(
+        "UPDATE sessions SET ended_at = ?1 WHERE id = ?2",
+        params![NOW + 600, &id(30)[..]],
+    )
+    .unwrap();
+    assert_eq!(interrupted(&store, OwnerFilter::Unattributed).await, None);
+
+    // New work in another project does not reopen it here.
+    observe(&conn, 89, 31, 3, "user-prompt", NOW + 1_500);
+    let closed = store
+        .reader
+        .sessions_for_scope(ws(), proj_a(), OwnerFilter::Unattributed, false, 10, 0)
+        .await
+        .unwrap();
+    assert!(
+        ended_ids(&closed).contains(&31),
+        "other-project work stays out"
+    );
+    assert_eq!(interrupted(&store, OwnerFilter::Unattributed).await, None);
+
+    // A genuine later prompt reopens it.
+    observe(&conn, 90, 31, 2, "user-prompt", NOW + 2_000);
+    let all = store
+        .reader
+        .sessions_for_scope(ws(), proj_a(), OwnerFilter::Unattributed, true, 10, 0)
+        .await
+        .unwrap();
+    assert!(
+        all.iter()
+            .find(|s| s.session_id.as_bytes()[15] == 31)
+            .unwrap()
+            .ended_at
+            .is_none()
+    );
+    assert_eq!(
+        interrupted(&store, OwnerFilter::Unattributed)
+            .await
+            .map(|c| c.0),
+        Some(31)
+    );
+    let activity = store
+        .reader
+        .recent_session_activity(ws(), proj_a(), OwnerFilter::Unattributed, ts(NOW), 10)
+        .await
+        .unwrap();
+    assert!(
+        !activity
+            .iter()
+            .find(|a| a.session_id.as_bytes()[15] == 31)
+            .unwrap()
+            .ended
+    );
+}
+
+/// Rewrite a session's times through the writer's timestamp repair.
+async fn repair_times(store: &Store, session: u8, started_at_us: i64, ended_at_us: i64) {
+    let summary = store
+        .writer
+        .repair_session_times(
+            ws(),
+            proj_a(),
+            vec![ai_memory_store::SessionTimesCandidate {
+                session_id: ai_memory_core::SessionId::from_slice(&id(session)).unwrap(),
+                started_at_us,
+                ended_at_us: Some(ended_at_us),
+            }],
+            NOW + 100_000,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(summary.repaired.len(), 1, "{summary:?}");
+    assert!(!summary.repaired[0].end_kept_open);
+}
+
+/// A large session the repair moved before all of its work stays closed in
+/// every read view.
+#[tokio::test]
+async fn a_large_repaired_session_stays_closed() {
+    const ROWS: i64 = 2_000;
+    let (_tmp, store) = open_seeded();
+    let mut conn = Connection::open(store.db_path()).unwrap();
+    let tx = conn.transaction().unwrap();
+    tx.execute(
+        "INSERT INTO sessions (id, workspace_id, project_id, agent_kind, cwd, started_at, \
+                               ended_at, ended_observation_count) \
+         VALUES (?1, ?2, ?3, 'claude-code', '/w/a', ?4, ?5, ?6)",
+        params![
+            &id(36)[..],
+            &id(1)[..],
+            &id(2)[..],
+            NOW + 5_000,
+            NOW + 5_000 + ROWS,
+            ROWS
+        ],
+    )
+    .unwrap();
+    for n in 0..ROWS {
+        let mut obs = [0u8; 16];
+        obs[0] = 36;
+        obs[8..].copy_from_slice(&n.to_be_bytes());
+        tx.execute(
+            "INSERT INTO observations \
+             (id, session_id, workspace_id, project_id, kind, title, body, importance, created_at) \
+             VALUES (?1, ?2, ?3, ?4, 'user-prompt', 't', 'b', 5, ?5)",
+            params![
+                &obs[..],
+                &id(36)[..],
+                &id(1)[..],
+                &id(2)[..],
+                NOW + 5_000 + n
+            ],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    repair_times(&store, 36, NOW + 10, NOW + 20).await;
+
+    let closed = store
+        .reader
+        .sessions_for_scope(ws(), proj_a(), OwnerFilter::Unattributed, false, 10, 0)
+        .await
+        .unwrap();
+    assert!(closed.iter().any(|s| s.session_id.as_bytes()[15] == 36));
+    let activity = store
+        .reader
+        .recent_session_activity(ws(), proj_a(), OwnerFilter::Unattributed, ts(NOW), 10)
+        .await
+        .unwrap();
+    assert!(
+        activity
+            .iter()
+            .find(|a| a.session_id.as_bytes()[15] == 36)
+            .unwrap()
+            .ended
+    );
+    assert_ne!(
+        interrupted(&store, OwnerFilter::Unattributed)
+            .await
+            .map(|c| c.0),
+        Some(36)
+    );
+}

@@ -6,7 +6,7 @@
 # `data_dir` is intentionally absent here: it's set by `--data-dir`
 # or `AI_MEMORY_DATA_DIR`, and the config file lives inside it.
 
-# Human-facing terminal language: "en", "pt-BR", "es-AR" or "zh-CN". --language overrides this.
+# Human-facing terminal language: "en", "pt-BR", "es-AR", "zh-CN" or "tr". --language overrides this.
 # JSON, MCP, stored content and technical diagnostics keep their original format.
 language = "en"
 
@@ -121,8 +121,9 @@ log_level = "info"
 #     With a [rerank_endpoint] table it calls that gateway instead, with only
 #     the credential the table names.
 #   - "gemini-decisions": calls Google's Gemini Decisions API
-#     (`POST /v1beta/decisions`, `gemini-decision-1`) with GEMINI_API_KEY or
-#     GOOGLE_API_KEY in `x-goog-api-key` (or a [rerank_endpoint] gateway) and
+#     (`POST /v1beta/decisions`, `gemini-decision-1` or gemini_decisions_model)
+#     with GEMINI_API_KEY or GOOGLE_API_KEY in `x-goog-api-key` (or a
+#     [rerank_endpoint] gateway) and
 #     no generative provider; evaluates one 4-level `score` question per
 #     candidate in one pass (0 output tokens) and normalizes scores to [0, 1],
 #     compatible with min_relevance.
@@ -143,6 +144,18 @@ log_level = "info"
 # wrong count or an out-of-range value keeps the pre-rerank order. Ignored by
 # the other rerankers. Env equivalent: `AI_MEMORY_RERANK_LLM_FORMAT`.
 # rerank_llm_format = "indexed"
+
+# Model the direct reranker = "gemini-decisions" sends to Google. Unset keeps
+# `gemini-decision-1`; Google also serves `gemini-decision-2`
+# (https://aistudio.google.com/docs/models/gemini-decision-2). Google reports
+# probabilities and score confidence differently per model and asks to re-tune
+# thresholds when switching
+# (https://aistudio.google.com/docs/decisions-api#calibration-migration), so
+# re-tune min_relevance after switching. With
+# a [rerank_endpoint] table, rerank_endpoint.model is sent instead and this key
+# is ignored with a startup warning, as it is by the other rerankers. Env
+# equivalent: `AI_MEMORY_GEMINI_DECISIONS_MODEL`.
+#   gemini_decisions_model = "gemini-decision-2"
 
 # Seconds one reranker call may take before memory_query keeps its pre-rerank
 # order. Raise it when an LLM fallback chain answers slowly. Must be at least 1.
@@ -233,8 +246,9 @@ log_level = "info"
 
 # Reasoning effort sent to the provider. Unset leaves the model default. Values:
 # none, minimal, low, medium, high, xhigh, max, ultra, persistent. Each provider
-# maps the value to its own request field. Env equivalent:
-# `AI_MEMORY_LLM_REASONING_EFFORT`.
+# maps the value to its own request field; Bedrock, Copilot and Cursor do not
+# send it. A task profile or a fallback entry below can replace it with its own
+# `reasoning_effort`. Env equivalent: `AI_MEMORY_LLM_REASONING_EFFORT`.
 #   llm_reasoning_effort = "medium"
 
 # Temperature pinned on every LLM chat request, replacing the value each
@@ -276,8 +290,9 @@ log_level = "info"
 # LLM chain. `headers` adds HTTP headers for that entry only, in the
 # `llm_headers` format; a header named in both takes the entry's value. Use it
 # when each key needs its own header value, such as Anthropic's
-# `anthropic-workspace-id`. There is no environment shorthand. See
-# docs/llm-provider-fallback.md.
+# `anthropic-workspace-id`. `reasoning_effort` replaces `llm_reasoning_effort`
+# for that entry only, with the same values. There is no environment
+# shorthand. See docs/llm-provider-fallback.md.
 #   [[llm_fallbacks]]
 #   provider    = "openai-compat"
 #   model       = "poolside/laguna-s-2.1-free"
@@ -520,15 +535,21 @@ ledger_retention_months = 0        # 0 = never delete hook event ledgers
 # OAuth, Codex and Cursor reject api_key_env and keep their native login.
 # A named variable that is missing fails serve startup. `headers` adds headers
 # for the task's primary over `llm_headers`, like a fallback entry's `headers`.
-# Timeout, compatibility options and reasoning effort remain global.
+# `reasoning_effort` replaces `llm_reasoning_effort` for the task's primary and
+# for each of its fallbacks that does not set its own. `none` is sent to the
+# provider, so it is not the same as unset. The key alone does not make a
+# profile: the table still needs `provider`. Timeout and compatibility options
+# remain global.
 #
 # Nested scalar environment overrides use double underscores, for example
-# AI_MEMORY_LLM__BOOTSTRAP__PROVIDER. Fallback lists are config-only.
+# AI_MEMORY_LLM__BOOTSTRAP__PROVIDER or
+# AI_MEMORY_LLM__BOOTSTRAP__REASONING_EFFORT. Fallback lists are config-only.
 #   [llm.bootstrap]
 #   provider = "openai-compat"
 #   model = "local-model"
 #   base_url = "http://127.0.0.1:49375/v1"
 #   api_key_env = "AI_MEMORY_LOCAL_ROUTER_TOKEN"
+#   reasoning_effort = "low"
 #
 #   [[llm.bootstrap.fallbacks]]
 #   provider = "gemini"
@@ -823,10 +844,10 @@ min_session_age_secs = 600
 # alone and never deleted. Off by default. A page is skipped as near-empty
 # below min_chars non-whitespace characters, as low entropy below
 # min_entropy_bits_per_char (Shannon entropy per character, finite and at least
-# 0), and as repetitive when 1 - distinct_tokens / total_tokens exceeds
-# max_repetition_ratio (0.0 to 1.0). The repetition check starts once a body
-# has repetition_min_tokens tokens, so a short terse note is never judged
-# repetitive.
+# 0), and as repetitive when it has fewer than 32 different tokens and
+# 1 - distinct_tokens / total_tokens exceeds max_repetition_ratio (0.0 to 1.0).
+# The repetition check starts once a body has repetition_min_tokens tokens, so
+# a short terse note is never judged repetitive.
 # [auto_improve.scheduler.experience_entropy_filter]
 # enabled = false
 # min_chars = 16
@@ -898,11 +919,19 @@ brief_on_project_change = false
 # launch_probe_retries sends up to 2 more probes after one gets no answer,
 # 100 ms then 200 ms apart (env `AI_MEMORY_RUN_LAUNCH_PROBE_RETRIES`). The
 # request that opens the workstream is never retried.
+#
+# jail_bearer_token_file names a file holding a least-privilege bearer (an
+# `aim_` API key) that `run --jail` passes into ai-jail as
+# AI_MEMORY_AUTH_TOKEN. A relative path resolves against the data dir. Unset
+# by default; the launch refuses a file that is missing, blank, or holds the
+# [auth] bearer. An AI_MEMORY_AUTH_TOKEN in the environment wins, and an
+# AI_MEMORY_SERVER_URL in the environment disables it.
 # [run]
 # require_server = false
 # exit_prompt = true
 # launch_probe_timeout_ms = 2000
 # launch_probe_retries = 0
+#   jail_bearer_token_file = "jail-token"
 
 # Client-side hook spool retry policy. max_attempts is the number of failed
 # drain passes before a spooled hook event is dropped. 0 disables the limit.
@@ -1127,6 +1156,7 @@ brief_on_project_change = false
 # equivalent: `AI_MEMORY_SEARCH_FTS_STOPWORDS=a,b,c`; a blank value is ignored.
 # [search.fts]
 #   stopwords = ["e", "é", "de", "que", "em", "uma"]
+#   turkish_fold = false
 
 # Estimated token budget for the evidence memory_query(answer=true) sends to
 # the model, counting each UTF-8 byte as one token. Unset (the default) admits
@@ -1165,9 +1195,11 @@ brief_on_project_change = false
 #
 # harvest_prompts is "all" (the default) or "interactive". "interactive" skips
 # prompts from sessions a launcher stamped as automation (an orchestrator sets
-# `AI_MEMORY_SESSION_ORIGIN=automation` in the harness environment), so a
-# generated brief is not harvested as your own preference. Those sessions are
-# still captured, and their curated pages and stack signals still contribute.
+# `AI_MEMORY_SESSION_ORIGIN=automation` in the harness environment; the
+# OpenCode plugins and the OMP extension mark a subagent's session themselves),
+# so a generated brief is not harvested as your own preference. Those sessions
+# are still captured, and their curated pages and stack signals still
+# contribute.
 # [profile]
 # enabled = "auto"
 # share = "auto"

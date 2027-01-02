@@ -217,6 +217,7 @@ mod tests {
             project_name: project.to_owned(),
             page_count: pages,
             last_updated: last_updated.map(str::to_owned),
+            last_activity: None,
         }
     }
 
@@ -308,6 +309,7 @@ mod tests {
             project_name: "legacy".to_owned(),
             page_count: 1,
             last_updated: None,
+            last_activity: None,
         }];
         let out = render_human(&ai_memory_core::i18n::Localizer::default(), &rows);
         let data_line = out.lines().nth(1).expect("one data line");

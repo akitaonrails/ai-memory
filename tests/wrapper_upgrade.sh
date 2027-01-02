@@ -116,6 +116,8 @@ run_upgrade_case prefixed 1 --config '/tmp/ai memory.toml'
 assert_contains "${TMP_ROOT}/prefixed/docker.log" "compose up -d"
 run_upgrade_case localized 1 --language=es_AR.UTF-8
 assert_contains "${TMP_ROOT}/localized/docker.log" "compose up -d"
+run_upgrade_case localized-tr 1 --language=tr_TR.UTF-8
+assert_contains "${TMP_ROOT}/localized-tr/docker.log" "compose up -d"
 
 # A compose file that pins a release tag keeps the container on it after the
 # pull; the upgrade must say so rather than imply the server moved (#2931).

@@ -71,6 +71,9 @@ ai-memory removes those limits.
   default path uses **zero LLM calls**: capture, search, and handoffs all
   work with no API key.
 
+  If you add a provider later, [preview older summaries](docs/lifecycle-ops.md#consolidate-backfill)
+  and choose which sessions to send for consolidation.
+
 - **It ages memory without an LLM.** Memory decays on a schedule you can
   tune per tier, and memory you use decays *slower*: opening a page,
   searching it, or reaching it through a link counts as use. When episodic
@@ -695,7 +698,7 @@ Search modes, entities, feedback, briefings, and the web API are covered in [`do
 ### Interface language
 
 Use `ai-memory --language pt-BR status` or set `AI_MEMORY_LANGUAGE=pt-BR`
-for Brazilian Portuguese, `es-AR` for Argentine Spanish, and `zh-CN` for Simplified Chinese. The web interface follows the browser's language
+for Brazilian Portuguese, `es-AR` for Argentine Spanish, `zh-CN` for Simplified Chinese, and `tr` for Turkish. The web interface follows the browser's language
 and offers an independent language selector. See [interface languages](docs/localization.md)
 for configuration, translation boundaries and contributor instructions.
 
@@ -774,7 +777,8 @@ and optional post-fusion reranking via zero-API local cross-encoder
 (`reranker = "local"`, alias `"hs-rerank-1"`), `llm`, the native OpenAI
 Decisions Choice backend (`reranker = "decisions-choice"`, optionally through an
 explicit gateway), Google's Gemini Decisions API (`reranker = "gemini-decisions"`,
-direct `gemini-decision-1` or an explicit gateway), or any Cohere-style `/rerank`
+direct `gemini-decision-1`, another model via `gemini_decisions_model`, or an
+explicit gateway), or any Cohere-style `/rerank`
 endpoint (`reranker = "rerank-api"`). Configuration lives
 in [`docs/llm-providers.md`](docs/llm-providers.md).
 

@@ -98,7 +98,9 @@ pub async fn run_embedding_backfill(
     let model = embedder.model_identity();
     let dim = embedder.dim();
 
-    let candidates = reader.decay_candidates(workspace_id, project_id).await?;
+    // Keep only identity across provider calls. The wiki supplies the body
+    // and abstract for each page that actually needs a vector.
+    let candidates = reader.latest_page_ids(workspace_id, project_id).await?;
     let already: HashSet<_> = if options.reembed {
         HashSet::new()
     } else {
@@ -142,10 +144,10 @@ pub async fn run_embedding_backfill(
     let mut pending = Vec::with_capacity(EMBEDDING_WRITE_BATCH);
     let mut pending_abstract = Vec::with_capacity(EMBEDDING_WRITE_BATCH);
 
-    for cand in candidates {
-        let need_body = !already.contains(&cand.id);
+    for (page_id, path) in candidates {
+        let need_body = !already.contains(&page_id);
         let need_abstract =
-            abstract_bearing.contains(&cand.id) && !already_abstract.contains(&cand.id);
+            abstract_bearing.contains(&page_id) && !already_abstract.contains(&page_id);
         if !need_body && !need_abstract {
             counts.skipped += 1;
             continue;
@@ -159,18 +161,15 @@ pub async fn run_embedding_backfill(
             counts.would_embed += 1;
             continue;
         }
-        let md = match wiki
-            .read_page_async(workspace_id, project_id, &cand.path)
-            .await
-        {
+        let md = match wiki.read_page_async(workspace_id, project_id, &path).await {
             Ok(md) => md,
             Err(e) => {
-                warn!(path = %cand.path, error = %e, "embed: skip unreadable page");
+                warn!(path = %path, error = %e, "embed: skip unreadable page");
                 // Durable, so the page is attributable after the container
                 // that logged this is gone (#528).
                 let _ = writer
                     .record_embed_failure(
-                        cand.id,
+                        page_id,
                         ai_memory_store::EmbedOutcome::Unreadable,
                         Some(e.to_string()),
                     )
@@ -186,7 +185,7 @@ pub async fn run_embedding_backfill(
                 // idle one, which is what made #509 undiagnosable.
                 let _ = writer
                     .record_embed_failure(
-                        cand.id,
+                        page_id,
                         ai_memory_store::EmbedOutcome::SkippedEmpty,
                         None,
                     )
@@ -195,17 +194,17 @@ pub async fn run_embedding_backfill(
             } else {
                 match embedder.embed_document(&md.body).await {
                     Ok(vec) => pending.push(EmbeddingWrite {
-                        page_id: cand.id,
+                        page_id,
                         vector_bytes: f32_vec_to_bytes(&vec),
                         provider: provider.clone(),
                         model: model.clone(),
                         dim,
                     }),
                     Err(e) => {
-                        warn!(path = %cand.path, error = %e, "embed: provider call failed");
+                        warn!(path = %path, error = %e, "embed: provider call failed");
                         let _ = writer
                             .record_embed_failure(
-                                cand.id,
+                                page_id,
                                 ai_memory_store::EmbedOutcome::Failed,
                                 Some(e.to_string()),
                             )
@@ -221,14 +220,14 @@ pub async fn run_embedding_backfill(
         if need_abstract && let Some(abstract_text) = frontmatter_abstract(&md.frontmatter) {
             match embedder.embed_document(abstract_text).await {
                 Ok(vec) => pending_abstract.push(EmbeddingWrite {
-                    page_id: cand.id,
+                    page_id,
                     vector_bytes: f32_vec_to_bytes(&vec),
                     provider: provider.clone(),
                     model: model.clone(),
                     dim,
                 }),
                 Err(e) => {
-                    warn!(path = %cand.path, error = %e, "embed: abstract provider call failed");
+                    warn!(path = %path, error = %e, "embed: abstract provider call failed");
                     counts.failed += 1;
                 }
             }

@@ -145,9 +145,10 @@ async fn dispatch(
         "ai-memory starting",
     );
     // The bridge only talks to the local server with proxies disabled, and an
-    // MCP client would surface the warning on every session start.
+    // MCP client would surface these warnings on every session start.
     if !matches!(command, Command::McpBridge(_)) {
         proxy_env::warn_unusable(&config.runtime_env);
+        config.log_load_warnings();
     }
 
     match command {
@@ -275,6 +276,9 @@ async fn dispatch(
         Command::Reorg(args) => commands::reorg::run(&config, args).await,
         Command::PurgeProject(args) => commands::purge_project::run(&config, args).await,
         Command::PurgeSession(args) => commands::purge_session::run(&config, args).await,
+        Command::ConsolidateBackfill(args) => {
+            commands::backfill_session_summaries::consolidate(&config, args).await
+        }
         Command::BackfillSessionSummaries(args) => {
             commands::backfill_session_summaries::run(&config, args).await
         }

@@ -840,7 +840,7 @@ async fn run_once_with_wiring(
     // jailed process opens its own, so preparing one out here would only be
     // cancelled again.
     if let (JailMode::Explicit(spec), Some(ai_jail)) = (&jail_plan.mode, &ai_jail) {
-        ensure_jail_does_not_export_config_token(config)?;
+        let jail_auth_token = resolve_jail_auth_token(config)?;
         ensure_jail_does_not_need_a_server_profile(config, &repository.cwd)?;
         let support = ai_jail_support(ai_jail)
             .with_context(|| format!("reading the toggles {} supports", ai_jail.display()))?;
@@ -916,6 +916,7 @@ async fn run_once_with_wiring(
                 support: &support,
                 contract: contract.as_ref(),
                 harness: requested_harness.is_some().then_some(provisional_harness),
+                jail_auth_token: jail_auth_token.as_deref(),
             },
             &toggles,
             jail_facts.project_config,
@@ -3300,7 +3301,18 @@ fn jail_decision(
 fn yolo_decision(confirmed_line: &str) -> bool {
     !matches!(
         confirmed_line.trim().to_lowercase().as_str(),
-        "n" | "no" | "não" | "nao" | "否" | "不" | "不是" | "不要" | "取消"
+        "n" | "no"
+            | "não"
+            | "nao"
+            | "否"
+            | "不"
+            | "不是"
+            | "不要"
+            | "取消"
+            | "h"
+            | "hayır"
+            | "hayir"
+            | "iptal"
     )
 }
 
@@ -4128,7 +4140,7 @@ async fn confirm_yolo_and_maybe_reexec(
         );
         (choices, outcome.folders, Some(next))
     };
-    ensure_jail_does_not_export_config_token(config)?;
+    let jail_auth_token = resolve_jail_auth_token(config)?;
     ensure_jail_does_not_need_a_server_profile(config, &inputs.checkout_root)?;
     // The re-exec replaces this process (or, off Unix, this process exits
     // once the child does), so its own prepared lease must be released here
@@ -4145,6 +4157,7 @@ async fn confirm_yolo_and_maybe_reexec(
             support: &support,
             contract: contract.as_ref(),
             harness: Some(offer.harness),
+            jail_auth_token: jail_auth_token.as_deref(),
         },
         &toggles,
         facts.project_config,
@@ -4193,6 +4206,9 @@ struct JailLaunch<'a> {
     /// re-exec. `None` on an automatic choice, which the server resolves
     /// later.
     harness: Option<ManagedHarness>,
+    /// Least-privilege bearer resolved from `[run].jail_bearer_token_file`,
+    /// injected via the `ai-jail` process environment (never argv or logs).
+    jail_auth_token: Option<&'a str>,
 }
 
 /// What a contract launch needs from [`exec_under_ai_jail`].
@@ -4354,6 +4370,9 @@ async fn exec_under_ai_jail(
     let forwarded = jail_forwarded_args(config, std::env::args_os().skip(1));
     let jail_lease_owner = mint_jail_lease_owner();
     let mut resolved = jail_resolved_env(config);
+    if let Some(token) = launch.jail_auth_token {
+        resolved.push(("AI_MEMORY_AUTH_TOKEN", token.to_owned()));
+    }
     resolved.push((JAIL_LEASE_OWNER_ENV, jail_lease_owner.clone()));
     // ai-jail's ephemeral private home hides `config.toml`, `bearer_token_file`,
     // and `<data_dir>/autowire-state/` while `--agent-state` mounts the host's
@@ -4523,6 +4542,103 @@ fn jail_resolved_env(config: &Config) -> Vec<(&'static str, String)> {
     env
 }
 
+/// Whether `a` and `b` name the same file, comparing canonical paths when both
+/// resolve on disk so a symlink to `[auth].bearer_token_file` is caught too.
+fn same_canonical_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// Resolve the bearer token to inject into an `ai-jail` re-exec, preserving
+/// security-boundary row 19 (`docs/security-boundaries.md`).
+///
+/// - `AI_MEMORY_AUTH_TOKEN` in the environment always wins: returns `Ok(None)`
+///   so the operator's explicit environment variable is forwarded unchanged.
+/// - Otherwise, when `[run].jail_bearer_token_file` is configured and
+///   `AI_MEMORY_SERVER_URL` did not come from the environment (so the file's
+///   token belongs to the configured server, matching #2763):
+///   - Reads the file with [`crate::config::read_token_file`] (same relative
+///     resolution, BOM strip, and trim as `[auth].bearer_token_file`).
+///   - Refuses if the path resolves to the same file as
+///     `[auth].bearer_token_file`, if the file is missing/unreadable/blank, or
+///     if its value matches `[auth].bearer_token` (constant-time comparison).
+///   - Returns `Ok(Some(token))` so [`exec_under_ai_jail`] passes it only in
+///     the `ai-jail` process environment as `AI_MEMORY_AUTH_TOKEN`.
+/// - Otherwise falls through to [`ensure_jail_does_not_export_config_token`].
+fn resolve_jail_auth_token(config: &Config) -> Result<Option<String>> {
+    use subtle::ConstantTimeEq as _;
+
+    if config.runtime_env.var_os("AI_MEMORY_AUTH_TOKEN").is_some() {
+        return Ok(None);
+    }
+    if config.runtime_env.server_url().is_none()
+        && let Some(raw) = config.run.configured_jail_bearer_token_file()
+    {
+        let (path, maybe_token) = crate::config::read_token_file(raw, &config.data_dir);
+        let auth_file_path = config
+            .auth
+            .token_file_path()
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                config
+                    .auth
+                    .bearer_token_file
+                    .as_deref()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| {
+                        if p.is_absolute() {
+                            p.to_path_buf()
+                        } else {
+                            config.data_dir.join(p)
+                        }
+                    })
+            });
+        if let Some(auth_path) = auth_file_path.as_deref()
+            && same_canonical_path(&path, auth_path)
+        {
+            return Err(anyhow!(
+                "[run].jail_bearer_token_file ({}) must not point to the same file as \
+                 [auth].bearer_token_file; use a separate least-privilege token (such as an \
+                 aim_ API key) for --jail",
+                path.display()
+            ));
+        }
+        let Some(token) = maybe_token else {
+            return Err(anyhow!(
+                "[run].jail_bearer_token_file ({}) is missing, unreadable, or empty; \
+                 fix the file, set AI_MEMORY_AUTH_TOKEN, or run without --jail",
+                path.display()
+            ));
+        };
+        // The trusted-proxy bearer lets its holder assert any operator,
+        // root included, so it is refused exactly like the root bearer.
+        let matches_server_secret = [
+            config.auth.bearer_token.as_deref(),
+            config.auth.actor_proxy_bearer_token.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .any(|secret| bool::from(token.as_bytes().ct_eq(secret.as_bytes())));
+        if matches_server_secret {
+            return Err(anyhow!(
+                "[run].jail_bearer_token_file ({}) holds the same bearer as [auth]; \
+                 use a separate least-privilege token (such as an aim_ API key) for --jail",
+                path.display()
+            ));
+        }
+        return Ok(Some(token));
+    }
+    ensure_jail_does_not_export_config_token(config)?;
+    Ok(None)
+}
+
 /// A token loaded from `config.toml` or its referenced file is server
 /// authority that the harness did not previously possess. ai-jail's private
 /// home cannot read it, but copying it into the re-exec environment would let
@@ -4539,7 +4655,8 @@ fn ensure_jail_does_not_export_config_token(config: &Config) -> Result<()> {
     {
         return Err(anyhow!(
             "--jail cannot forward the server bearer loaded from config into the managed harness; \
-             use a least-privilege AI_MEMORY_AUTH_TOKEN for this launch, or run without --jail"
+             configure [run].jail_bearer_token_file, pass a least-privilege AI_MEMORY_AUTH_TOKEN \
+             for this launch, or run without --jail"
         ));
     }
     Ok(())
@@ -5257,11 +5374,23 @@ fn unknown_run_profile(run: &crate::config::RunSettings, name: &str) -> anyhow::
 /// list applied to the spawned harness, preserving file order but letting a
 /// `--env` entry override a same-key `--env-file` line. Values are taken
 /// literally; neither source is expanded or interpreted.
+///
+/// A `--env-file` is read with the same bounds a `[run.profiles.*.env]`
+/// table gets at config load: at most 128 entries, a key of at most 256
+/// bytes, a value of at most 64 KiB, and no NUL byte in either. A file that
+/// exceeds them is refused with the same wording, so a hand-edited or runaway
+/// file fails like a broken profile instead of reaching the child environment
+/// unbounded.
 fn resolve_run_env(
     profile: Option<&crate::config::RunProfile>,
     env_file: Option<&Path>,
     env_args: &[(String, String)],
 ) -> Result<Vec<(String, String)>> {
+    use crate::config::{
+        MAX_RUN_ENV_ENTRIES as MAX_ENV_FILE_ENTRIES, MAX_RUN_ENV_KEY as MAX_ENV_KEY,
+        MAX_RUN_ENV_VALUE as MAX_ENV_VALUE,
+    };
+
     let mut merged: Vec<(String, String)> = Vec::new();
     if let Some(profile) = profile {
         for (key, value) in &profile.env {
@@ -5274,6 +5403,7 @@ fn resolve_run_env(
         // A BOM is not whitespace to `trim`, and would become part of the
         // first line's key.
         let contents = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
+        let mut entries = 0_usize;
         for (line_number, line) in contents.lines().enumerate() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -5281,6 +5411,34 @@ fn resolve_run_env(
             }
             let (key, value) = crate::cli::parse_env_kv(trimmed)
                 .map_err(|error| anyhow!("{}:{}: {error}", path.display(), line_number + 1))?;
+            if key.is_empty() || key.len() > MAX_ENV_KEY || key.contains(['=', '\0']) {
+                let message = format!(
+                    "{}:{}: invalid environment key {key:?}",
+                    path.display(),
+                    line_number + 1
+                );
+                anyhow::bail!("{message}");
+            }
+            if value.len() > MAX_ENV_VALUE || value.contains('\0') {
+                let message = format!(
+                    "{}:{}: environment value for {key:?} is invalid or exceeds {MAX_ENV_VALUE} bytes",
+                    path.display(),
+                    line_number + 1
+                );
+                anyhow::bail!("{message}");
+            }
+            if !merged.iter().any(|(existing, _)| {
+                environment_keys_equal(OsStr::new(existing), OsStr::new(&key), cfg!(windows))
+            }) {
+                entries += 1;
+                if entries > MAX_ENV_FILE_ENTRIES {
+                    let message = format!(
+                        "{}: at most {MAX_ENV_FILE_ENTRIES} environment entries",
+                        path.display()
+                    );
+                    anyhow::bail!("{message}");
+                }
+            }
             upsert_env(&mut merged, key, value);
         }
     }
@@ -8665,7 +8823,9 @@ mod tests {
         assert!(!yolo_decision("não"));
         assert!(!yolo_decision("NÃO\n"));
         assert!(!yolo_decision("nao"));
-        for refusal in ["否", "不\n", "不是", "不要", "取消"] {
+        for refusal in [
+            "否", "不\n", "不是", "不要", "取消", "h", "H", "hayır", "HAYIR\n", "hayir", "iptal",
+        ] {
             assert!(!yolo_decision(refusal), "{refusal:?}");
         }
         assert!(yolo_decision("是"));
@@ -11467,6 +11627,43 @@ mod tests {
         );
     }
 
+    /// `--env-file` gets the same bounds as a `[run.profiles.*.env]` table:
+    /// 128 entries, 64 KiB per value. Controls: a 128-entry file with a value
+    /// exactly at the cap still loads.
+    #[test]
+    fn resolve_run_env_bounds_the_env_file_like_a_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+
+        let mut at_cap = String::new();
+        for i in 0..127 {
+            at_cap.push_str(&format!("K{i}=v\n"));
+        }
+        at_cap.push_str(&format!("BIG={}\n", "x".repeat(64 * 1024)));
+        let loaded = resolve_run_env(None, Some(&write("at-cap.env", &at_cap)), &[]).unwrap();
+        assert_eq!(loaded.len(), 128);
+        assert_eq!(loaded[127].1.len(), 64 * 1024);
+
+        let mut over = at_cap.clone();
+        over.push_str("ONE_MORE=1\n");
+        let error = resolve_run_env(None, Some(&write("over.env", &over)), &[]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("at most 128 environment entries"),
+            "{error}"
+        );
+
+        let oversize = format!("BIG={}\n", "x".repeat(64 * 1024 + 1));
+        let error =
+            resolve_run_env(None, Some(&write("oversize.env", &oversize)), &[]).unwrap_err();
+        assert!(error.to_string().contains("exceeds 65536 bytes"), "{error}");
+    }
+
     #[test]
     fn build_launch_plan_with_env_overrides_reach_native_session_resolution() {
         // The same override list is what `run.rs` also applies to the spawned
@@ -11525,7 +11722,12 @@ mod tests {
 
         let mut config = Config::load(None, Some(temp.path().join("data"))).unwrap();
         config.home_dir = Some(home.to_string_lossy().into_owned());
-        let env = EffectiveChildEnv::from_runtime(&config.runtime_env);
+        // Pinned so a contributor's own CLAUDE_CONFIG_DIR cannot leak in.
+        let env =
+            EffectiveChildEnv::from_runtime(&config.runtime_env).with_additional_overrides(&[(
+                "CLAUDE_CONFIG_DIR".to_string(),
+                home.join(".claude").to_string_lossy().into_owned(),
+            )]);
         let endpoint = ServerEndpoint::from_pair(Some("http://memory.example".into()), None);
         let previous = ManagedNativeSessionReference {
             agent: AgentKind::ClaudeCode,
@@ -12167,6 +12369,7 @@ mod tests {
                     Language::PortugueseBrazil => "Outro serviço pode estar usando",
                     Language::SpanishArgentina => "Puede que otro servicio esté usando",
                     Language::ChineseSimplified => "可能有其他服务正在使用",
+                    Language::Turkish => "Bu adresi başka bir servis kullanıyor olabilir",
                     Language::English => unreachable!("English is checked above"),
                 };
                 assert!(report.contains(localized), "{report}");
@@ -13219,19 +13422,25 @@ mod tests {
         assert!(fresh.args.iter().any(|arg| arg == "--session-id"));
         assert!(!fresh.args.iter().any(|arg| arg == "--resume"));
 
-        let error = build_preflighted_launch_plan(
-            &ai_memory_core::i18n::Localizer::default(),
-            ManagedHarness::Claude,
-            None,
-            [OsString::from("--resume"), OsString::from("chosen")].to_vec(),
-            Some("linked"),
-            true,
-            temp.path(),
-            &cwd,
-            &env,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("--fresh cannot be combined"));
+        for (harness, args) in [
+            (ManagedHarness::Claude, &["--resume", "chosen"][..]),
+            (ManagedHarness::Codex, &["exec", "fork", "chosen"][..]),
+            (ManagedHarness::Codex, &["e", "fork", "chosen"][..]),
+        ] {
+            let error = build_preflighted_launch_plan(
+                &ai_memory_core::i18n::Localizer::default(),
+                harness,
+                None,
+                args.iter().map(OsString::from).collect(),
+                Some("linked"),
+                true,
+                temp.path(),
+                &cwd,
+                &env,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("--fresh cannot be combined"));
+        }
     }
 
     #[test]
@@ -14113,6 +14322,11 @@ mod tests {
                 vec![
                     ("FAKE_CALLS".into(), calls.display().to_string()),
                     ("FAKE_AGENTS".into(), listing.display().to_string()),
+                    // Pinned so a contributor's own CLAUDE_CONFIG_DIR cannot leak in.
+                    (
+                        "CLAUDE_CONFIG_DIR".into(),
+                        home.path().join(".claude").display().to_string(),
+                    ),
                 ],
                 &["--model", "test-model"],
             );
@@ -16490,6 +16704,7 @@ mod tests {
                 support: &support,
                 contract: None,
                 harness: Some(ManagedHarness::Antigravity),
+                jail_auth_token: None,
             },
             &[],
             false,
@@ -16514,6 +16729,223 @@ mod tests {
             std::fs::read_to_string(&autowire_file).unwrap(),
             "false",
             "jailed re-exec must receive AI_MEMORY_RUN_AUTOWIRE=false even if host env set true"
+        );
+    }
+
+    #[test]
+    fn resolve_jail_auth_token_enforces_row_19_guards_and_precedence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().to_path_buf();
+        let root_file = data_dir.join("root.token");
+        let jail_file = data_dir.join("jail.token");
+        let copy_file = data_dir.join("copy-of-root.token");
+        let blank_file = data_dir.join("blank.token");
+        std::fs::write(&root_file, "root-bearer-secret\n").unwrap();
+        std::fs::write(&jail_file, "\u{feff}aim_jail_least_priv\r\n").unwrap();
+        std::fs::write(&copy_file, "root-bearer-secret\n").unwrap();
+        std::fs::write(&blank_file, "   \n").unwrap();
+
+        let base_config = || {
+            let mut cfg = Config {
+                data_dir: data_dir.clone(),
+                server_url: "https://memory.example.invalid".into(),
+                server_url_explicit: true,
+                ..Config::default()
+            };
+            cfg.auth
+                .adopt_token_file(root_file.clone(), "root-bearer-secret".into());
+            cfg
+        };
+
+        // Control 1: valid distinct relative jail_bearer_token_file succeeds.
+        let mut cfg = base_config();
+        cfg.run.jail_bearer_token_file = Some(PathBuf::from("jail.token"));
+        assert_eq!(
+            resolve_jail_auth_token(&cfg).unwrap().as_deref(),
+            Some("aim_jail_least_priv")
+        );
+
+        // Control 2: explicit AI_MEMORY_AUTH_TOKEN in env always wins (even if
+        // jail_bearer_token_file points to a nonexistent path).
+        let mut env_wins = base_config();
+        env_wins.run.jail_bearer_token_file = Some(PathBuf::from("missing.token"));
+        env_wins.runtime_env = crate::config::RuntimeEnv::with_process_env_for_tests(&[(
+            "AI_MEMORY_AUTH_TOKEN",
+            "aim_explicit_env",
+        )]);
+        assert_eq!(resolve_jail_auth_token(&env_wins).unwrap(), None);
+
+        // Control 3: without jail_bearer_token_file, row 19 still refuses.
+        let no_jail_file = base_config();
+        assert!(
+            resolve_jail_auth_token(&no_jail_file)
+                .unwrap_err()
+                .to_string()
+                .contains("cannot forward the server bearer")
+        );
+
+        // Adversarial 1: same file as [auth].bearer_token_file is refused.
+        let mut same_file = base_config();
+        same_file.run.jail_bearer_token_file = Some(PathBuf::from("root.token"));
+        assert!(
+            resolve_jail_auth_token(&same_file)
+                .unwrap_err()
+                .to_string()
+                .contains("must not point to the same file as [auth].bearer_token_file")
+        );
+
+        // Adversarial 2: symlink pointing to [auth].bearer_token_file is refused.
+        #[cfg(unix)]
+        {
+            let link_file = data_dir.join("link-to-root.token");
+            std::os::unix::fs::symlink(&root_file, &link_file).unwrap();
+            let mut symlink_cfg = base_config();
+            symlink_cfg.run.jail_bearer_token_file = Some(PathBuf::from("link-to-root.token"));
+            assert!(
+                resolve_jail_auth_token(&symlink_cfg)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("must not point to the same file as [auth].bearer_token_file")
+            );
+        }
+
+        // Adversarial 3: separate file holding the same secret as [auth] is refused.
+        let mut same_secret = base_config();
+        same_secret.run.jail_bearer_token_file = Some(PathBuf::from("copy-of-root.token"));
+        assert!(
+            resolve_jail_auth_token(&same_secret)
+                .unwrap_err()
+                .to_string()
+                .contains("holds the same bearer as [auth]")
+        );
+
+        // Adversarial 3b: a file holding the trusted-proxy bearer is refused.
+        let mut proxy_secret = base_config();
+        proxy_secret.auth.actor_proxy_bearer_token = Some("aim_jail_least_priv".into());
+        proxy_secret.run.jail_bearer_token_file = Some(PathBuf::from("jail.token"));
+        assert!(
+            resolve_jail_auth_token(&proxy_secret)
+                .unwrap_err()
+                .to_string()
+                .contains("holds the same bearer as [auth]")
+        );
+
+        // Adversarial 4: missing or blank jail_bearer_token_file fails closed.
+        for bad in ["does-not-exist.token", "blank.token"] {
+            let mut bad_cfg = base_config();
+            bad_cfg.run.jail_bearer_token_file = Some(PathBuf::from(bad));
+            assert!(
+                resolve_jail_auth_token(&bad_cfg)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("is missing, unreadable, or empty"),
+                "{bad}"
+            );
+        }
+
+        // Adversarial 5: AI_MEMORY_SERVER_URL from env disables jail_bearer_token_file
+        // so the config's jail token is never sent to a different server (#2763 parity).
+        let mut env_server = base_config();
+        env_server.run.jail_bearer_token_file = Some(PathBuf::from("jail.token"));
+        env_server.runtime_env = crate::config::RuntimeEnv::default()
+            .with_server_url_for_tests("https://other.example.invalid");
+        assert!(
+            resolve_jail_auth_token(&env_server)
+                .unwrap_err()
+                .to_string()
+                .contains("cannot forward the server bearer")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_under_ai_jail_injects_jail_bearer_token_file_via_env_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let root_file = data_dir.join("root.token");
+        let jail_file = data_dir.join("jail.token");
+        std::fs::write(&root_file, "root-secret-never-jailed\n").unwrap();
+        std::fs::write(&jail_file, "aim_jail_injected_secret\n").unwrap();
+
+        let argv_file = tmp.path().join("jail-argv.txt");
+        let token_file = tmp.path().join("jail-token-env.txt");
+        let fake_jail = tmp.path().join("ai-jail");
+        std::fs::write(
+            &fake_jail,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$@\" > '{}'\n\
+                 printf '%s' \"${{AI_MEMORY_AUTH_TOKEN-unset}}\" > '{}'\n",
+                argv_file.display(),
+                token_file.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_jail, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut config = Config {
+            data_dir,
+            server_url: "https://memory.example.invalid".into(),
+            server_url_explicit: true,
+            ..Config::default()
+        };
+        config
+            .auth
+            .adopt_token_file(root_file, "root-secret-never-jailed".into());
+        config.run.jail_bearer_token_file = Some(PathBuf::from("jail.token"));
+
+        let jail_auth_token = resolve_jail_auth_token(&config).unwrap();
+        assert_eq!(jail_auth_token.as_deref(), Some("aim_jail_injected_secret"));
+
+        let support = JailSupport::default();
+        let code = exec_under_ai_jail(
+            &fake_jail,
+            &config,
+            JailSupervisorScope {
+                cwd: tmp.path(),
+                workspace: "default",
+                project: "app",
+                explicit_project_id: None,
+            },
+            JailLaunch {
+                support: &support,
+                contract: None,
+                harness: Some(ManagedHarness::Antigravity),
+                jail_auth_token: jail_auth_token.as_deref(),
+            },
+            &[],
+            false,
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+
+        let argv: Vec<String> = std::fs::read_to_string(&argv_file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            argv.windows(2)
+                .any(|pair| pair == ["--env", "AI_MEMORY_AUTH_TOKEN"]),
+            "ai-jail must forward AI_MEMORY_AUTH_TOKEN by name: {argv:?}"
+        );
+        assert!(
+            !argv
+                .iter()
+                .any(|arg| arg.contains("aim_jail_injected_secret")
+                    || arg.contains("root-secret-never-jailed")),
+            "neither token value may appear in ai-jail argv: {argv:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&token_file).unwrap(),
+            "aim_jail_injected_secret",
+            "ai-jail must receive the least-privilege jail token in its process environment"
         );
     }
 
@@ -16869,11 +17301,18 @@ mod tests {
             std::fs::write(&transcript_path, &raw).unwrap();
 
             let config = launch_config(home.path(), data.path(), address);
+            // Pinned so a contributor's own CLAUDE_CONFIG_DIR cannot leak in.
+            let pinned_claude_env = || {
+                vec![(
+                    "CLAUDE_CONFIG_DIR".to_string(),
+                    home.path().join(".claude").display().to_string(),
+                )]
+            };
             let make_args = |native: &[&str]| {
                 let mut args = run_args(
                     RunHarnessChoice::Claude,
                     fake_claude.clone(),
-                    Vec::new(),
+                    pinned_claude_env(),
                     native,
                 );
                 args.no_jail = true;
@@ -17024,8 +17463,12 @@ mod tests {
             std::fs::set_permissions(&fake_claude_clear, std::fs::Permissions::from_mode(0o755))
                 .unwrap();
 
-            let mut clear_args =
-                run_args(RunHarnessChoice::Claude, fake_claude_clear, Vec::new(), &[]);
+            let mut clear_args = run_args(
+                RunHarnessChoice::Claude,
+                fake_claude_clear,
+                pinned_claude_env(),
+                &[],
+            );
             clear_args.no_jail = true;
             clear_args.no_autowire = true;
             let exit3 =

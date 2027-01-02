@@ -3,6 +3,7 @@ import { after, before, describe, it } from "node:test";
 
 import { AiMemoryClient } from "../../src/client.js";
 import {
+  ArgumentError,
   InvalidParamsError,
   PreconditionFailedError,
   RpcError,
@@ -167,6 +168,26 @@ describe("pages against a real server", () => {
       PreconditionFailedError,
     );
     assert.equal((await memory.pages.read({ path: "notes/meta.md" })).body, "# Meta\nother writer");
+  });
+
+  it("keeps profile metadata intact when a single-page input is reused in a batch", async () => {
+    const scope = { workspace: "default", project: "_global" };
+    const profile = {
+      path: "profile/style/batch.md",
+      body: "# Style",
+      appliesTo: ["typescript"],
+      enforcedBy: "eslint rule",
+    };
+    const { pageId } = await memory.pages.write({ ...profile, scope });
+    const replacement = { ...profile, body: "# Revised", expectedPageId: pageId };
+    await assert.rejects(
+      memory.pages.writeBatch({ target: scope, pages: [replacement] }),
+      ArgumentError,
+    );
+    const page = await memory.pages.read({ path: profile.path, scope });
+    assert.equal(page.pageId, pageId);
+    assert.deepEqual(page.frontmatter["applies_to"], profile.appliesTo);
+    assert.equal(page.frontmatter["enforced_by"], profile.enforcedBy);
   });
 
   it("update preserves profile scope and enforcement when changing the body", async () => {

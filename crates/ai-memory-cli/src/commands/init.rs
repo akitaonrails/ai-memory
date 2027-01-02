@@ -576,6 +576,14 @@ mod tests {
         assert_eq!(load(&root, None).auth.token_pepper, first);
     }
 
+    /// Whether a written config sets `[auth] bearer_token_file`. Matches the
+    /// key itself, so a commented template example such as
+    /// `jail_bearer_token_file` does not count.
+    fn records_bearer_token_file(body: &str) -> bool {
+        body.lines()
+            .any(|line| line.trim_start().starts_with("bearer_token_file ="))
+    }
+
     /// Control: a data dir that already holds a database is an existing
     /// install, even with no config file. It gets no token and keeps the
     /// loopback no-auth behaviour.
@@ -589,7 +597,7 @@ mod tests {
         run(&cfg_in(&root), InitArgs { force: false }, None).unwrap();
 
         let body = std::fs::read_to_string(root.join("config.toml")).unwrap();
-        assert!(!body.contains("bearer_token_file"), "{body}");
+        assert!(!records_bearer_token_file(&body), "{body}");
         assert!(!crate::server_profiles::root_token_path(&root).exists());
         assert!(crate::config::read_hook_auth_token(&root).is_none());
         assert!(load(&root, None).auth.bearer_token.is_none());
@@ -609,7 +617,7 @@ mod tests {
 
         assert!(!crate::server_profiles::root_token_path(&root).exists());
         let body = std::fs::read_to_string(root.join("config.toml")).unwrap();
-        assert!(!body.contains("bearer_token_file"), "{body}");
+        assert!(!records_bearer_token_file(&body), "{body}");
     }
 
     /// With `--config` outside the data dir the token still lives in the data

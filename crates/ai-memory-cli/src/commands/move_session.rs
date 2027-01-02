@@ -89,11 +89,18 @@ pub async fn run(config: &Config, args: MoveSessionArgs) -> Result<()> {
         print_batch_report(i18n, &report, args.confirm);
     }
     if !args.confirm {
+        // A batch may be confirmed from a different checkout. Keep the
+        // source workspace we sent to the server, even when it was implicit.
+        let resolved = MoveSessionArgs {
+            from_workspace: request.from_workspace,
+            ..args
+        };
         println!(
             "{}",
-            i18n.format(
+            crate::localization::format(
+                i18n,
                 "cli-move-session-dry-run-nothing-was-written-re-run-with-confirm-to-apply",
-                &[("value0", apply_command(&args).to_string())]
+                &[("value0", apply_command(&resolved))]
             )
         );
     }
@@ -398,8 +405,9 @@ fn apply_command(args: &MoveSessionArgs) -> String {
         ));
     }
     if let Some(ws) = &args.from_workspace {
+        let separator = if ws.starts_with('-') { "=" } else { " " };
         cmd.push_str(&format!(
-            " --from-workspace {}",
+            " --from-workspace{separator}{}",
             super::render_shared::native_shell_quote(ws)
         ));
     }

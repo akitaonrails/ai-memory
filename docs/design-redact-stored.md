@@ -78,8 +78,10 @@ A stored copy does not always look like the value that was typed. The search
 also finds it inside one or two layers of JSON string escapes (a tool result
 kept as JSON, and JSON text quoted inside one), percent-encoded in whole or
 in part with hex in either case, and with `+` for a space. The stored bytes of
-the copy are replaced, whichever form it has. Base64, compressed and split
-copies are not found.
+the copy are replaced, whichever form it has. Query signals and entity
+names keep a lowercased copy of what was captured, with each run of
+whitespace collapsed to one space, so their walks also look for the value
+folded the same way. Base64, compressed and split copies are not found.
 
 ## Audit
 

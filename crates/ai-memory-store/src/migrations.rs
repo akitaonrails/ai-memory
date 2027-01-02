@@ -320,7 +320,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 132);
+        assert_eq!(version, 133);
         run(&mut conn).unwrap();
     }
 
@@ -4387,7 +4387,9 @@ mod tests {
         .unwrap();
         let arabic_matches = |conn: &Connection, table: &str| -> i64 {
             // A variant spelling: bare Alef where the stored text has Hamza.
-            let query = crate::fts_query::prepare_cjk_fts5_query("ادارة").unwrap();
+            let query =
+                crate::fts_query::prepare_cjk_fts5_query("ادارة", &crate::FtsStopwords::default())
+                    .unwrap();
             conn.query_row(
                 &format!("SELECT COUNT(*) FROM {table} WHERE {table} MATCH ?1"),
                 [query],
