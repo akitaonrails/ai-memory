@@ -221,6 +221,7 @@ diag-ts-integration-template-drifted-node-fs-import = la plantilla de integraci�
 diag-warning-pi-and-omp-both-resolve-to = advertencia: Pi y OMP resuelven los dos a { $value0 }, un directorio de agente que comparten{ "\u000A" }  (PI_CODING_AGENT_DIR, o PI_CONFIG_DIR de OMP).{ "\u000A" }  Cada agente carga todos los *.ts de ese directorio, así que instalar los dos{ "\u000A" }  captura cada evento dos veces, una como `pi` y otra como `omp`.{ "\u000A" }  Dales directorios separados, o mové OMP a un perfil con nombre, que{ "\u000A" }  ignora PI_CODING_AGENT_DIR (OMP_PROFILE=<nombre>, o `--profile <nombre>`{ "\u000A" }  tanto en `omp` como en `ai-memory install-hooks --agent omp`).
 diag-note-left-in-place-it-was-not = nota: se dejó { $value0 } en su lugar — no lo generó el instalador de este agente. Eliminalo vos si el agente no debería cargarlo más.
 diag-removed-superseded-extension = ✓ Se eliminó la extensión reemplazada { $value0 }
+diag-moved-older-extension-backups = ✓ Se movieron { $moved } copias de seguridad antiguas de la extensión de { $value0 } a { $value1 }
 diag-omp-auto-loads-direct-typescript-extensions-from = OMP carga automáticamente las extensiones TypeScript directas de { $value0 } en el próximo inicio.
 diag-if-you-re-already-inside-an-omp = Si ya estás en una sesión de `omp`, reiniciala para que la
 diag-new-extension-to-take-effect = extensión nueva tenga efecto.

@@ -225,7 +225,11 @@ fn relocate_sibling_extension_backups(
         if !(content.contains(&banner) && content.contains(&agent_const)) {
             continue;
         }
-        if crate::commands::path_util::create_private_dir(&backup.dir).is_err() {
+        if let Err(e) = crate::commands::path_util::create_private_dir(&backup.dir) {
+            eprintln!(
+                "[ai-memory] warning: could not create backup directory {}: {e}",
+                backup.dir.display()
+            );
             return;
         }
         let target = backup

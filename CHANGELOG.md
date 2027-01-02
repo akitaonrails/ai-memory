@@ -42,8 +42,6 @@ version in [`docs/changelog/`](docs/changelog/):
   server would refuse when another repository already used the old project
   name as a Git alias. (#3555)
 
-### Fixed
-
 - Fixed FTS5 searches such as `TITLE:alpha` and `Body : 東京` that returned
   matches outside the requested column. Both filters now accept any
   capitalization, including in CJK and Arabic searches. (#3540)
@@ -56,8 +54,6 @@ version in [`docs/changelog/`](docs/changelog/):
   such as a page's `tier` and `kind`. Schema preparation no longer drops
   `oneOf` and `const`: string choices become an `enum`, other unions become
   `anyOf`, and optional fields become `nullable`. (#3562)
-
-### Fixed
 
 - Fixed `ai-memory-importer document` shifting DOCX table values to the
   left when Word omits empty cells at the start of a row. The importer
@@ -89,8 +85,6 @@ version in [`docs/changelog/`](docs/changelog/):
   now reports the affected page and finishes the other pages before exiting
   with an error. (#3553)
 
-### Fixed
-
 - Kept the release heading link when viewing one version of the bundled
   changelog as HTML or Markdown. (#3411)
 
@@ -114,13 +108,10 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed the Received and Sent views in `/web/inbox` omitting the sender's
   classification and supporting evidence when expanding a message. (#3556)
 
-- Kept a regenerated agent extension's backup out of the extension directory.
-  `install-hooks --apply` copied the previous Pi or OMP extension to
-  `<name>.bak-<unix-ts>` beside it, and both harnesses load only
-  `.ts`/`.js`/`.mts`/`.mjs` from that directory, so every real rewrite left a
-  file they report as a skipped resource on each start. The displaced copy now
-  goes to `<data dir>/backups/agent-extensions/`, and the next run also moves
-  the copies older releases left beside the extension. (#3558)
+- Fixed Pi and OMP reporting a skipped resource on every start after
+  `install-hooks --apply` rewrote their extension: the previous copy is now
+  backed up under `<data dir>/backups/agent-extensions/` instead of beside the
+  extension, and backups older releases left there are moved too. (#3558)
 
 ## [3.8.6] - 2027-01-01
 
