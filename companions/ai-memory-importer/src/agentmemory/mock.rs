@@ -213,6 +213,12 @@ fn handle(state: &Mutex<MockState>, path: &str, body: &[u8]) -> (&'static str, V
                                 tool_text(&json!({
                                     "path": key.2,
                                     "page_id": latest.page_id,
+                                    "frontmatter": {
+                                        "title": latest.arguments["title"],
+                                        "tags": latest.arguments["tags"],
+                                        "kind": latest.arguments["kind"],
+                                        "tier": latest.arguments["tier"],
+                                    },
                                     "body": body,
                                     "truncated": truncated,
                                     "total_chars": total_chars,

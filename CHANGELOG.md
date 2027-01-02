@@ -21,6 +21,11 @@ version in [`docs/changelog/`](docs/changelog/):
   text results of XLSX formulas. Carriage returns now become spaces and
   literal strings such as `_x000D_` retain their spelling. (#3539)
 
+- Fixed `ai-memory-importer agentmemory-vault` redirecting a full vault path
+  to a file with the same name in a subfolder. Rerunning the import repairs
+  affected links only when the old body and imported metadata still match.
+  (#3547)
+
 ## [3.8.6] - 2027-01-01
 
 ### Fixed
