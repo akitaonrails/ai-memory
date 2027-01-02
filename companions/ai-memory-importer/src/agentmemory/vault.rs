@@ -441,10 +441,11 @@ pub(super) fn matches_previous_import(
         && fm["tier"] == version.tier
         && fm.as_object().is_some_and(|fields| {
             fields.keys().all(|key| {
-                // The server supplies the OKF type and generation stamp.
+                // The server supplies the OKF type and generation stamp, and
+                // on a multi-user server the writer's `last_modified_by`.
                 matches!(
                     key.as_str(),
-                    "title" | "tags" | "kind" | "tier" | "type" | "generated"
+                    "title" | "tags" | "kind" | "tier" | "type" | "generated" | "last_modified_by"
                 )
             })
         })
@@ -924,6 +925,55 @@ pub(crate) mod tests {
             .body
             .replace("notes/memories/team", "notes/memories/archive/team");
         assert!(version.previous_bodies.contains(&previous));
+    }
+
+    #[test]
+    fn previous_import_matches_the_frontmatter_a_real_server_stores() {
+        let td = tempdir().unwrap();
+        put(
+            td.path(),
+            "memories/archive/team.md",
+            "---\nid: old\n---\n# Old",
+        );
+        put(td.path(), "memories/team.md", "---\nid: live\n---\n# New");
+        put(
+            td.path(),
+            "memories/roster.md",
+            "---\nid: roster\n---\n# Roster\nSee [[memories/team]].\n",
+        );
+        let plan = plan(td.path(), &dest(), "notes", None).unwrap();
+        let version = &plan
+            .pages
+            .iter()
+            .find(|p| p.path == "notes/memories/roster.md")
+            .unwrap()
+            .versions[0];
+        let [previous] = version.previous_bodies.as_slice() else {
+            panic!("{:?}", version.previous_bodies);
+        };
+        // What ai-memory 3.8.6 stores for an import written with a DB-user
+        // token: its own OKF stamps plus the writer's attribution.
+        let stored = serde_json::json!({
+            "kind": version.kind,
+            "title": version.title,
+            "tags": version.tags,
+            "last_modified_by": {"username": "bob"},
+            "tier": version.tier,
+            "type": "Fact",
+            "generated": {"by": "process:ai-memory/3.8.6", "at": "2027-01-02T12:24:32Z"},
+        });
+        let page = |frontmatter: serde_json::Value| crate::mcp::ReadPage {
+            page_id: Some("v1".into()),
+            body: previous.clone(),
+            frontmatter,
+            truncated: false,
+            total_chars: None,
+        };
+        assert!(matches_previous_import(version, &page(stored.clone())));
+        // Metadata someone else added is still refused.
+        let mut pinned = stored;
+        pinned["pinned"] = serde_json::json!(true);
+        assert!(!matches_previous_import(version, &page(pinned)));
     }
 
     #[test]

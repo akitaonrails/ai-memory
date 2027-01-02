@@ -118,7 +118,8 @@ In a table, `[[beta\|Beta]]` keeps the escaped pipe so the link stays in one
 cell. Rerunning the import repairs misdirected links and links reduced to
 labels if the stored body, title, tags, kind and tier still match the
 earlier output. The repair also stops if the page has extra metadata
-besides the server's type and generation stamp. Code blocks and inline
+besides the server's type, generation stamp and, on a multi-user server,
+`last_modified_by`. Code blocks and inline
 code spans stay literal, including examples inside lists and block quotes
 and spans that cross line breaks. `--workspace` and `--project` name the one
 destination.
