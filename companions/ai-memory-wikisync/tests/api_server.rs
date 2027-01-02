@@ -3208,12 +3208,21 @@ async fn export_into_a_fresh_clone_of_an_old_export_rewrites_only_an_exact_old_f
 /// Run the built binary with a clean environment: no server or token
 /// leaks in from the developer's shell.
 async fn wikisync(args: Vec<String>, envs: Vec<(&'static str, &'static str)>) -> (i32, String) {
+    wikisync_with_stdout(args, envs, std::process::Stdio::piped()).await
+}
+
+async fn wikisync_with_stdout(
+    args: Vec<String>,
+    envs: Vec<(&'static str, &'static str)>,
+    stdout: std::process::Stdio,
+) -> (i32, String) {
     tokio::task::spawn_blocking(move || {
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_ai-memory-wikisync"))
             .args(&args)
             .env_remove("AI_MEMORY_SERVER_URL")
             .env_remove("AI_MEMORY_AUTH_TOKEN")
             .envs(envs)
+            .stdout(stdout)
             .output()
             .expect("run ai-memory-wikisync");
         let text = format!(
@@ -3300,6 +3309,48 @@ async fn git_hints_keep_the_destination_literal_for_exports_and_deletes() {
         export.contains(&add) && sync.contains(&rm),
         "{export}\n{sync}"
     );
+}
+
+#[tokio::test]
+async fn sync_check_keeps_its_verdict_when_the_report_pipe_closes() {
+    let (addr, fixture) = serve(Fixture::with_pages(vec![])).await;
+    let (_tmp, dest) = temp_dest();
+    fs::create_dir_all(dest.join("decisions")).unwrap();
+    for (file, expected) in [
+        (None, 0),
+        (Some(DECISION_FILE), 3),
+        (Some("Missing frontmatter"), 4),
+    ] {
+        if let Some(contents) = file {
+            fs::write(dest.join("decisions/db.md"), contents).unwrap();
+        }
+        let before = snapshot(&dest);
+        // Close before spawning so even the first report line hits the closed pipe.
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let (code, err) =
+            wikisync_with_stdout(check_args(addr, &dest, &[]), vec![], writer.into()).await;
+        assert_eq!(code, expected, "{err}");
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(snapshot(&dest), before);
+    }
+    assert!(fixture.mcp_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn sync_apply_stops_before_export_if_the_plan_cannot_be_printed() {
+    let (addr, fixture) = serve(Fixture::with_pages(vec![decision()])).await;
+    let (_tmp, dest) = temp_dest();
+    let mut args = check_args(addr, &dest, &[]);
+    args[1] = "--apply".into();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let (code, err) = wikisync_with_stdout(args, vec![], writer.into()).await;
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("cannot write sync plan"), "{err}");
+    assert!(!dest.join("decisions/db.md").exists());
+    assert!(!state::state_path(&dest).exists());
+    assert!(fixture.mcp_calls.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

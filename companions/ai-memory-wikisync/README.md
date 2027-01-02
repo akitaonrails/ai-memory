@@ -288,6 +288,11 @@ exit code:
 | 3 | drift: imports, exports or deletes are pending (unpropagated deletes count) |
 | 4 | conflicts or refusals need a person; wins over 3 |
 
+If a pipe reader stops early, for example `sync --check … | head`, the
+check still returns its verdict. Other errors writing the report return 1.
+With `sync --apply`, a failure to print the initial plan stops the run before
+it changes any pages.
+
 A clone without a state file (every CI checkout: the state is never
 committed) compares the repository with the server directly, so a page that
 differs is drift (3), not a conflict. `--check` cannot be combined with

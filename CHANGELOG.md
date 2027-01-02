@@ -26,6 +26,10 @@ version in [`docs/changelog/`](docs/changelog/):
   affected links only when the old body and imported metadata still match.
   (#3547)
 
+- Preserved the exit codes of `ai-memory-wikisync sync --check` when a
+  pipe reader closes early. The command used to panic instead of reporting
+  whether the checkout was in sync, had drifted or was blocked. (#3548)
+
 ## [3.8.6] - 2027-01-01
 
 ### Fixed
