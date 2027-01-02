@@ -316,6 +316,9 @@ export class ApiNamespace {
     const where = "api.handoffs";
     const a = argsObject(args, where) as ApiHandoffsArgs & Record<string, unknown>;
     const scope = this.#core.scope(a.scope, where);
+    if (a["anyOwner"] === true && a.allOwners !== true) {
+      throw new ArgumentError(`${where}: use allOwners to list every operator's handoffs`);
+    }
     // An object reused from handoffs.list can satisfy both types, but HTTP
     // cannot resume an MCP cursor or filter by the accepting session.
     for (const name of ["after", "acceptedBySession"]) {
