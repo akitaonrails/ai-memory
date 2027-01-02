@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the first-party Hermes plugin recording session lifecycle and user
+  prompts for cron, subagent, and flush contexts. These contexts can use
+  project-scoped recall without creating or writing a memory session. (#3524)
+
 ## [3.8.6] - 2027-01-01
 
 ### Fixed
