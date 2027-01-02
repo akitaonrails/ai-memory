@@ -398,7 +398,7 @@ async fn read_expected_response(
                 "Codex recovery returned an unexpected JSON-RPC response id",
             ));
         }
-        if value.get("error").is_some() {
+        if value.get("error").is_some_and(|err| !err.is_null()) {
             return Err(codex_reauth_error(
                 "Codex recovery returned a JSON-RPC error",
             ));
@@ -1010,5 +1010,24 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn read_expected_response_ignores_null_error_field() {
+        let mut total = 0usize;
+        let mut ok_reader =
+            std::io::Cursor::new(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":null,\"result\":{}}\n");
+        read_expected_response(&mut ok_reader, 7, &mut total)
+            .await
+            .expect("null JSON-RPC error must not fail");
+
+        let mut err_total = 0usize;
+        let mut err_reader = std::io::Cursor::new(
+            b"{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32000,\"message\":\"fail\"}}\n",
+        );
+        let err = read_expected_response(&mut err_reader, 7, &mut err_total)
+            .await
+            .expect_err("non-null JSON-RPC error must still fail");
+        assert!(err.to_string().contains("JSON-RPC error"));
     }
 }

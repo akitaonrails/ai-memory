@@ -242,7 +242,7 @@ pub(crate) fn parse_openai_embedding_values(body: &str, status: u16) -> LlmResul
         body: scrubbed_body(&format!("openai embeddings json: {e}; body={body}"), 1024),
         retry_after: None,
     })?;
-    if let Some(err) = v.get("error") {
+    if let Some(err) = v.get("error").filter(|err| !err.is_null()) {
         let msg = err
             .get("message")
             .and_then(|m| m.as_str())
@@ -1374,5 +1374,16 @@ mod tests {
                 "expected a redaction marker: {rendered}"
             );
         }
+    }
+
+    #[test]
+    fn parse_openai_embedding_values_ignores_null_error_field() {
+        let body = r#"{"error":null,"data":[{"embedding":[0.25,-0.5]}]}"#;
+        let values = parse_openai_embedding_values(body, 200).expect("null error must not fail");
+        assert_eq!(values, vec![0.25_f32, -0.5_f32]);
+
+        let err = parse_openai_embedding_values(r#"{"error":"quota exceeded"}"#, 200)
+            .expect_err("non-null error must still fail");
+        assert!(body_of(err).contains("quota exceeded"));
     }
 }

@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed OpenAI-compatible embedding parsing (`parse_openai_embedding_values`)
+  and Codex JSON-RPC recovery (`read_expected_response`) treating explicit
+  `"error": null` fields as provider or RPC failures.
+
 ## [3.8.7] - 2027-01-02
 
 ### Fixed
