@@ -30,6 +30,10 @@ version in [`docs/changelog/`](docs/changelog/):
   pipe reader closes early. The command used to panic instead of reporting
   whether the checkout was in sync, had drifted or was blocked. (#3548)
 
+- Fixed `ai-memory-wikisync` suggesting a different workspace or project
+  when the server returned a bare 404. It now points to the server URL
+  and the flags that enable the HTTP API. (#3549)
+
 ## [3.8.6] - 2027-01-01
 
 ### Fixed

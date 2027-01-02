@@ -1015,6 +1015,27 @@ async fn unauthorized_is_a_clear_error() {
 }
 
 #[tokio::test]
+async fn non_api_404_points_to_the_server_setup() {
+    // With /api/v1 disabled, ai-memory returns an empty 404. A proxy
+    // can also return its own error page before reaching the API.
+    for body in ["", "<h1>Not Found</h1>", r#"{"status":404}"#] {
+        let app = Router::new().fallback(move || async move { (StatusCode::NOT_FOUND, body) });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (_tmp, dest) = temp_dest();
+        let err = run(&args(addr, &dest, &["notes"]), Mode::Plan)
+            .await
+            .expect_err("missing API must fail");
+        server.abort();
+        let message = err.to_string();
+        assert!(message.contains("404"), "{message}");
+        assert!(message.contains("--enable-api"), "{message}");
+        assert!(!message.contains("--workspace/--project"), "{message}");
+    }
+}
+
+#[tokio::test]
 async fn unknown_scope_is_a_clear_404() {
     let (addr, _fixture) = serve(Fixture::new(fixture_pages()).missing_project()).await;
     let (_tmp, dest) = temp_dest();
@@ -1024,6 +1045,7 @@ async fn unknown_scope_is_a_clear_404() {
     let message = err.to_string();
     assert!(message.contains("404"), "{message}");
     assert!(message.contains("--workspace/--project"), "{message}");
+    assert!(!message.contains("--enable-api"), "{message}");
 }
 
 #[tokio::test]
@@ -1155,10 +1177,9 @@ async fn page_missing_on_read_fails_loudly() {
     let err = run(&args(addr, &dest, &["notes"]), Mode::Apply)
         .await
         .expect_err("ghost page must fail the run");
-    assert!(
-        err.to_string().contains("404") || err.to_string().contains("ghost"),
-        "{err}"
-    );
+    let message = err.to_string();
+    assert!(message.contains("404"), "{message}");
+    assert!(message.contains("deleted or expired mid-run"), "{message}");
     assert!(
         !dest.join("notes/a.md").exists(),
         "a failed batch writes nothing"
