@@ -123,6 +123,13 @@ try {
   const stops = requests.filter((r) => r.url.searchParams.get("event") === "stop");
   assert.equal(stops.filter((r) => r.payload.turn_checkpoint).length, 3);
   assert.equal(stops.find((r) => r.payload.sessionID === "child").payload.agent_id, "root-a");
+  // A child brief arrives as a user prompt, but the parent in the same process
+  // must still contribute its own prompts under harvest_prompts = "interactive".
+  for (const event of ["session-start", "user-prompt", "stop"]) {
+    const origin = (id) => requests.find((r) => r.url.searchParams.get("event") === event && r.payload.sessionID === id)?.url.searchParams.get("session_origin");
+    assert.equal(origin("child"), "automation", event);
+    assert.equal(origin("root-a"), null, event);
+  }
   assert.ok(requests.some((r) => r.payload?.output === "content-only tool evidence"));
   assert.ok(!requests.some((r) => r.url.searchParams.get("event") === "session-end"));
 

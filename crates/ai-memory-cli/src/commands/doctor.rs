@@ -27,6 +27,7 @@ mod hermes;
 mod presentation;
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -339,23 +340,31 @@ pub(crate) fn build_rows(
 /// Enumerate local native sessions for `cwd` across every scanned harness.
 /// Read-only. A harness whose store is unreadable, absent, or unsupported
 /// simply contributes nothing — the command never invents a gap it cannot see.
-pub(crate) async fn scan_local(home: &Path, cwd: &Path, since_days: u32) -> Vec<LocalScan> {
+/// `env` is the environment `Config::load` captured.
+pub(crate) async fn scan_local(
+    home: &Path,
+    cwd: &Path,
+    since_days: u32,
+    env: &dyn Fn(&str) -> Option<OsString>,
+) -> Vec<LocalScan> {
     scan_local_with(home, cwd, since_days, |harness| {
-        relocated_session_dir(harness, home, cwd)
+        relocated_session_dir(harness, home, cwd, env)
     })
     .await
 }
 
-/// Where `harness` keeps its sessions when the environment relocates its home
+/// Where `harness` keeps its sessions when `env` relocates its home
 /// (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `KIMI_CODE_HOME`, …), via the same
 /// launch-plan resolver `ai-memory run` uses. `None` means the default
-/// `$HOME`-relative store.
+/// `$HOME`-relative store. `env` is the environment `Config::load` captured,
+/// never the live one (invariant 1).
 pub(crate) fn relocated_session_dir(
     harness: ManagedHarness,
     home: &Path,
     cwd: &Path,
+    env: &dyn Fn(&str) -> Option<OsString>,
 ) -> Option<PathBuf> {
-    relocated_session_dir_at(harness, home, cwd, |name: &str| std::env::var_os(name))
+    relocated_session_dir_at(harness, home, cwd, |name: &str| env(name))
 }
 
 /// [`relocated_session_dir`] with the environment passed in.
@@ -461,7 +470,25 @@ fn synthetic_read_probe(harness: ManagedHarness, probe_path: &Path) -> serde_jso
 /// a real `Read` tool call, just never sent anywhere. Every
 /// `CaptureDisposition` maps to its own distinct status string; none are
 /// folded together.
-fn native_memory_reports(home: &Path, cwd: &Path) -> Vec<NativeMemoryReport> {
+fn native_memory_reports(
+    home: &Path,
+    cwd: &Path,
+    env: &dyn Fn(&str) -> Option<OsString>,
+) -> Vec<NativeMemoryReport> {
+    native_memory_reports_with(home, cwd, |harness, repo_root| {
+        relocated_session_dir(harness, home, repo_root, env)
+    })
+}
+
+/// [`native_memory_reports`] with the relocation lookup passed in, for the
+/// same reason as [`scan_local_with`]: tests pass `|_, _| None` so a
+/// developer's `CLAUDE_CONFIG_DIR` cannot hide a fixture planted under a
+/// temporary `$HOME`. The lookup receives the resolved repository root.
+fn native_memory_reports_with(
+    home: &Path,
+    cwd: &Path,
+    session_dir_for: impl Fn(ManagedHarness, &Path) -> Option<PathBuf>,
+) -> Vec<NativeMemoryReport> {
     let repo_root =
         ai_memory_consolidate::discover_main_repo_root(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let Some(repo_root_str) = repo_root.to_str() else {
@@ -469,7 +496,7 @@ fn native_memory_reports(home: &Path, cwd: &Path) -> Vec<NativeMemoryReport> {
     };
     let mut reports = Vec::new();
     for &harness in HARNESSES_WITH_KNOWN_NATIVE_MEMORY {
-        let session_dir = relocated_session_dir(harness, home, &repo_root);
+        let session_dir = session_dir_for(harness, &repo_root);
         let Some(memory_dir) = native_memory_dir(harness, home, &repo_root, session_dir.as_deref())
         else {
             continue;
@@ -508,10 +535,9 @@ fn native_memory_reports(home: &Path, cwd: &Path) -> Vec<NativeMemoryReport> {
     reports
 }
 
-/// [`scan_local`] with the relocation lookup passed in. The lookup reads the
-/// process environment, so a test that plants a fixture under a temporary
-/// `$HOME` passes `|_| None`: otherwise a developer's `CLAUDE_CONFIG_DIR`
-/// wins over that `$HOME` and the fixture is never found.
+/// [`scan_local`] with the relocation lookup passed in. A test that plants a
+/// fixture under a temporary `$HOME` passes `|_| None`, so no relocation
+/// variable can move the store away from that `$HOME`.
 async fn scan_local_with(
     home: &Path,
     cwd: &Path,
@@ -738,7 +764,8 @@ pub async fn run(config: &Config, args: crate::cli::DoctorArgs) -> Result<()> {
     };
 
     let identity = read_identity(&ep).await;
-    let local = scan_local(&home, &cwd, args.since_days).await;
+    let env = |name: &str| config.runtime_env.var_os(name);
+    let local = scan_local(&home, &cwd, args.since_days, &env).await;
 
     let counts = captured
         .iter()
@@ -767,16 +794,14 @@ pub async fn run(config: &Config, args: crate::cli::DoctorArgs) -> Result<()> {
         })
     });
 
-    let native_memory = native_memory_reports(&home, &cwd);
+    let native_memory = native_memory_reports(&home, &cwd, &env);
     let codex_hooks = codex_hook_trust(&config.runtime_env, &cwd).await;
     let repo_root =
         ai_memory_consolidate::discover_main_repo_root(&cwd).unwrap_or_else(|_| cwd.clone());
     let agentmemory_residue = super::agentmemory_residue::scan(
         &home,
         &repo_root,
-        &super::agentmemory_residue::mcp_config_candidates(&repo_root, &|name| {
-            std::env::var_os(name)
-        }),
+        &super::agentmemory_residue::mcp_config_candidates(&repo_root, &env),
     );
 
     let plugins = plugin_reports(&home, &cwd, &|name| {
@@ -2219,6 +2244,74 @@ mod tests {
         assert!(none.is_empty(), "no stores should mean no scans: {none:?}");
     }
 
+    /// `doctor` and `backfill` resolve a relocated store from the environment
+    /// `Config::load` captured, never from the live one: a store moved by the
+    /// passed `CLAUDE_CONFIG_DIR` is found, and with no relocation passed the
+    /// contributor's own `CLAUDE_CONFIG_DIR` cannot move the lookup away from
+    /// the fixture home.
+    #[tokio::test]
+    async fn session_store_lookups_read_the_captured_environment() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let home = root.join("home");
+        let cwd = root.join("repo");
+        let store = root.join("relocated-claude");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let session_dir = store
+            .join("projects")
+            .join(ai_memory_workstream::claude_project_dir_name(&cwd));
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let session_id = "11111111-2222-4333-8444-555555555555";
+        let header = serde_json::json!({"sessionId": session_id, "cwd": cwd});
+        std::fs::write(session_dir.join("sess.jsonl"), format!("{header}\n")).unwrap();
+        let captured =
+            |name: &str| (name == "CLAUDE_CONFIG_DIR").then(|| store.clone().into_os_string());
+        let nothing_captured = |_: &str| None;
+
+        assert_eq!(
+            relocated_session_dir(ManagedHarness::Claude, &home, &cwd, &captured),
+            Some(store.join("projects"))
+        );
+        assert_eq!(
+            super::super::backfill::import_session_dir(
+                &home,
+                &cwd,
+                ManagedHarness::Claude,
+                &captured
+            ),
+            Some(store.join("projects"))
+        );
+        assert_eq!(
+            relocated_session_dir(ManagedHarness::Claude, &home, &cwd, &nothing_captured),
+            None
+        );
+
+        let scans = scan_local(&home, &cwd, 0, &captured).await;
+        let claude = scans
+            .iter()
+            .find(|scan| scan.agent == AgentKind::ClaudeCode)
+            .unwrap_or_else(|| panic!("doctor must see the relocated store: {scans:?}"));
+        assert_eq!(claude.total, 1);
+        let (listed, _) =
+            super::super::backfill::collect_local_sessions(&home, &cwd, None, &captured).await;
+        assert!(
+            listed
+                .iter()
+                .any(|session| session.harness == ManagedHarness::Claude
+                    && session.native_session_id == session_id),
+            "{listed:?}"
+        );
+
+        // Control: without the captured relocation the store is invisible.
+        let unmoved = scan_local(&home, &cwd, 0, &nothing_captured).await;
+        assert!(
+            unmoved
+                .iter()
+                .all(|scan| scan.agent != AgentKind::ClaudeCode),
+            "{unmoved:?}"
+        );
+    }
+
     /// `doctor` and `backfill` must find a Qwen Code store wherever `run`
     /// does: moved by `advanced.runtimeOutputDir` in the user settings, or by
     /// a `~`-relative `QWEN_HOME`. Neither is visible from the environment
@@ -2415,12 +2508,12 @@ mod tests {
 
     #[test]
     fn native_memory_reports_is_not_excluded_without_a_marker() {
-        let home = tempfile::tempdir().unwrap();
-        let cwd = tempfile::tempdir().unwrap();
+        let home = ai_memory_test_support::tempdir_outside_any_checkout();
+        let cwd = ai_memory_test_support::tempdir_outside_any_checkout();
         let memory_dir = claude_memory_fixture(home.path(), cwd.path());
         std::fs::write(memory_dir.join("fact.md"), "x").unwrap();
 
-        let reports = native_memory_reports(home.path(), cwd.path());
+        let reports = native_memory_reports_with(home.path(), cwd.path(), |_, _| None);
         let claude = find_claude_report(&reports);
         assert_eq!(claude.status, "not excluded");
         assert_eq!(claude.file_count, 1);
@@ -2428,8 +2521,8 @@ mod tests {
 
     #[test]
     fn native_memory_reports_is_excluded_when_the_marker_covers_it() {
-        let home = tempfile::tempdir().unwrap();
-        let cwd = tempfile::tempdir().unwrap();
+        let home = ai_memory_test_support::tempdir_outside_any_checkout();
+        let cwd = ai_memory_test_support::tempdir_outside_any_checkout();
         let memory_dir = claude_memory_fixture(home.path(), cwd.path());
         std::fs::write(memory_dir.join("fact.md"), "x").unwrap();
         // An absolute pattern naming the fixture's own (fake) home, so this
@@ -2444,7 +2537,7 @@ mod tests {
         )
         .unwrap();
 
-        let reports = native_memory_reports(home.path(), cwd.path());
+        let reports = native_memory_reports_with(home.path(), cwd.path(), |_, _| None);
         let claude = find_claude_report(&reports);
         assert_eq!(claude.status, "excluded");
     }
@@ -2474,8 +2567,8 @@ mod tests {
 
     #[test]
     fn native_memory_reports_is_marker_invalid_for_a_broken_capture_table() {
-        let home = tempfile::tempdir().unwrap();
-        let cwd = tempfile::tempdir().unwrap();
+        let home = ai_memory_test_support::tempdir_outside_any_checkout();
+        let cwd = ai_memory_test_support::tempdir_outside_any_checkout();
         claude_memory_fixture(home.path(), cwd.path());
         // The exact dropped-`#` shape found in practice: a stray token right
         // after a `[capture]` header.
@@ -2485,21 +2578,21 @@ mod tests {
         )
         .unwrap();
 
-        let reports = native_memory_reports(home.path(), cwd.path());
+        let reports = native_memory_reports_with(home.path(), cwd.path(), |_, _| None);
         let claude = find_claude_report(&reports);
         assert_eq!(claude.status, "marker invalid");
     }
 
     #[test]
     fn native_memory_reports_file_count_ignores_subdirectories() {
-        let home = tempfile::tempdir().unwrap();
-        let cwd = tempfile::tempdir().unwrap();
+        let home = ai_memory_test_support::tempdir_outside_any_checkout();
+        let cwd = ai_memory_test_support::tempdir_outside_any_checkout();
         let memory_dir = claude_memory_fixture(home.path(), cwd.path());
         std::fs::write(memory_dir.join("fact.md"), "x").unwrap();
         std::fs::create_dir_all(memory_dir.join("a-subdirectory")).unwrap();
         std::fs::write(memory_dir.join("a-subdirectory/nested.md"), "y").unwrap();
 
-        let reports = native_memory_reports(home.path(), cwd.path());
+        let reports = native_memory_reports_with(home.path(), cwd.path(), |_, _| None);
         let claude = find_claude_report(&reports);
         assert_eq!(
             claude.file_count, 1,
@@ -2533,19 +2626,19 @@ mod tests {
         let memory_dir = claude_memory_fixture(home.path(), repo.path());
         std::fs::write(memory_dir.join("fact.md"), "x").unwrap();
 
-        let reports = native_memory_reports(home.path(), &subdir);
+        let reports = native_memory_reports_with(home.path(), &subdir, |_, _| None);
         let claude = find_claude_report(&reports);
         assert_eq!(claude.file_count, 1);
     }
 
     #[test]
     fn native_memory_reports_includes_antigravity_when_present() {
-        let home = tempfile::tempdir().unwrap();
-        let cwd = tempfile::tempdir().unwrap();
+        let home = ai_memory_test_support::tempdir_outside_any_checkout();
+        let cwd = ai_memory_test_support::tempdir_outside_any_checkout();
         let knowledge = antigravity_memory_fixture(home.path(), cwd.path());
         std::fs::write(knowledge.join("fact.md"), "x").unwrap();
 
-        let reports = native_memory_reports(home.path(), cwd.path());
+        let reports = native_memory_reports_with(home.path(), cwd.path(), |_, _| None);
         let ag = find_antigravity_report(&reports);
         assert_eq!(ag.status, "not excluded");
         assert_eq!(ag.file_count, 1);
@@ -2553,23 +2646,23 @@ mod tests {
 
     #[test]
     fn native_memory_reports_antigravity_counts_nested_artifacts() {
-        let home = tempfile::tempdir().unwrap();
-        let cwd = tempfile::tempdir().unwrap();
+        let home = ai_memory_test_support::tempdir_outside_any_checkout();
+        let cwd = ai_memory_test_support::tempdir_outside_any_checkout();
         let knowledge = antigravity_memory_fixture(home.path(), cwd.path());
         let item_dir = knowledge.join("item-1/artifacts");
         std::fs::create_dir_all(&item_dir).unwrap();
         std::fs::write(item_dir.join("summary.md"), "summary").unwrap();
         std::fs::write(knowledge.join("root-fact.md"), "fact").unwrap();
 
-        let reports = native_memory_reports(home.path(), cwd.path());
+        let reports = native_memory_reports_with(home.path(), cwd.path(), |_, _| None);
         let ag = find_antigravity_report(&reports);
         assert_eq!(ag.file_count, 2);
     }
 
     #[test]
     fn native_memory_reports_antigravity_excluded_when_marker_covers_it() {
-        let home = tempfile::tempdir().unwrap();
-        let cwd = tempfile::tempdir().unwrap();
+        let home = ai_memory_test_support::tempdir_outside_any_checkout();
+        let cwd = ai_memory_test_support::tempdir_outside_any_checkout();
         let knowledge = antigravity_memory_fixture(home.path(), cwd.path());
         std::fs::write(knowledge.join("fact.md"), "x").unwrap();
 
@@ -2586,7 +2679,7 @@ mod tests {
         )
         .unwrap();
 
-        let reports = native_memory_reports(home.path(), cwd.path());
+        let reports = native_memory_reports_with(home.path(), cwd.path(), |_, _| None);
         let ag = find_antigravity_report(&reports);
         assert_eq!(ag.status, "excluded");
     }

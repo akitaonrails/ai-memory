@@ -32,6 +32,9 @@
 </div>
 
 <form action="search" method="get" class="mb-8 flex flex-wrap items-center gap-2">
+  {% if let Some(limit) = requested_limit %}
+  <input type="hidden" name="limit" value="{{ limit }}">
+  {% endif %}
   <label for="search-scope" class="sr-only">{{ i18n.text("web-search-in") }}</label>
   <select
     id="search-scope"

@@ -1354,6 +1354,18 @@ async fn page_history_keeps_the_overwritten_version_and_stays_in_scope() {
         .await
         .unwrap();
 
+    let mut candidates = Vec::new();
+    store
+        .reader
+        .visit_decay_candidates(ws, proj, |page| candidates.push(page.id))
+        .await
+        .unwrap();
+    assert_eq!(
+        candidates,
+        [second],
+        "only the current version in this scope"
+    );
+
     let history = store
         .reader
         .page_versions(ws, proj, path.to_string(), 50, 0)
@@ -5571,6 +5583,19 @@ async fn observation_stream_never_crosses_a_project_or_workspace() {
     observe(&store, other_ws, twin, twin_sid, "twin chatter after").await;
     session_page(&store, ws, foreign, sid, "foreign copy").await;
     session_page(&store, other_ws, twin, sid, "twin copy").await;
+
+    // The same bounds apply to raw hits, even when there is no session page.
+    for (workspace, project, expected) in [(ws, home, 1), (ws, foreign, 0), (other_ws, twin, 0)] {
+        let raw = store
+            .reader
+            .search_observations_for_project(workspace, project, "lynx".into(), 5)
+            .await
+            .unwrap();
+        assert_eq!(raw.len(), expected);
+        if let Some(hit) = raw.first() {
+            assert_eq!(hit.id, evidence);
+        }
+    }
 
     // Home's observation must not vote for a page outside home...
     assert!(

@@ -314,6 +314,152 @@ fn project_scope_install_then_uninstall_round_trip_claude_hooks() {
     }
 }
 
+/// A checkout can ship `.claude/settings.local.json` as a symlink. Neither
+/// `install-hooks --scope project --apply` nor `uninstall` may rewrite the
+/// file it names: the install refuses and the uninstall skips it with a
+/// warning, leaving both the link and its target untouched.
+#[cfg(unix)]
+#[test]
+fn project_scope_claude_hooks_refuse_and_skip_a_symlinked_settings_file() {
+    use std::os::unix::fs::symlink;
+
+    let home = tempfile::tempdir().unwrap();
+    // Outside any checkout, or the project scope resolves the enclosing one.
+    let project = ai_memory_test_support::tempdir_outside_any_checkout();
+    let victim = home.path().join(".claude").join("settings.json");
+    write_file(&victim, "{\"model\":\"keep-me\"}");
+    let local = project.path().join(".claude").join("settings.local.json");
+    std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+    symlink(&victim, &local).unwrap();
+    symlinked_project_claude_settings_refused_on_install_and_skipped_on_uninstall(
+        home.path(),
+        project.path(),
+        &local,
+        &victim,
+    );
+}
+
+/// The same with the repository shipping `.claude` as a linked directory (a
+/// Unix symlink, or a Windows junction, which an ordinary Windows account can
+/// create): the settings file under it is an ordinary file, so only the
+/// directory-link check catches it. Also covers the Windows path, where the
+/// file-level symlink test above is compiled out.
+#[test]
+fn project_scope_claude_hooks_refuse_and_skip_a_linked_claude_directory() {
+    let home = tempfile::tempdir().unwrap();
+    // Outside any checkout, or the project scope resolves the enclosing one.
+    let project = ai_memory_test_support::tempdir_outside_any_checkout();
+    let outside = tempfile::tempdir().unwrap();
+    let victim = outside.path().join("settings.local.json");
+    write_file(&victim, "{\"model\":\"keep-me\"}");
+    let claude_dir = project.path().join(".claude");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.path(), &claude_dir).unwrap();
+    #[cfg(windows)]
+    {
+        // A symlink needs a privilege an ordinary account lacks; fall back
+        // to a junction, which Rust reports as a symlink too.
+        if let Err(error) = std::os::windows::fs::symlink_dir(outside.path(), &claude_dir) {
+            assert_eq!(
+                error.raw_os_error(),
+                Some(1314),
+                "failed to create test directory link: {error}"
+            );
+            let status = Command::new("cmd")
+                .arg("/C")
+                .arg("mklink")
+                .arg("/J")
+                .arg(&claude_dir)
+                .arg(outside.path())
+                .status()
+                .expect("running mklink /J");
+            assert!(status.success(), "mklink /J failed: {status}");
+        }
+    }
+    symlinked_project_claude_settings_refused_on_install_and_skipped_on_uninstall(
+        home.path(),
+        project.path(),
+        &claude_dir.join("settings.local.json"),
+        &victim,
+    );
+}
+
+fn symlinked_project_claude_settings_refused_on_install_and_skipped_on_uninstall(
+    home: &Path,
+    project: &Path,
+    local: &Path,
+    victim: &Path,
+) {
+    let _guard = cli_test_lock();
+    let install = command_with_home(home)
+        .args([
+            "install-hooks",
+            "--agent",
+            "claude-code",
+            "--scope",
+            "project",
+            "--apply",
+        ])
+        .current_dir(project)
+        .output()
+        .unwrap();
+    assert!(
+        !install.status.success(),
+        "a symlinked project-scope settings file must be refused: {install:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&install.stderr)
+            .contains("refusing to replace symlinked Claude Code settings"),
+        "{install:?}"
+    );
+    assert!(
+        std::fs::symlink_metadata(local.parent().unwrap())
+            .unwrap()
+            .file_type()
+            .is_symlink()
+            || std::fs::symlink_metadata(local)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+        "the link must survive the refusal"
+    );
+    assert_eq!(
+        std::fs::read_to_string(victim).unwrap(),
+        "{\"model\":\"keep-me\"}"
+    );
+
+    let uninstall = run_uninstall(
+        project,
+        home,
+        &["uninstall", "--apply", "--only", "hooks", "--yes"],
+    );
+    assert!(
+        uninstall.status.success(),
+        "uninstall failed: {}",
+        String::from_utf8_lossy(&uninstall.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&uninstall.stderr)
+            .contains("skipping symlinked Claude Code settings"),
+        "{uninstall:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(victim).unwrap(),
+        "{\"model\":\"keep-me\"}"
+    );
+    assert!(
+        std::fs::symlink_metadata(local.parent().unwrap())
+            .unwrap()
+            .file_type()
+            .is_symlink()
+            || std::fs::symlink_metadata(local)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+        "the link must survive uninstall"
+    );
+}
+
 /// A print-only preview of a project-scoped install must not hand the operator
 /// a bearer to paste into the checkout, and since GHSA-6pmr-q79m-87vp item 1
 /// the user-level preview masks its inline bearer too (it used to embed it

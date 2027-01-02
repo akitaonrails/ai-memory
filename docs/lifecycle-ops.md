@@ -31,7 +31,7 @@ on a homelab box where mistakes are harder to undo.
 | `restore-page --path (--from REV \| --page-id UUID)` | ✅ yes | overwrites one markdown page version | yes (restore another retained version) | Restores one page from wiki git history or a retained SQLite page version, reindexes it, and writes a post-restore checkpoint. `--page-id` reaches source history preserved by `merge-project`; it does not restore other DB state. |
 | MCP `memory_restore_page` | ✅ yes | no (writes a new current version; the replaced one stays reachable) | yes (restore another checkpoint) | Lists a page's checkpoints, or writes one back through the `memory_write_page` path. Admin only, like `restore-page`. See [below](#mcp-memory_restore_page). |
 | `backup-agents --to` / `restore-agents --from <tarball>` | ✅ yes (client-side; never touches the server or its data dir) | no | yes (`restore-agents --apply` keeps timestamped copies of overwritten files) | Agent-config assets, not wiki/db: MCP configs (redacted unless `--include-secrets`), hook configs, instructions, skills, plugins. `backup-agents` enforces the restore limits before replacing an existing archive. Use `--agents` or `--scope` to split a selection that exceeds them. `restore-agents` is a dry run by default; `--apply` writes to disk and `--force` overwrites existing or differing targets. Non-MCP assets are restored verbatim and may contain secrets, so only `--apply` an archive whose source you trust. |
-| `restore --from <tarball> [--pre-migration-package]` | ❌ **stop the server first** | overwrites the data dir | no (without prior backup) | Refuses if any sibling `ai-memory` process is alive (sysinfo guard). Stages and verifies the archive before swapping it in, so a failed restore leaves `wiki/` and `db/` as they were (`--pre-migration-package` accepts a boot-time full data-dir pre-migration snapshot, extracting `wiki/`, `db/memory.sqlite`, `db/memory.sqlite-wal`, and `config.toml` while skipping non-data entries). Keeps an existing `config.toml` and saves the backup's as `config.toml.from-backup` unless `--with-config` is passed. From the wiki's `.git` it restores only git's data (objects, refs, logs, HEAD, the index) and writes a fresh git config; hooks, the archived config and anything else git would run or follow are left out and listed. The staged snapshot is opened with the **current** binary, so its pending migrations run before the swap: this is not a version rollback, and the boot does not guarantee a backup before migrating — before any upgrade, run `ai-memory backup` with the binary that is live, and to roll back use the older binary's (or image's) `restore`. |
+| `restore --from <tarball> [--pre-migration-package]` | ❌ **stop the server first** | overwrites the data dir | no (without prior backup) | Refuses if any sibling `ai-memory` process is alive (sysinfo guard). Stages and verifies the archive before swapping it in, so a failed restore leaves `wiki/` and `db/` as they were (`--pre-migration-package` accepts a boot-time full data-dir pre-migration snapshot, extracting `wiki/`, `db/memory.sqlite`, `db/memory.sqlite-wal`, and `config.toml` while skipping non-data entries). Keeps an existing `config.toml` and saves the backup's as `config.toml.from-backup` unless `--with-config` is passed. From the wiki's `.git` it restores only git's data (objects, refs, logs, HEAD, the index) and writes a fresh git config; hooks, the archived config and anything else git would run or follow are left out and listed, as is any file named `HEAD` elsewhere in the wiki, so a restored folder cannot act as a repository of its own. The staged snapshot is opened with the **current** binary, so its pending migrations run before the swap: this is not a version rollback, and the boot does not guarantee a backup before migrating — before any upgrade, run `ai-memory backup` with the binary that is live, and to roll back use the older binary's (or image's) `restore`. |
 | `reset --confirm` | ❌ **stop the server first** | yes, all data | no | Refuses if any sibling `ai-memory` process is alive (sysinfo guard). |
 | `reindex` | ❌ **stop the server first** | no wiki wipe; requires a clean DB | only with prior DB backup | Rebuilds pages/links/FTS from `wiki/` using `_meta.md` manifests. Refuses if SQLite already has rows so stale DB-only state cannot survive silently. |
 
@@ -866,9 +866,11 @@ sessions rooted elsewhere (mid-session routing before sticky).
 "force"?, "create"?}` or the batch form `{"from_workspace"?, "from_project",
 "workspace"?, "project", "pages"?, "confirm"?, "force"?, "create"?}`.
 `workspace` (the destination) defaults to the source workspace;
-`from_workspace` defaults to `default`. The CLI resolves `--from-project`
-like every other scope argument (marker, else literal); `--to` and
-`--to-workspace` stay literal.
+`from_workspace` defaults to `default`. For a batch, the CLI takes the source
+workspace from `--from-workspace`, the checkout marker, or `default`, in that
+order. The dry run includes the resolved `--from-workspace` in the suggested
+`--confirm` command so you can run it from another checkout on the same
+server. The destination flags `--to` and `--to-workspace` stay literal.
 
 **What moves, per session, in ONE transaction:** the `sessions` row, every
 `observations` row of the session (including any that landed in another
@@ -1181,7 +1183,11 @@ The CLI is the only part that touches the filesystem: it re-reads the
 operator's local harness transcripts read-only (reusing `backfill`'s own
 session discovery, so it looks at exactly the sessions `backfill` itself
 would import for this checkout), and for each one computes the transcript's
-first and last event timestamp. It resolves each transcript's session id the
+first and last event timestamp. For Qwen Code, both steps honor the same
+runtime directory, including `advanced.runtimeOutputDir` in settings and
+`~` in `QWEN_RUNTIME_DIR` or `QWEN_HOME`.
+
+It resolves each transcript's session id the
 same way the hook router does (`SessionId::from_native`: a UUID native id
 as-is, any other native id hashed to a deterministic UUID v5), then posts the
 candidate `(session_id, started_at, ended_at)` list to
@@ -1480,9 +1486,10 @@ away (the client is stopped or disconnects), the worker stops at its next
 check, between SQLite copy steps or before it stages the wiki tree, and
 releases the locks. A wiki tree already being staged finishes first.
 
-The CLI replaces `--to` after receiving the full response and checking its gzip
-signature. An interrupted download or a body without that signature keeps the
-previous archive intact. Use `ai-memory backup` before making changes that may
+The CLI replaces `--to` after receiving the full response, reading the tar
+records and verifying the gzip trailer. An interrupted download or a gzipped
+gateway error page leaves the previous archive intact. These checks do not
+verify the database contents. Use `ai-memory backup` before making changes that may
 require restoring the snapshot.
 
 When invoked through the Docker host wrappers (`bin/ai-memory` and
@@ -1497,6 +1504,11 @@ non-empty archive file exists on the host, failing loudly if a remote
 (when `backup-agents` matches no assets, a matching image signals the empty
 selection so the wrapper exits `0` without creating a host archive; archive-writing
 runs and older images still enforce the host file check).
+
+For `backup`, `backup-agents` and `export-okf`, the archive goes to `--to`.
+A pipe reader that stops reading the report on stdout early leaves the
+command's exit status intact, including the empty selection above. Download
+and file errors still fail the command.
 
 This tarball is an online **data snapshot**, not a complete host image. It
 intentionally excludes `auth-tokens/`, the hook-side `auth-token` and

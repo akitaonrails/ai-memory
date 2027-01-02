@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 
 import { AiMemoryClient } from "../../src/client.js";
-import { AuthError, InvalidParamsError, NotFoundError } from "../../src/errors.js";
+import { ArgumentError, AuthError, InvalidParamsError, NotFoundError } from "../../src/errors.js";
 import { startServer, type ServerHandle } from "../support/server.js";
 
 let server: ServerHandle;
@@ -135,6 +135,14 @@ describe("api namespace", () => {
     assert.equal(result.notModified, false);
     assert.equal(result.page.id, written.pageId);
     assert.equal(result.page.path, path);
+  });
+
+  it("keeps HTTP searches from returning current pages for a historical query", async () => {
+    const historical = { query: "alpha", asOf: "2020-01-01T00:00:00Z" };
+    assert.deepEqual((await memory.query(historical)).hits, []);
+    assert.equal((await memory.api.search({ query: historical.query }))[0]?.path, "notes/a.md");
+    await assert.rejects(memory.api.search(historical), ArgumentError);
+    await assert.rejects(memory.api.searchExplain(historical), ArgumentError);
   });
 
   it("searches a project and all projects with text too long for a URL", async () => {

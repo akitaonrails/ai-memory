@@ -201,6 +201,11 @@ fn enqueue_hook(fixture: &Fixture, server: &str, session_id: &str, marker: &str)
             server,
         ])
         .current_dir(&fixture.repo)
+        // The fixture's home, as `command` gives `run`: a contributor's own
+        // `~/.ai-memory.toml` would otherwise route the spooled event to its
+        // scope, and recovery would not correlate it with the run.
+        .env("HOME", &fixture.home)
+        .env("AI_MEMORY_HOME", &fixture.home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

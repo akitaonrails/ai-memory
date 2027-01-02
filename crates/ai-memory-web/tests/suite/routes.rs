@@ -3496,6 +3496,89 @@ async fn api_handoff_listing_withholds_body_from_unnamed_nonroot_caller() {
     );
 }
 
+/// The pending-handoff card on both overviews follows the same body gate as
+/// the handoff listing: an unnamed non-root caller (the gate's fail-safe
+/// shape) gets the metadata card with `redacted: true` and none of the
+/// prompt-derived fields, while root and a named caller still get them.
+#[tokio::test]
+async fn api_overviews_withhold_handoff_body_from_unnamed_nonroot_caller() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    store
+        .writer
+        .insert_handoff(sanitized(handoff_for(
+            ws,
+            proj,
+            "shared_handoff_marker",
+            None,
+        )))
+        .await
+        .unwrap();
+
+    let uris = [
+        "/workspaces/default/overview",
+        "/workspaces/default/projects/scratch/overview",
+    ];
+    for uri in uris {
+        // Unnamed non-root: metadata only.
+        let resp = api_router(store.reader.clone(), wiki.clone())
+            .oneshot(api_req(uri, None, Some(ai_memory_core::AuthLevel::User)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        let text = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let json: Value = serde_json::from_str(&text).unwrap();
+        let handoff = &json["handoff"];
+        assert_eq!(handoff["redacted"], true, "{uri}: {text}");
+        assert_eq!(handoff["project"], "scratch", "{uri}");
+        assert!(handoff.get("summary").is_none(), "{uri}: {text}");
+        assert!(handoff.get("open_questions").is_none(), "{uri}: {text}");
+        assert!(handoff.get("next_steps").is_none(), "{uri}: {text}");
+        assert!(!text.contains("shared_handoff_marker"), "{uri}: {text}");
+
+        // Controls: root, and a caller the server can name, still see it.
+        for (actor, level) in [
+            (None, ai_memory_core::AuthLevel::Root),
+            (Some("alice"), ai_memory_core::AuthLevel::User),
+        ] {
+            let resp = api_router(store.reader.clone(), wiki.clone())
+                .oneshot(api_req(uri, actor, Some(level)))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri} as {level:?}");
+            let json: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let handoff = &json["handoff"];
+            assert_eq!(handoff["redacted"], false, "{uri} as {level:?}: {json}");
+            assert_eq!(handoff["summary"], "shared_handoff_marker");
+            assert_eq!(
+                handoff["open_questions"][0],
+                "shared_handoff_marker_question"
+            );
+            assert_eq!(handoff["next_steps"][0], "shared_handoff_marker_step");
+        }
+    }
+}
+
 /// The commonest authenticated deployment: `[auth].bearer_token` set,
 /// `[auth].root_username` left out. Handoffs carry no owner and the operator's
 /// own browser authenticates as root without a name, so a gate that asked only

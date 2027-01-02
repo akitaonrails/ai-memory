@@ -1145,28 +1145,15 @@ pub fn conform_frontmatter(path: &str, frontmatter: &mut Value) {
         map.insert("description".into(), Value::String(summary.to_string()));
     }
 
-    // stale_after ← existing TTL. OKF v0.3 (§5, §13.2) accepts bare
-    // `YYYY-MM-DD` dates as the start of that day in UTC (`00:00:00Z`),
-    // whereas ai-memory's `expires_at` treats a bare `YYYY-MM-DD` as the END
-    // of that day in UTC (`23:59:59.999999Z`): render that exact expiry
-    // instant when deriving from `expires_at` so TTL sweeps and OKF readers
-    // agree, while leaving standalone/imported bare-date `stale_after` values
-    // untouched.
-    if !map.contains_key("stale_after")
-        && let Some(expires) = map.get("expires_at").and_then(Value::as_str)
-        && let Some(instant) = crate::page::parse_expires_at_instant(expires)
+    if map.contains_key("stale_after") {
+        repair_date_only_stale_after_in(map);
+    } else if let Some(stale) = map
+        .get("expires_at")
+        .and_then(Value::as_str)
+        .and_then(stale_after_for_expiry)
     {
-        let stale_after = if expires.trim().parse::<jiff::Timestamp>().is_ok() {
-            expires.to_string()
-        } else {
-            instant.to_string()
-        };
-        map.insert("stale_after".into(), Value::String(stale_after));
+        map.insert("stale_after".into(), Value::String(stale.into_owned()));
     }
-    // A page an early 2.0 build conformed carries the bare `expires_at` date
-    // it copied verbatim (`stale_after == expires_at`); align it to the TTL's
-    // end-of-day instant while leaving authored/imported bare dates alone.
-    repair_date_only_stale_after_in(map);
 
     // sources ← session provenance already stamped by the consolidator.
     if !map.contains_key("sources")
@@ -1208,13 +1195,22 @@ pub fn conform_frontmatter(path: &str, frontmatter: &mut Value) {
     }
 }
 
-/// Repair a `stale_after` that an early 2.0 build copied verbatim from a
-/// date-only `expires_at`. The signature is exact: `stale_after` equals
-/// `expires_at` and is not an RFC 3339 `date-time` instant. It becomes the
-/// end-of-day UTC instant at which `expires_at` hides the page (matching
-/// [`conform_frontmatter`]), whereas any `stale_after` without a matching
-/// `expires_at` (for example a hand-authored or imported OKF v0.3 concept with
-/// `stale_after: "2026-10-01"` meaning `00:00:00Z` per §5) is left untouched.
+/// Preserve the original spelling when OKF reads the same instant as the TTL.
+/// OKF reads a bare date as midnight, while a TTL ends that day. Jiff also
+/// accepts forms outside the OKF grammar, including offsets without a colon.
+#[must_use]
+pub fn stale_after_for_expiry(raw: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let instant = crate::page::parse_expires_at_instant(raw)?;
+    if parse_okf_timestamp(raw) == Some(instant) {
+        Some(raw.into())
+    } else {
+        Some(instant.to_string().into())
+    }
+}
+
+/// Older builds copied bare dates and some non-RFC 3339 timestamps from
+/// `expires_at`. Repair only exact copies. An independently authored
+/// `stale_after`, including a bare date in an imported concept, stays as is.
 pub fn repair_date_only_stale_after(frontmatter: &mut Value) -> bool {
     frontmatter
         .as_object_mut()
@@ -1227,13 +1223,15 @@ fn repair_date_only_stale_after_in(map: &mut Map<String, Value>) -> bool {
     else {
         return false;
     };
-    if stale != expires || stale.trim().parse::<jiff::Timestamp>().is_ok() {
+    if stale != expires {
         return false;
     }
-    let Some(instant) = crate::page::parse_expires_at_instant(expires) else {
+    let Some(derived) =
+        stale_after_for_expiry(expires).filter(|value| value.as_ref() != stale.as_str())
+    else {
         return false;
     };
-    map.insert("stale_after".into(), Value::String(instant.to_string()));
+    map.insert("stale_after".into(), Value::String(derived.into_owned()));
     true
 }
 
@@ -1372,6 +1370,25 @@ mod tests {
         let mut fm = json!({"expires_at": "2026-10-01T12:00:00-03:00"});
         conform_frontmatter("notes/x.md", &mut fm);
         assert_eq!(fm["stale_after"], "2026-10-01T12:00:00-03:00");
+    }
+
+    #[test]
+    fn derived_stale_after_is_exportable_for_other_accepted_time_formats() {
+        for raw in [
+            "2099-06-10T15:30Z",
+            "2099-06-10T12:30:00-0300",
+            " 2099-06-10T15:30:00Z ",
+        ] {
+            let mut fm = json!({"expires_at": raw});
+            conform_frontmatter("notes/x.md", &mut fm);
+            assert_eq!(fm["expires_at"], raw);
+            assert_eq!(fm["stale_after"], "2099-06-10T15:30:00Z");
+            validate_concept_frontmatter("notes/x.md", &fm, Some(OKF_VERSION)).unwrap();
+            let mut old = json!({"expires_at": raw, "stale_after": raw});
+            assert!(repair_date_only_stale_after(&mut old));
+            assert_eq!(old["stale_after"], fm["stale_after"]);
+            assert!(!repair_date_only_stale_after(&mut old));
+        }
     }
 
     #[test]

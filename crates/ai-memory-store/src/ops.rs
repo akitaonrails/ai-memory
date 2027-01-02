@@ -1886,7 +1886,7 @@ pub fn okf_migrate_latest_pages(conn: &mut Connection) -> StoreResult<Vec<OkfMig
     Ok(migrated)
 }
 
-/// A latest page whose `expires_at` is a bare `YYYY-MM-DD`, returned by
+/// A latest page whose TTL needs a different spelling in OKF, returned by
 /// [`repair_date_only_stale_after`] so the wiki layer can check its file.
 #[derive(Debug, Clone)]
 pub struct DateOnlyTtlPage {
@@ -1903,20 +1903,20 @@ pub struct DateOnlyTtlPage {
 pub struct StaleAfterRepair {
     /// Latest rows whose `stale_after` was rewritten in place.
     pub rows_repaired: u64,
-    /// Every latest page with a date-only `expires_at`, repaired or not.
+    /// Every latest page whose TTL needs normalization, repaired or not.
     pub date_only_pages: Vec<DateOnlyTtlPage>,
 }
 
 /// Idempotent startup repair of the OKF `stale_after` that builds before
 /// [`ai_memory_core::okf::repair_date_only_stale_after`] copied verbatim
-/// from a date-only `expires_at`. Same in-place rules as
+/// from an `expires_at` that OKF interprets differently. Same in-place rules as
 /// [`okf_migrate_latest_pages`]: same id, same version row, `updated_at`
 /// and `generated.at` untouched, historical versions left as they were.
 /// A repaired store rewrites nothing on the next run.
 ///
-/// Every date-only page is returned, not only the rows rewritten here, so
+/// Return every candidate, including rows already repaired, so
 /// the wiki's file pass still finds a file whose row an earlier, interrupted
-/// run already repaired. The set is small: pages with a date-only TTL.
+/// run already repaired.
 pub fn repair_date_only_stale_after(conn: &mut Connection) -> StoreResult<StaleAfterRepair> {
     type LatestPageRow = (Vec<u8>, Vec<u8>, Vec<u8>, String, String);
     let tx = conn.transaction()?;
@@ -1944,14 +1944,14 @@ pub fn repair_date_only_stale_after(conn: &mut Connection) -> StoreResult<StaleA
             let Ok(mut fm) = serde_json::from_str::<serde_json::Value>(&fm_str) else {
                 continue;
             };
-            let date_only = fm
+            let needs_normalization = fm
                 .get("expires_at")
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|raw| {
-                    raw.trim().parse::<jiff::Timestamp>().is_err()
-                        && ai_memory_core::parse_expires_at_instant(raw).is_some()
+                    ai_memory_core::okf::stale_after_for_expiry(raw)
+                        .is_some_and(|derived| derived != raw)
                 });
-            if !date_only {
+            if !needs_normalization {
                 continue;
             }
             if ai_memory_core::okf::repair_date_only_stale_after(&mut fm) {
@@ -4437,11 +4437,19 @@ pub fn repair_session_times(
 
 /// Append a single observation. Caller is expected to have already
 /// inserted the parent session via [`begin_session`].
+///
+/// Runs in one transaction so the observation row, its primary FTS index
+/// (maintained by trigger) and the auxiliary CJK index commit or roll back
+/// together, preserving the invariant that indexes share the data's
+/// transaction.
 pub fn insert_observation(
     conn: &mut Connection,
     obs: &NewObservation,
 ) -> StoreResult<ObservationId> {
-    insert_observation_row(conn, obs)
+    let tx = conn.transaction()?;
+    let id = insert_observation_row(&tx, obs)?;
+    tx.commit()?;
+    Ok(id)
 }
 
 /// Ingest-keys older than this are swept opportunistically on every keyed
