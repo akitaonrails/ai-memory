@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Kept the release heading link when viewing one version of the bundled
+  changelog as HTML or Markdown. (#3411)
+
 ## [3.8.6] - 2027-01-01
 
 ### Fixed
