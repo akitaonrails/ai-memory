@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed the setup command and `PATH` hint printed by `install.sh` for
   relative link directories and paths containing spaces or quotes. Both
-  commands now work from another directory. (#2052)
+  commands now work from another directory. (#3571)
 
 ## [3.8.7] - 2027-01-02
 
