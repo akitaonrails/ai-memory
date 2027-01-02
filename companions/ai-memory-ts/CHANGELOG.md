@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `messages.listSummaries` lists the same mail as `messages.list` without
+  bodies and evidence (sent as `include_body=false`), with `bodyChars` and
+  `evidenceChars` in their place. (#3551)
 - `AdminClient.purgeSession` reports `messagesDeleted`,
   `transcriptEventsCleared`, `transcriptEventsSkipped` and
   `transcriptSegmentsDeleted`, each `0` from a server that predates them, and

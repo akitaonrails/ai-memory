@@ -1184,3 +1184,4 @@ diag-web-messages-sent = Gönderilen mesajlar
 diag-web-transcript-events = Transkript olayları
 
 diag-web-transcript-files = Transkript dosyaları
+diag-invalid-message-list-response = geçersiz mesaj listesi yanıtı

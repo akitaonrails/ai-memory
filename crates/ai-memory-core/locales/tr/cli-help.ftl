@@ -122,6 +122,7 @@ cli-help-root-message-list-about = { "Bu projenin posta kutusundaki bekleyen mes
 cli-help-root-message-list-workspace-help = { "İncelenecek çalışma alanı (varsayılan: çözümlenen kapsam)" }
 cli-help-root-message-list-project-help = { "İncelenecek proje (varsayılan: çözümlenen kapsam)" }
 cli-help-root-message-list-outbox-help = { "Gelen kutusu yerine gönderilmiş, hâlâ iptal edilebilir postaları listele" }
+cli-help-root-message-list-omit-body-help = { "Mesaj gövdelerini ve kanıtları atla; yerlerine uzunluklarını bildir" }
 cli-help-root-message-list-limit-help = { "Listelenecek en fazla mesaj sayısı" }
 cli-help-root-message-list-claimable-only-help = { "Yalnızca bu harness ve oturumun alabileceği (pop) gelen kutusu postalarını listele" }
 cli-help-root-message-list-agent-help = { "`--claimable-only` ile birlikte: alıcı harness (örneğin codex)" }

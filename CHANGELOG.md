@@ -13,6 +13,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added `include_body=false` to `memory_message_list` and `GET /messages`, and
+  `ai-memory message list --omit-body`, to list pending mail without bodies and
+  evidence. Each entry carries `body_chars` and, when it has evidence,
+  `evidence_chars` instead. The same messages are listed in the same order, and
+  `memory_message_pop` still returns the body. The TypeScript SDK adds
+  `messages.listSummaries`. (#3551)
 - Added `[run] jail_bearer_token_file` to configure a dedicated
   least-privilege bearer token file (for example an `aim_` API key) that
   `ai-memory run` injects as `AI_MEMORY_AUTH_TOKEN` when re-execing inside

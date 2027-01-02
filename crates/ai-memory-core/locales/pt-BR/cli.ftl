@@ -88,6 +88,7 @@ cli-message-id = { "    " }id: { $value0 }
 cli-message-for-session = { "    " }só a sessão { $value0 } pode coletá-la
 cli-message-for-environment = { "    " }só o ambiente { $value0 } pode retirá-la
 cli-message-expires-at = { "    " }expira em { $value0 }
+cli-message-body-chars = { "    " }corpo: { $value0 } caracteres
 cli-message-broadcast = { "    " }transmissão: cada sessão pode coletá-la uma vez
 cli-message-broadcast-claimed = { "    " }transmissão: você já a coletou
 cli-message-server-does-not-filter-claimable-mail = este servidor não aceita --claimable-only; atualize-o ou liste sem a opção

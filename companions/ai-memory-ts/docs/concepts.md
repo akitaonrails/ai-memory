@@ -228,7 +228,8 @@ const { message } = await memory.messages.pop({ scope: { workspace: "acme", proj
 
 The recipient project must already exist. Each message is popped once.
 `messages.list` inspects pending mail without claiming (`afterId` pages past
-large queues), and `messages.cancel` retracts what this project sent. Sending into or popping a
+large queues), `messages.listSummaries` lists the same mail with body lengths
+in place of the bodies, and `messages.cancel` retracts what this project sent. Sending into or popping a
 restricted project's inbox needs `write` access on it
 ([agent-messaging.md](../../../docs/agent-messaging.md),
 [users.md](../../../docs/users.md#per-project-access)).

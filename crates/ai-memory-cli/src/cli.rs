@@ -946,6 +946,9 @@ pub struct MessageListArgs {
     /// List sent, still-cancellable mail instead of the inbox.
     #[arg(long)]
     pub outbox: bool,
+    /// Omit message bodies and evidence; report their lengths instead.
+    #[arg(long)]
+    pub omit_body: bool,
     /// Maximum messages to list.
     #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u16).range(1..=200))]
     pub limit: u16,

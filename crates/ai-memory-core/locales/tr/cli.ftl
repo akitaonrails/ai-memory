@@ -87,6 +87,7 @@ cli-message-id = { "    " }id: { $value0 }
 cli-message-for-session = { "    " }yalnızca { $value0 } oturumu bunu alabilir (pop)
 cli-message-for-environment = { "    " }yalnızca { $value0 } ortamı bunu alabilir (pop)
 cli-message-expires-at = { "    " }son kullanma: { $value0 }
+cli-message-body-chars = { "    " }gövde: { $value0 } karakter
 cli-message-broadcast = { "    " }yayın (broadcast): her oturum bunu bir kez alabilir
 cli-message-broadcast-claimed = { "    " }yayın (broadcast): bunu zaten aldınız
 cli-message-server-does-not-filter-claimable-mail = bu sunucu --claimable-only seçeneğini desteklemiyor; sunucuyu yükseltin veya bu bayrak olmadan listeleyin

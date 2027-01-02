@@ -176,7 +176,7 @@ export const TOOL_COVERAGE: Readonly<Record<string, ToolClassification>> = {
   },
   memory_message_list: {
     status: "wrapped",
-    methods: ["messages.list", "messages.receipt"],
+    methods: ["messages.list", "messages.listSummaries", "messages.receipt"],
     phase: 2,
     sends: [
       ...SCOPE,
@@ -184,6 +184,7 @@ export const TOOL_COVERAGE: Readonly<Record<string, ToolClassification>> = {
       "limit",
       "after_id",
       "claimable_only",
+      "include_body",
       "receipt_for",
       "agent",
       "session_id",
