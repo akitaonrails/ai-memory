@@ -1549,6 +1549,47 @@ async fn sync_imports_a_repo_edit_with_its_metadata() {
 }
 
 #[tokio::test]
+async fn sync_reports_a_server_edit_between_import_and_readback() {
+    const PATH: &str = "decisions/db.md";
+    let (addr, fixture) = serve(Fixture {
+        // The initial export and the import's classification read the original
+        // version. A second writer replaces the import before its readback.
+        edit_on_read: Some((PATH, 3)),
+        ..Fixture::with_pages(vec![decision()])
+    })
+    .await;
+    let (_tmp, dest) = temp_dest();
+    let file = dest.join(PATH);
+    sync(addr, &dest).await.unwrap();
+    let edit = DECISION_FILE.replace("Use Postgres.", "Use SQLite.");
+    fs::write(&file, &edit).unwrap();
+    fs::write(dest.join("decisions/other.md"), DECISION_FILE).unwrap();
+
+    let result = sync(addr, &dest).await;
+    let page = fixture.page(PATH).unwrap();
+    assert_eq!(page.body, "# DB\nUse SQLite.\nedited concurrently\n");
+    assert_eq!(fs::read_to_string(&file).unwrap(), edit);
+    let saved = state::load(&dest).unwrap();
+    assert!(saved.pages[PATH].pending_readback);
+    assert_ne!(saved.pages[PATH].page_id.as_ref().unwrap(), &page.id);
+    assert!(fixture.page("decisions/other.md").is_some());
+    let message = result.expect_err("race must be reported").to_string();
+    assert!(message.contains("changed during this run"), "{message}");
+    assert!(message.contains(PATH), "{message}");
+
+    // Reconcile the newer version without resending either import.
+    sync(addr, &dest).await.unwrap();
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        format!("{edit}edited concurrently\n")
+    );
+    let saved = state::load(&dest).unwrap();
+    assert_eq!(saved.pages[PATH].page_id.as_ref(), Some(&page.id));
+    assert!(!saved.pages[PATH].pending_readback);
+    assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn sync_recovers_an_acknowledged_import_with_failed_readback() {
     const PATH: &str = "decisions/db.md";
     let canonical = DECISION_FILE.replace("Use Postgres.", "Use SQLite.");

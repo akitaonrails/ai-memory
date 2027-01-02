@@ -38,6 +38,11 @@ version in [`docs/changelog/`](docs/changelog/):
   change when the two runs graded different questions. Each run still
   reports its own QA scores and retrieval metrics. (#3550)
 
+- Fixed `ai-memory-wikisync sync --apply` reporting success when the server
+  returned a different version immediately after accepting an import. It
+  now reports the affected page and finishes the other pages before exiting
+  with an error. (#3553)
+
 ## [3.8.6] - 2027-01-01
 
 ### Fixed

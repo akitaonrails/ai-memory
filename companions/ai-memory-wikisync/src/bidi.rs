@@ -993,6 +993,13 @@ async fn apply_plan(
             })
             .into_mut();
         match read_back_import(api, &scope, dest_root, import, entry).await {
+            Ok(Rewrite::ServerChanged) => {
+                report_race(
+                    &import.path,
+                    "the server accepted the import but the readback did not confirm that version",
+                );
+                applied.raced.push(import.path.clone());
+            }
             Ok(Rewrite::Skipped) => {
                 // The recorded server version lets the next run pick up the
                 // newer local edit.
@@ -1186,6 +1193,8 @@ enum Rewrite {
     /// The server stored something else, but the file was edited after the
     /// plan read it, so the edit was kept and not overwritten.
     Skipped,
+    /// The server no longer reports the version it acknowledged.
+    ServerChanged,
 }
 
 async fn write_import(
@@ -1230,7 +1239,7 @@ async fn read_back_import(
         // Another write landed between ours and this read. Record the file
         // as what this run wrote, so the next run exports the newer version
         // instead of mistaking it for this import's rendering.
-        return Ok(Rewrite::None);
+        return Ok(Rewrite::ServerChanged);
     }
     let rendered = sync::render_page(&page)?;
     let rewrite = if rendered.as_bytes() == import.disk.as_slice() {
