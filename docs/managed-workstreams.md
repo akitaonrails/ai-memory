@@ -511,6 +511,12 @@ change a checkout's project in `.ai-memory.toml`, the scan can list it under
 its new name even while the old project exists on the server. A successful
 `run` saves the new link.
 
+The picker and `show --json` sort tracked projects by the latest observation,
+session start, or page update reported by the server. The picker shows the
+age of that activity. The JSON field `last_updated` still refers only to page
+updates. When the server omits `last_activity`, the picker falls back to the
+page update, saved link time, or directory modification time, in that order.
+
 If the server is temporarily unavailable, saved links and scan results
 remain selectable. A name-based launch from the picker can continue offline.
 A launch selected by project ID requires a reachable server. See
@@ -732,9 +738,16 @@ that session is linked instead. The launcher never picks it on its own, and
 it cannot tell whether that session is open in another terminal or linked to
 another workstream; adoption stays a bootstrap operation.
 
-If you fork a Codex session and the original is still linked to the
-workstream, `ai-memory run codex` still resumes the original. To switch the
-same workstream to the fork, run this from the same checkout:
+To create a fork from a saved Codex session, use
+`ai-memory run codex exec fork <session-id> [prompt]` or the `e fork` alias.
+Put `fork` immediately after `exec` or `e`. The launcher preserves your
+choice of parent even when the workstream already has a linked session.
+It uses the new ID that Codex reports for the fork. Both forms conflict
+with `--fresh`.
+
+If you fork a Codex session outside ai-memory and the original is still
+linked to the workstream, `ai-memory run codex` resumes the original. To
+switch the same workstream to the fork, run this from the same checkout:
 
 ```bash
 ai-memory run codex resume <fork-session-id>
@@ -898,8 +911,13 @@ searchable from inside a managed agent process:
 ```bash
 ai-memory workstream-search "scope resolver decision"
 ai-memory workstream-search --limit 50 --json "failed migration"
+ai-memory workstream-search '"title: release notes"'
 ai-memory workstream-search --before-sequence 42 --limit 20
 ```
+
+The ledger searches event content. It ignores a leading `title:`, `body:` or
+`content:` filter. Inside a double-quoted phrase these words are part of
+the search, so the third example also requires the word `title`.
 
 `AI_MEMORY_WORKSTREAM_ID` supplies the id automatically inside the child. From
 another shell, pass `--workstream-id <uuid>` explicitly. Pass
@@ -1349,10 +1367,12 @@ its own server with its own environment. It does not stop a daemon that is
 already running, but the session is not one of that daemon's sessions, so
 features that go through the daemon, such as remote control, do not reach it.
 
-The option is left out when you pass `--remote`, for `codex exec` (which never
-uses the daemon) and for `codex agents` and `codex queue`. A Codex release
-whose `--help` does not list `--no-daemon` launches unchanged, and the recovery
-above still applies (checked on Codex 0.179).
+The option is left out when you pass `--remote` and for `codex exec` (which
+never uses the daemon). Codex utilities such as `agents`, `queue`,
+`migrate-rollouts` and `migrate-nfs-db` pass through without `--no-daemon`
+or a `resume` prefix, even if the workstream has a linked session.
+A Codex release whose `--help` does not list `--no-daemon` launches unchanged,
+and the recovery above still applies (checked on Codex 0.179).
 
 ## Installation and recovery
 

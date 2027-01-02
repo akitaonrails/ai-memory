@@ -23,11 +23,19 @@ the files ai-memory already stores its memory in.
 
 Local wikilinks become ordinary Markdown links in an exported bundle,
 including links that explicitly name the bundle's workspace and project.
-Labels with brackets or backslashes remain valid link text. Reindexing
+Labels with brackets or backslashes remain valid link text. In both the
+web UI and the export, `[[notes/team|<dev@example.org>]]` links to the team
+page. The angle brackets and email address are part of the label. Reindexing
 the extracted concept files preserves their link targets. On a nested page,
 a link to a page in the same directory or below starts with `./` and any
 other climbs with `../`, so it names the same page whether a reader resolves
 it from the concept's directory or from the bundle root.
+
+The link index and OKF export skip code, raw HTML blocks and inline HTML
+comments. For example, `<!-- superseded by [[decisions/other]] -->` in an
+ADR template stays as written and adds no backlink. Links in prose between
+inline tags such as `<span>[[notes/setup]]</span>` still work. On upgrade,
+the server refreshes the link index once without rewriting wiki files.
 
 A page link preceded by an exclamation mark, such as `![[notes/setup|Setup]]`,
 stays clickable in both the web UI and the exported Markdown. The export
@@ -35,8 +43,8 @@ escapes the `!` so Markdown readers keep the punctuation and follow the link.
 Ordinary images such as `![map](map.png)` keep their image syntax.
 
 Backup and OKF export downloads replace their output only after the whole
-response arrives and its first bytes match the gzip signature. An interrupted
-download or a response without that signature keeps the previous archive intact.
+response arrives and the CLI checks the tar records and gzip trailer. An
+interrupted download or a gzipped HTML response leaves the previous archive intact.
 New files and replacement symlinks are private; existing regular files keep
 their permissions and still require write access. Read-only files and
 directory destinations are refused. A symlink target is never changed.
@@ -105,21 +113,25 @@ otherwise the bundle-root page (#2839). For an extensionless link such as
 it exists. A trailing slash such as `guide/` still opens the directory.
 A literal percent sequence in a filename uses `%25` in a
 Markdown URL, while `[[wikilinks]]` continue to name literal page paths.
-Exported wikilink destinations also encode `&` as `%26`, so a filename such
-as `notes/a&copy;.md` keeps its literal spelling when a Markdown reader
-interprets character references.
+When exporting a wikilink such as `[[notes/my note#first step]]`, the
+exporter encodes spaces in the destination as `%20` for OKF readers (§6)
+and leaves the label unchanged. If encoding would push the destination
+past the link indexer's scan limit, the wikilink stays literal so reimport
+keeps the target. Exported wikilink destinations also encode `&` as `%26`,
+so a filename such as `notes/a&copy;.md` keeps its literal spelling when
+a Markdown reader interprets character references.
 
 | OKF key | ai-memory source |
 |---|---|
 | `type` (required) | derived from path family + existing frontmatter: `sessions/` → `Session Summary`, `_rules/` → `Rule`, `gotchas/` → `Gotcha`, `decisions/` → `Decision`, `procedures/` → `Procedure`, `concepts/` → `Concept`, `notes/` → `Note`, `runbooks/` → `Runbook`, `_slots/` → `Invariant`/`State` (from `slot_kind`), `_lint/` → `Lint Report`, `_pending/` → `Pending Note`; `kind:` frontmatter (`fact`/`note`/`procedure`/`decision`) wins over the path default when present |
-| `title` | not written by `conform_frontmatter` on the general write path; only an explicit `title:` frontmatter value survives there. `export-okf` backfills a missing/empty `title` at export time from `derive_title` (H1 heading, else path stem); the on-disk wiki file is never touched |
+| `title` | `conform_frontmatter` preserves an explicit `title:` but does not add one on write. For a missing or blank title, `export-okf` uses the first `#` heading or falls back to the path stem. It skips code blocks (even inside lists) and raw HTML blocks. The wiki file stays unchanged |
 | `description` | `conform_frontmatter` fills it from `summary` at write time, when present. `export-okf` additionally falls back to `abstract` when `summary` is absent, but only in the exported copy, so a page with neither at write time still has no `description` until it is exported |
 | `tags` | already written |
 | `generated.by` | actor convention (§7): `process:ai-memory/<version>` for the zero-LLM consolidator and system writers; `<provider>/<model>` (e.g. `openai-compat/qwen3:32b`) for LLM-written pages; `human:<user>` for wiki edits attributed via the watcher; `team:<id>` and other `<scheme>:<id>` actors preserved on imported/hand-edited concepts |
 | `generated.at` | the page version's `updated_at` (or preserved valid RFC 3339 / bare `YYYY-MM-DD` timestamp on imported concepts) |
 | `verified` | optional `{ by, at }` or `[{ by, at }, ...]` verification events (§5.2); `okf::derive_trust_tier` counts only current events (`verified.at >= generated.at`) and grants `human-reviewed` solely to `human:<id>` (`team:`, `process:`, and `<producer>/<version>` cap at `machine-confirmed`, §5.3) |
 | `sources` | session provenance: pages already stamped with `session_id`/`agent` get `[{resource: "ai-memory://session/<uuid>", author: "process:<agent>"}]`, the `process:<id>` actor form (§7), since a per-harness semantic version can't be reliably derived |
-| `stale_after` | existing `expires_at` (TTL), when present: an RFC 3339 value verbatim, or a bare `YYYY-MM-DD` `expires_at` rendered as the end of that day in UTC (`2026-10-01T23:59:59.999999Z`) so TTL sweeps and OKF consumers agree (since OKF v0.3 §5 reads a bare `YYYY-MM-DD` timestamp as `00:00:00Z` start of day); standalone/imported bare-date `stale_after` values are valid and preserved verbatim |
+| `stale_after` | existing `expires_at` (TTL), when present: an RFC 3339 value verbatim, other accepted times in UTC, or a bare `YYYY-MM-DD` `expires_at` rendered as the end of that day in UTC (`2026-10-01T23:59:59.999999Z`) so TTL sweeps and OKF consumers agree (since OKF v0.3 §5 reads a bare `YYYY-MM-DD` timestamp as `00:00:00Z` start of day); standalone/imported bare-date `stale_after` values are valid and preserved verbatim |
 | `status` | `deprecated` when TTL-expired or retired; otherwise omitted (spec default `stable`) |
 | `superseded_by` | optional §5.4 / §6.2 relative path (`/`-prefixed from bundle root or concept-directory-relative) naming the replacement concept for a `deprecated` page; validated against `..` bundle-root escapes |
 
@@ -230,12 +242,12 @@ once the store is clean. `conform_frontmatter` applies the same repair,
 so any later rewrite of an affected page (a restore, a hand edit, a
 `reindex`) heals it too.
 
-- **Date-only `stale_after`.** Builds before the fix copied a bare
-  `expires_at` date into `stale_after` verbatim. `serve` rewrites a
-  `stale_after` that equals its date-only `expires_at` to the instant the
-  TTL names (`2026-10-01` → `2026-10-01T23:59:59.999999Z`); a
-  `stale_after` that differs from `expires_at` was not derived by
-  ai-memory and is left alone.
+- **Copied `stale_after` values.** Older builds copied some `expires_at`
+  values that OKF reads differently or rejects. On startup, `serve` repairs
+  exact copies in the latest page and its file. A bare date becomes the
+  end of that day in UTC. A time such as `2099-06-10T12:30:00-0300` becomes
+  `2099-06-10T15:30:00Z`. The original `expires_at` and any separately
+  authored `stale_after` stay unchanged.
 
 ## Reconcile-delete safety net (opt-in, #929)
 

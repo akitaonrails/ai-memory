@@ -97,7 +97,11 @@ ai-memory lint
 `check-diff` lists pages linked to files changed on your branch since it
 diverged from `origin/main`. Matches in `_rules/`, `decisions/`, and
 `gotchas/` sort first. `lint` reports `code_stale` when a linked file is
-missing or has changed since its recorded commit.
+missing or has changed since its recorded commit. For a file still on disk,
+it checks the working copy even after `git rm --cached` or when the index
+marks it `assume-unchanged` or `skip-worktree`. Git line-ending conversions
+still apply. A file omitted by sparse checkout keeps its usual fallback to
+`HEAD`.
 
 For a manual check from the checkout, substitute the page's recorded commit
 and source-file path.
@@ -378,6 +382,9 @@ compacted or merged stays in git and the supersession chain, recoverable with
   `memory_lint` / `ai-memory lint` runs also flag `ungrounded` compiled pages
   whose cited `page_sources` observations were all pruned or purged and
   `code_stale` pages whose `source_files` drifted in git.
+  If the server completes the pass and a reader such as `head` closes the
+  pipe early, `ai-memory lint` exits with status 0. Other output errors
+  still cause a nonzero exit.
 - **Review similar knowledge:** run `memory_lint` (through your agent or the
   CLI); with embeddings configured it emits `similarity_candidate` findings
   for same-topic page pairs, advisory only. Similarity reads shared vocabulary

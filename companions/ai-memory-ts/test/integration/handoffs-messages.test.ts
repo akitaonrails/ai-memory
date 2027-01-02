@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 
 import { AiMemoryClient } from "../../src/client.js";
-import { InvalidParamsError, RpcError } from "../../src/errors.js";
+import { ArgumentError, InvalidParamsError, RpcError } from "../../src/errors.js";
 import { startServer, type ServerHandle } from "../support/server.js";
 
 let server: ServerHandle;
@@ -35,6 +35,27 @@ before(async () => {
 after(async () => server.stop());
 
 describe("handoffs against a real server", () => {
+  it("keeps a handoff cursor and accepting-session filter on the MCP methods", async () => {
+    const scope = { workspace: "it-hm", project: "history" };
+    await root.handoffs.begin({ scope, summary: "one" });
+    await root.handoffs.begin({ scope, summary: "two" });
+    const args = { scope, state: "open", limit: 1 } as const;
+    const first = await root.handoffs.list(args);
+    assert.ok(first.nextAfter);
+    const next = { ...args, after: first.nextAfter };
+    const second = await root.handoffs.list(next);
+    assert.equal(second.handoffs.length, 1);
+    assert.notEqual(second.handoffs[0]?.id, first.handoffs[0]?.id);
+    await assert.rejects(root.api.handoffs(next), ArgumentError);
+
+    await root.handoffs.accept({ scope });
+    const accepted = { scope, state: "accepted" } as const;
+    assert.equal((await root.api.handoffs(accepted)).length, 1);
+    const filtered = { ...accepted, acceptedBySession: "another-session" };
+    assert.deepEqual((await root.handoffs.history(filtered)).handoffs, []);
+    await assert.rejects(root.api.handoffs(filtered), ArgumentError);
+  });
+
   it("begin, list, accept by id, a second accept, cancel", async () => {
     const begun = await root.handoffs.begin({
       summary: "The retry policy was saved. Add the delivery test next.",

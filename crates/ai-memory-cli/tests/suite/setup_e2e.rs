@@ -178,7 +178,10 @@ fn setup_plan_json_prints_the_plan_and_changes_nothing() {
 fn setup_announces_the_model_download_only_when_it_will_happen() {
     let sandbox = Sandbox::new();
     let data_dir = sandbox.data_dir();
-    let port = crate::e2e_support::free_port();
+    // All plans below need an offline server. A parallel test could take
+    // a released port between probes and suppress the download notice.
+    let offline = ai_memory_test_support::refusing_port();
+    let port = offline.addr().port();
     let plan = |shell_provider: Option<&str>, args: &[&str]| -> Option<serde_json::Value> {
         let mut cmd = sandbox.cmd(Some(port));
         match shell_provider {

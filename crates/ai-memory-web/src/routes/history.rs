@@ -281,13 +281,28 @@ fn render(
         href.push_str(&format!("&to={to_id}"));
         href
     };
-    let shown_end = history.offset + history.versions.len();
-    let newer_href = if history.offset > 0 {
-        page_param(history.offset.saturating_sub(history.limit))
+    let empty = history.versions.is_empty();
+    let (shown_start, shown_end, offset) = if empty {
+        // Expiry can leave a bookmark past the last visible version. Both
+        // Newer versions and Compare should reach a populated page in one step.
+        let total = usize::try_from(history.total).unwrap_or(usize::MAX);
+        let last_offset = total.saturating_sub(1) / history.limit * history.limit;
+        (0, 0, last_offset)
+    } else {
+        (
+            history.offset + 1,
+            history.offset + history.versions.len(),
+            history.offset,
+        )
+    };
+    let newer_href = if empty {
+        page_param(offset)
+    } else if offset > 0 {
+        page_param(offset.saturating_sub(history.limit))
     } else {
         String::new()
     };
-    let older_href = if (shown_end as u64) < history.total {
+    let older_href = if !empty && (shown_end as u64) < history.total {
         page_param(shown_end)
     } else {
         String::new()
@@ -302,14 +317,10 @@ fn render(
         history_href: base,
         path: path.to_owned(),
         total: history.total,
-        shown_start: if history.versions.is_empty() {
-            0
-        } else {
-            history.offset + 1
-        },
+        shown_start,
         shown_end,
         limit: history.limit,
-        offset: history.offset,
+        offset,
         newer_href,
         older_href,
         versions,

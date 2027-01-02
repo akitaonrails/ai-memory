@@ -74,6 +74,18 @@ class ScorerParityTest(unittest.TestCase):
         )
         self.assert_verdict(proposal("_rules/longa.md", body), True)
 
+    def test_rule_length_counts_each_line_break_once(self) -> None:
+        path = "_rules/review.md"
+        body = "# A\n\n" + "é" * 2395
+        crlf = body.replace("\n", "\r\n")
+        # A change of line endings keeps the full score at 2,400 characters.
+        self.assert_verdict(proposal(path, crlf, body), True)
+        # An extra character still lowers the score against a CRLF original.
+        self.assert_verdict(proposal(path, body + "x", crlf), False)
+
+    def test_a_bare_carriage_return_separates_lines(self) -> None:
+        self.assert_verdict(proposal("_rules/review.md", "# A\r\rText."), True)
+
     def test_a_procedure_without_a_list_of_steps_fails(self) -> None:
         body = "# Procedimento\n\n## Passos\nRodar os testes e publicar.\n"
         self.assert_verdict(proposal("procedures/x.md", body), False)

@@ -1275,6 +1275,7 @@ pub fn acquire_drain_lock(spool: &Path, wait: DrainLockWait) -> std::io::Result<
 }
 
 /// Run one exclusive drain pass if the single-flight lock is available.
+#[cfg(test)]
 pub async fn drain_exclusive(
     spool: &Path,
     data_dir: &Path,
@@ -1283,12 +1284,36 @@ pub async fn drain_exclusive(
     wait: DrainLockWait,
     max_attempts: MaxAttempts,
 ) -> Option<DrainResult> {
-    match drain_exclusive_result(
+    drain_exclusive_with_live_token(
         spool,
         data_dir,
         total_budget,
         per_event_timeout,
         wait,
+        live_static_token().as_deref(),
+        max_attempts,
+    )
+    .await
+}
+
+/// Run one exclusive drain pass if the single-flight lock is available, using
+/// the caller-supplied static bearer for 401 retries.
+pub async fn drain_exclusive_with_live_token(
+    spool: &Path,
+    data_dir: &Path,
+    total_budget: Duration,
+    per_event_timeout: Duration,
+    wait: DrainLockWait,
+    live_token: Option<&str>,
+    max_attempts: MaxAttempts,
+) -> Option<DrainResult> {
+    match drain_exclusive_result_with_live_token(
+        spool,
+        data_dir,
+        total_budget,
+        per_event_timeout,
+        wait,
+        live_token,
         max_attempts,
     )
     .await
@@ -1298,24 +1323,25 @@ pub async fn drain_exclusive(
     }
 }
 
-/// Run one exclusive drain pass, distinguishing lock contention from lock IO errors.
-pub async fn drain_exclusive_result(
+async fn drain_exclusive_result_with_live_token(
     spool: &Path,
     data_dir: &Path,
     total_budget: Duration,
     per_event_timeout: Duration,
     wait: DrainLockWait,
+    live_token: Option<&str>,
     max_attempts: MaxAttempts,
 ) -> std::io::Result<LockedDrainResult> {
     let Some(_lock) = acquire_drain_lock(spool, wait)? else {
         return Ok(LockedDrainResult::LockBusy);
     };
     Ok(LockedDrainResult::Drained(
-        drain_with_max_attempts(
+        drain_with_live_token(
             spool,
             data_dir,
             total_budget,
             per_event_timeout,
+            live_token,
             max_attempts,
         )
         .await,
@@ -1323,11 +1349,33 @@ pub async fn drain_exclusive_result(
 }
 
 /// Run one exclusive drain pass while treating lock wait + drain as one budget.
+#[cfg(test)]
 pub async fn drain_exclusive_within_budget(
     spool: &Path,
     data_dir: &Path,
     total_budget: Duration,
     per_event_timeout: Duration,
+    max_attempts: MaxAttempts,
+) -> std::io::Result<LockedDrainResult> {
+    drain_exclusive_within_budget_with_live_token(
+        spool,
+        data_dir,
+        total_budget,
+        per_event_timeout,
+        live_static_token().as_deref(),
+        max_attempts,
+    )
+    .await
+}
+
+/// Run one exclusive drain pass while treating lock wait + drain as one budget,
+/// using the caller-supplied static bearer for 401 retries.
+pub async fn drain_exclusive_within_budget_with_live_token(
+    spool: &Path,
+    data_dir: &Path,
+    total_budget: Duration,
+    per_event_timeout: Duration,
+    live_token: Option<&str>,
     max_attempts: MaxAttempts,
 ) -> std::io::Result<LockedDrainResult> {
     let started = Instant::now();
@@ -1347,11 +1395,12 @@ pub async fn drain_exclusive_within_budget(
         }));
     }
     Ok(LockedDrainResult::Drained(
-        drain_with_max_attempts(
+        drain_with_live_token(
             spool,
             data_dir,
             remaining_budget,
             per_event_timeout,
+            live_token,
             max_attempts,
         )
         .await,
@@ -1359,6 +1408,7 @@ pub async fn drain_exclusive_within_budget(
 }
 
 /// Hold the drain lock and keep draining until the spool is quiescent or budget expires.
+#[cfg(test)]
 pub async fn drain_until_quiescent(
     spool: &Path,
     data_dir: &Path,
@@ -1489,6 +1539,7 @@ async fn drain(
     .await
 }
 
+#[cfg(test)]
 pub async fn drain_with_max_attempts(
     spool: &Path,
     data_dir: &Path,
@@ -1507,7 +1558,7 @@ pub async fn drain_with_max_attempts(
     .await
 }
 
-/// [`drain_with_max_attempts`] with the current static bearer supplied explicitly.
+/// Drain the spool using an explicitly supplied static bearer for 401 retries.
 ///
 /// The live token and retry policy are resolved at the command boundary and
 /// passed down as data. Tests drive this directly, so drain behavior is isolated
@@ -2506,8 +2557,12 @@ pub(crate) const LIVE_TOKEN_ENV: &str = "AI_MEMORY_AUTH_TOKEN";
 /// token, and passes it down in the child's environment. A drain started by
 /// hand, or by a hook running against a server that needs no auth, simply has
 /// none — and the re-resolve below is skipped rather than guessed at.
+#[cfg(test)]
 fn live_static_token() -> Option<String> {
-    std::env::var(LIVE_TOKEN_ENV).ok().filter(|t| !t.is_empty())
+    std::env::var(LIVE_TOKEN_ENV)
+        .ok()
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
 }
 
 /// The token to retry a `401` with, or `None` when retrying is pointless.
@@ -6677,24 +6732,28 @@ mod tests {
         let spool = spool_dir(tmp.path());
         // Two events with distinct enqueue times; the second carries two failed
         // attempts. Names embed `created_ms`, so oldest-age comes from the name.
+        // Both ages are measured from one anchor, and the upper bound is the time
+        // the test itself took: a fixed one-second slack failed under a loaded
+        // full-suite run (302719 ms on a 32-thread host).
+        let anchor = now_ms();
         let mut old = entry_for("https://x/hook?event=old".into(), "{}".into(), None, false);
-        old.created_ms = now_ms().saturating_sub(5 * 60 * 1000);
+        old.created_ms = anchor.saturating_sub(5 * 60 * 1000);
         let mut new = entry_for("https://x/hook?event=new".into(), "{}".into(), None, false);
-        new.created_ms = now_ms().saturating_sub(60 * 1000);
+        new.created_ms = anchor.saturating_sub(60 * 1000);
         new.attempts = 2;
         enqueue(&spool, &old).unwrap();
         enqueue(&spool, &new).unwrap();
 
-        let before = now_ms();
         let health = spool_health(&spool);
+        let elapsed = now_ms().saturating_sub(anchor);
         assert_eq!(health.pending, 2);
         assert_eq!(health.retries_total, 2);
         let oldest = health
             .oldest_age_ms
             .expect("non-empty spool reports an age");
         assert!(
-            (5 * 60 * 1000..=5 * 60 * 1000 + 1_000).contains(&oldest),
-            "oldest age ~5m, got {oldest}ms (measured at {before})"
+            (5 * 60 * 1000..=5 * 60 * 1000 + elapsed).contains(&oldest),
+            "oldest age 5m plus at most the {elapsed}ms the test took, got {oldest}ms"
         );
     }
 
