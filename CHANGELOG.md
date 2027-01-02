@@ -11,6 +11,8 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+## [3.8.7] - 2027-01-02
+
 ### Fixed
 
 - Fixed the first-party Hermes plugin recording session lifecycle and user
@@ -10507,7 +10509,8 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.8.6...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.8.7...HEAD
+[3.8.7]: https://github.com/akitaonrails/ai-memory/compare/v3.8.6...v3.8.7
 [3.8.6]: https://github.com/akitaonrails/ai-memory/compare/v3.8.5...v3.8.6
 [3.8.5]: https://github.com/akitaonrails/ai-memory/compare/v3.8.4...v3.8.5
 [3.8.4]: https://github.com/akitaonrails/ai-memory/compare/v3.8.3...v3.8.4
