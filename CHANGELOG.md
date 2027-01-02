@@ -34,6 +34,10 @@ version in [`docs/changelog/`](docs/changelog/):
   entire route map. It now ignores only ASCII case, as the native hooks
   do for drive and UNC paths. (#3546)
 
+- Fixed the TypeScript SDK silently dropping `includeExpired: true` and
+  `includeSuperseded: true` in `api.search` and `api.searchExplain`. These
+  methods now direct callers to `memory.query` before making a request. (#3554)
+
 ## [3.8.6] - 2027-01-01
 
 ### Fixed
