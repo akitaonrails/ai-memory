@@ -1149,6 +1149,21 @@ fn push_xlsx_cell(
     Ok(())
 }
 
+// A row without a usable index follows the previous row.
+// https://learn.microsoft.com/en-us/openspecs/office_standards/ms-oi29500/5cf07e31-6868-4d0c-b0e8-6de69c57569f
+fn xlsx_row_number(tag: &quick_xml::events::BytesStart<'_>, next: u32) -> Result<u32> {
+    if let Some(index) = tag.try_get_attribute("r")?
+        && let Ok(row) = index
+            .normalized_value(quick_xml::XmlVersion::Implicit1_0)?
+            .trim()
+            .parse::<u32>()
+        && (1..=1_048_576).contains(&row)
+    {
+        return Ok(row);
+    }
+    Ok(next)
+}
+
 fn extract_xlsx_sheet_with_limit(
     xml: &str,
     shared_strings: &[String],
@@ -1158,6 +1173,9 @@ fn extract_xlsx_sheet_with_limit(
     max_output_bytes: usize,
 ) -> Result<bool> {
     let mut reader = XmlReader::from_str(xml);
+    let mut next_row = 1_u32;
+    let mut previous_row_had_cells = false;
+    let mut gap_before_row = false;
     let mut row_cells = None::<usize>;
     let mut next_column = 0;
     let mut cell = None::<(XlsxCellMeta, String)>;
@@ -1166,19 +1184,32 @@ fn extract_xlsx_sheet_with_limit(
     // Inline strings use the same phonetic markup as shared strings.
     let mut phonetic_depth = 0_usize;
     loop {
-        match reader.read_event().context("parse XLSX worksheet")? {
-            Event::Start(tag) if tag.local_name().as_ref() == "row" => {
+        let event = reader.read_event().context("parse XLSX worksheet")?;
+        // Wait for the first cell. An explicitly empty row already supplies
+        // the separator, even when the writer omits more rows on either side.
+        if gap_before_row
+            && let Event::Start(tag) | Event::Empty(tag) = &event
+            && tag.local_name().as_ref() == "c"
+        {
+            push_bounded_with_limit(output, "    \n", max_output_bytes)?;
+            gap_before_row = false;
+        }
+        match event {
+            Event::Start(ref tag) | Event::Empty(ref tag) if tag.local_name().as_ref() == "row" => {
                 if row_cells.is_some() {
                     bail!("nested XLSX row");
                 }
-                row_cells = Some(0);
-                next_column = 0;
-            }
-            Event::Empty(tag) if tag.local_name().as_ref() == "row" => {
-                if row_cells.is_some() {
-                    bail!("nested XLSX row");
+                let row = xlsx_row_number(tag, next_row)?;
+                // normalize_text keeps just one blank line for any size gap.
+                gap_before_row = previous_row_had_cells && row > next_row;
+                next_row = row.saturating_add(1);
+                if matches!(event, Event::Empty(_)) {
+                    previous_row_had_cells = false;
+                    push_bounded_with_limit(output, "    \n", max_output_bytes)?;
+                } else {
+                    row_cells = Some(0);
+                    next_column = 0;
                 }
-                push_bounded_with_limit(output, "    \n", max_output_bytes)?;
             }
             Event::Start(tag) if tag.local_name().as_ref() == "c" => {
                 if cell.is_some() {
@@ -1295,7 +1326,8 @@ fn extract_xlsx_sheet_with_limit(
                 let cells_in_row = row_cells
                     .take()
                     .ok_or_else(|| anyhow!("XLSX row ended without a start"))?;
-                if cells_in_row == 0 {
+                previous_row_had_cells = cells_in_row > 0;
+                if !previous_row_had_cells {
                     push_bounded_with_limit(output, "    ", max_output_bytes)?;
                 }
                 push_bounded_with_limit(output, "\n", max_output_bytes)?;
@@ -3153,8 +3185,8 @@ mod tests {
     }
 
     #[test]
-    fn xlsx_explicit_empty_row_preserves_spacing() {
-        for empty_row in [r#"<row r="2"></row>"#, r#"<row r="2"/>"#] {
+    fn xlsx_explicit_and_omitted_empty_rows_preserve_spacing() {
+        for empty_row in [r#"<row r="2"></row>"#, r#"<row r="2"/>"#, ""] {
             let sheet = format!(
                 r#"<worksheet><sheetData>
                     <row r="1"><c r="A1"><v>10</v></c></row>
@@ -3168,6 +3200,51 @@ mod tests {
             assert_eq!(output, "    10\n    \n    30\n", "{empty_row}");
             assert_eq!(cells, 2, "{empty_row}");
         }
+    }
+
+    #[test]
+    fn xlsx_gaps_around_explicit_empty_rows_do_not_add_more_separators() {
+        for empty_row in [r#"<row r="3"></row>"#, r#"<row r="3"/>"#] {
+            let sheet = format!(
+                r#"<worksheet><sheetData>
+                    <row r="1"><c><v>1</v></c></row>
+                    {empty_row}
+                    <row r="5"><c><v>5</v></c></row>
+                </sheetData></worksheet>"#
+            );
+            let mut output = String::new();
+            extract_xlsx_sheet(&sheet, &[], NO_DATES, &mut 0, &mut output).unwrap();
+            assert_eq!(output, "    1\n    \n    5\n");
+        }
+    }
+
+    #[test]
+    fn xlsx_row_gaps_use_one_bounded_separator_between_rows() {
+        let sheet = r#"<worksheet><sheetData>
+            <row r="7"><c><v>7</v></c></row>
+            <row><c><v>8</v></c></row>
+            <row r="9"><c><v>9</v></c></row>
+            <row r="1048576"><c><v>End</v></c></row>
+        </sheetData></worksheet>"#;
+        let mut output = String::new();
+        let mut cells = 0;
+        extract_xlsx_sheet(sheet, &[], NO_DATES, &mut cells, &mut output).unwrap();
+        assert_eq!(output, "    7\n    8\n    9\n    \n    End\n");
+        assert_eq!(cells, 4);
+
+        let mut cells = 0;
+        let limit = "    7\n    8\n    9\n".len();
+        let error = extract_xlsx_sheet_with_limit(
+            sheet,
+            &[],
+            NO_DATES,
+            &mut cells,
+            &mut String::new(),
+            limit,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("18-byte working limit"));
+        assert_eq!(cells, 3);
     }
 
     #[test]

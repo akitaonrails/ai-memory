@@ -308,8 +308,9 @@ at most 32 columns, so a later value remains under its header. A wider jump
 keeps a single separator and is not expanded into the empty rectangle.
 Cells without an explicit address occupy the next column, starting at A in
 each row.
-An explicit empty row separates filled rows whether its XML tag is paired or
-self-closing.
+A gap in row numbers leaves one blank line between groups of rows, even
+when the workbook omits all the empty rows. An explicit empty row keeps the
+same spacing whether its XML tag is paired or self-closing.
 A boolean cell reads as `TRUE` or `FALSE`, as the spreadsheet shows it.
 A date or time cell reads as `2026-12-25`, `2026-12-25 14:30:00` or `14:30:00`,
 whatever date format the sheet uses. Month and time formats such as
