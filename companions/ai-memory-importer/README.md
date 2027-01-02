@@ -295,9 +295,9 @@ For DOCX text with ruby annotations, the importer keeps the base text and
 omits the pronunciation guides so words remain searchable.
 
 XLSX extraction reads the base cell text and omits pronunciation annotations.
-Carriage returns in shared and inline strings become spaces like other line
-breaks. A cell containing the literal text `_x000D_` keeps it when the
-workbook escapes the leading underscore.
+Carriage returns in shared strings, inline strings and cached formula text
+become spaces like other line breaks. A cell containing the literal text
+`_x000D_` keeps it when the workbook escapes the leading underscore.
 A blank cell that the workbook omitted stays in its column when the gap is
 at most 32 columns, so a later value remains under its header. A wider jump
 keeps a single separator and is not expanded into the empty rectangle.

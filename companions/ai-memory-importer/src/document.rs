@@ -934,7 +934,7 @@ fn xlsx_cell_text(text: &str) -> String {
     }
 }
 
-// Decode one <t> after XML references resolve, before joining rich-text
+// Decode each string after XML references resolve, before joining rich-text
 // runs. Two separately formatted fragments can spell a literal _x000D_.
 // https://learn.microsoft.com/en-us/openspecs/office_standards/ms-oi29500/d34ae755-c53f-4a44-a363-c6dd3ee018a4
 fn decode_xlsx_run(value: &mut String, start: usize) {
@@ -1236,8 +1236,10 @@ fn extract_xlsx_sheet_with_limit(
                 }
             }
             Event::End(tag) if matches!(tag.local_name().as_ref(), "v" | "t") => {
-                if let (Some((_, value)), Some(start)) = (cell.as_mut(), value_start.take())
-                    && tag.local_name().as_ref() == "t"
+                // A formula's cached string uses <v> instead of <t>. Other
+                // <v> elements hold numbers, shared-string indices, etc.
+                if let (Some((meta, value)), Some(start)) = (cell.as_mut(), value_start.take())
+                    && (tag.local_name().as_ref() == "t" || meta.kind.as_deref() == Some("str"))
                 {
                     decode_xlsx_run(value, start);
                 }
@@ -3030,6 +3032,23 @@ mod tests {
                 extract_xlsx_sheet(&sheet, &shared, NO_DATES, &mut 0, &mut output).unwrap();
             assert_eq!(output, format!("    {expected}\t{expected}\n"), "{runs}");
             assert_eq!(has_text, !expected.is_empty(), "{runs}");
+        }
+    }
+
+    #[test]
+    fn xlsx_decodes_cached_formula_strings_once() {
+        for (formula, cached, expected) in [
+            (r#""A"&amp;CHAR(13)&amp;"B""#, "A_x000D_B", "A B"),
+            (r#""_x"&amp;"000D_""#, "_x005F_x000D_", "_x000D_"),
+            ("CHAR(13)", "&#x5F;x000D_", ""),
+        ] {
+            let sheet = format!(
+                r#"<worksheet><sheetData><row><c t="str"><f>{formula}</f><v>{cached}</v></c></row></sheetData></worksheet>"#
+            );
+            let mut output = String::new();
+            let has_text = extract_xlsx_sheet(&sheet, &[], NO_DATES, &mut 0, &mut output).unwrap();
+            assert_eq!(output, format!("    {expected}\n"), "{cached}");
+            assert_eq!(has_text, !expected.is_empty(), "{cached}");
         }
     }
 

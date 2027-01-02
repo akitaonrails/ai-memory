@@ -17,6 +17,10 @@ version in [`docs/changelog/`](docs/changelog/):
   left when Word omits empty cells at the start of a row. The importer
   now preserves up to 32 leading columns specified by `w:gridBefore`. (#3538)
 
+- Fixed `ai-memory-importer document` leaving Excel escapes in cached
+  text results of XLSX formulas. Carriage returns now become spaces and
+  literal strings such as `_x000D_` retain their spelling. (#3539)
+
 ## [3.8.6] - 2027-01-01
 
 ### Fixed
