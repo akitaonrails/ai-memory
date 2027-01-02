@@ -59,6 +59,7 @@ class AiMemoryProvider(MemoryProvider):  # type: ignore[misc,valid-type]
         self._session_id = session_id
         # Older Hermes does not pass agent_context. Background agents must
         # not open a memory session or capture their internal prompts.
+        # https://github.com/NousResearch/hermes-agent/blob/v1.1.2/agent/memory_provider.py
         context = kwargs.get("agent_context")
         self._capture_enabled = context is None or context == "primary"
         settings = resolve_settings()
