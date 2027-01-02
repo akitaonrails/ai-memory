@@ -127,6 +127,33 @@ describe("api.page", () => {
 });
 
 describe("api listings and search", () => {
+  it("rejects a misplaced handoff owner option before sending a request", async () => {
+    const { server, memory } = setup();
+    const mcp = { limit: 1, anyOwner: true };
+    const http = { limit: 1, allOwners: true };
+    await assert.rejects(memory.api.handoffs(mcp), { name: "ArgumentError", message: /allOwners/ });
+    await assert.rejects(memory.handoffs.list(http), { name: "ArgumentError", message: /anyOwner/ });
+    await assert.rejects(memory.handoffs.history(http), { name: "ArgumentError", message: /anyOwner/ });
+    assert.equal(server.requests.length, 0);
+
+    server.routes.set(`GET ${BASE}/handoffs`, () => json({ handoffs: [] }));
+    server.tools.set("memory_handoff_list", () => ({ handoffs: [] }));
+    const both = { ...mcp, ...http };
+    await memory.api.handoffs(both);
+    assert.equal(server.requests.at(-1)?.query.get("all_owners"), "true");
+    await memory.handoffs.list(both);
+    assert.equal(server.lastArgs()["any_owner"], true);
+
+    for (const flag of [false, null, undefined]) {
+      const inactive = { limit: 1, anyOwner: flag };
+      await memory.api.handoffs(inactive);
+      assert.equal(server.requests.at(-1)?.query.has("all_owners"), false);
+      const other = { limit: 1, allOwners: flag };
+      await memory.handoffs.list(other);
+      assert.equal(server.lastArgs()["any_owner"], undefined);
+    }
+  });
+
   it("refuses MCP handoff filters before sending an unfiltered HTTP request", async () => {
     const { server, memory } = setup();
     server.routes.set(`GET ${BASE}/handoffs`, () => json({ handoffs: [] }));
@@ -316,6 +343,25 @@ describe("api listings and search", () => {
 
     const current = { ...historical, asOf: "  " };
     assert.deepEqual(await memory.api.search(current), []);
+  });
+
+  it("refuses version flags before HTTP search can silently omit matches", async () => {
+    const { server, memory } = setup();
+    server.routes.set("GET /api/v1/search", () => json([]));
+    server.routes.set("POST /api/v1/search/explain", () => json({ hits: [], streams_active: [] }));
+    const scopes = [{ workspace: "demo", project: "app" }];
+    for (const flag of ["includeExpired", "includeSuperseded"]) {
+      const args = { query: "retry", [flag]: true };
+      const refused = (err: unknown) =>
+        err instanceof ArgumentError && err.message.includes(flag) && err.message.includes("query");
+      await assert.rejects(memory.api.search(args), refused);
+      await assert.rejects(memory.api.searchExplain({ ...args, scopes }), refused);
+    }
+    assert.equal(server.requests.length, 0);
+
+    const current = { query: "retry", includeExpired: false, includeSuperseded: false };
+    assert.deepEqual(await memory.api.search(current), []);
+    assert.deepEqual((await memory.api.searchExplain({ ...current, scopes })).hits, []);
   });
 
   it("raises ProtocolError on invalid JSON", async () => {

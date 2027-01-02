@@ -35,6 +35,24 @@ before(async () => {
 after(async () => server.stop());
 
 describe("handoffs against a real server", () => {
+  it("keeps the root handoff owner option explicit on each listing", async () => {
+    const scope = { workspace: "it-hm", project: "owners" };
+    await root.handoffs.begin({ scope, summary: "Root handoff" });
+    const owned = await alice.handoffs.begin({ scope, summary: "Alice handoff" });
+    const filter = { scope, state: "open", limit: 2 } as const;
+    const mcp = { ...filter, anyOwner: true };
+    const http = { ...filter, allOwners: true };
+    assert.equal((await root.api.handoffs(filter)).length, 1);
+    assert.equal((await root.handoffs.list(filter)).handoffs.length, 1);
+    assert.ok((await root.api.handoffs(http)).some((h) => h.id === owned.handoffId));
+    assert.ok((await root.handoffs.list(mcp)).handoffs.some((h) => h.id === owned.handoffId));
+    assert.ok((await root.handoffs.history(mcp)).handoffs.some((h) => h.id === owned.handoffId));
+
+    await assert.rejects(root.api.handoffs(mcp), ArgumentError);
+    await assert.rejects(root.handoffs.list(http), ArgumentError);
+    await assert.rejects(root.handoffs.history(http), ArgumentError);
+  });
+
   it("keeps a handoff cursor and accepting-session filter on the MCP methods", async () => {
     const scope = { workspace: "it-hm", project: "history" };
     await root.handoffs.begin({ scope, summary: "one" });

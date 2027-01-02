@@ -17,6 +17,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{self, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -413,7 +414,13 @@ pub async fn run(args: &SyncArgs, mode: SyncMode) -> Result<Outcome> {
         stateless_check,
     )
     .await?;
-    print_plan(run_args, &families, &plan, mode);
+    // A short reader must not mask the check verdict. An apply still
+    // requires the plan to print successfully before we start writing.
+    if let Err(error) = print_plan(run_args, &families, &plan, mode)
+        && (mode == SyncMode::Apply || error.kind() != io::ErrorKind::BrokenPipe)
+    {
+        return Err(anyhow::Error::new(error).context("cannot write sync plan to stdout"));
+    }
     let outcome = plan.outcome();
 
     if mode != SyncMode::Apply {
@@ -986,6 +993,13 @@ async fn apply_plan(
             })
             .into_mut();
         match read_back_import(api, &scope, dest_root, import, entry).await {
+            Ok(Rewrite::ServerChanged) => {
+                report_race(
+                    &import.path,
+                    "the server accepted the import but the readback did not confirm that version",
+                );
+                applied.raced.push(import.path.clone());
+            }
             Ok(Rewrite::Skipped) => {
                 // The recorded server version lets the next run pick up the
                 // newer local edit.
@@ -1179,6 +1193,8 @@ enum Rewrite {
     /// The server stored something else, but the file was edited after the
     /// plan read it, so the edit was kept and not overwritten.
     Skipped,
+    /// The server no longer reports the version it acknowledged.
+    ServerChanged,
 }
 
 async fn write_import(
@@ -1223,7 +1239,7 @@ async fn read_back_import(
         // Another write landed between ours and this read. Record the file
         // as what this run wrote, so the next run exports the newer version
         // instead of mistaking it for this import's rendering.
-        return Ok(Rewrite::None);
+        return Ok(Rewrite::ServerChanged);
     }
     let rendered = sync::render_page(&page)?;
     let rewrite = if rendered.as_bytes() == import.disk.as_slice() {
@@ -1262,53 +1278,71 @@ fn print_git_rm_hint(args: &RunArgs, deleted: &[String]) {
     );
 }
 
-fn print_plan(args: &RunArgs, families: &[String], plan: &Plan, mode: SyncMode) {
-    println!(
+fn print_plan(args: &RunArgs, families: &[String], plan: &Plan, mode: SyncMode) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(
+        out,
         "ai-memory-wikisync sync: {}/{} <-> {}",
         args.workspace,
         args.project,
         args.dest.display()
-    );
-    println!("  allowlist: {}", families.join(", "));
+    )?;
+    writeln!(out, "  allowlist: {}", families.join(", "))?;
     for import in &plan.imports {
         let kind = if import.create { "create" } else { "update" };
-        println!("  {:<9} {} (repo -> server, {kind})", "import", import.path);
+        writeln!(
+            out,
+            "  {:<9} {} (repo -> server, {kind})",
+            "import", import.path
+        )?;
     }
     for export in &plan.exports {
         let kind = if export.create { "create" } else { "update" };
-        println!("  {:<9} {} (server -> repo, {kind})", "export", export.path);
+        writeln!(
+            out,
+            "  {:<9} {} (server -> repo, {kind})",
+            "export", export.path
+        )?;
     }
     for delete in &plan.server_deletes {
-        println!(
+        writeln!(
+            out,
             "  {:<9} {} (server page; deleted in the repository)",
             "delete", delete.path
-        );
+        )?;
     }
     for delete in &plan.file_deletes {
-        println!(
+        writeln!(
+            out,
             "  {:<9} {} (repository file; deleted on the server)",
             "delete", delete.path
-        );
+        )?;
     }
     for path in &plan.unchanged {
-        println!("  {:<9} {path}", "unchanged");
+        writeln!(out, "  {:<9} {path}", "unchanged")?;
     }
     for path in &plan.differs {
-        println!(
+        writeln!(
+            out,
             "  {:<9} {path} (no sync state to say which side changed)",
             "differs"
-        );
+        )?;
     }
     for (path, notice) in &plan.notices {
-        println!("  {:<9} {path} — {notice}", "notice");
+        writeln!(out, "  {:<9} {path} — {notice}", "notice")?;
     }
     for refusal in &plan.refused {
-        println!("  {:<9} {} — {}", "REFUSED", refusal.path, refusal.reason);
+        writeln!(
+            out,
+            "  {:<9} {} — {}",
+            "REFUSED", refusal.path, refusal.reason
+        )?;
     }
     if let Some(reason) = &plan.batch_refusal {
-        println!("  {:<9} {reason}", "REFUSED");
+        writeln!(out, "  {:<9} {reason}", "REFUSED")?;
     }
-    println!(
+    writeln!(
+        out,
         "  sync: {} import, {} export, {} delete, {} unchanged, {} notice, {} refused",
         plan.imports.len(),
         plan.exports.len(),
@@ -1316,19 +1350,20 @@ fn print_plan(args: &RunArgs, families: &[String], plan: &Plan, mode: SyncMode) 
         plan.unchanged.len(),
         plan.notices.len(),
         plan.refused.len() + usize::from(plan.batch_refusal.is_some())
-    );
+    )?;
     match mode {
-        SyncMode::DryRun => println!("  dry run: nothing was written (pass --apply to sync)"),
+        SyncMode::DryRun => writeln!(out, "  dry run: nothing was written (pass --apply to sync)")?,
         SyncMode::Check => {
             let verdict = match plan.outcome().status() {
                 CheckStatus::InSync => "in sync",
                 CheckStatus::Drift => "drift: changes are pending",
                 CheckStatus::Blocked => "blocked: conflicts or refusals need a decision",
             };
-            println!("  check: {verdict} (nothing was written)");
+            writeln!(out, "  check: {verdict} (nothing was written)")?;
         }
         SyncMode::Apply => {}
     }
+    out.flush()
 }
 
 #[cfg(test)]

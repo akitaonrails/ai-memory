@@ -830,6 +830,12 @@ scored question, with QA on, the harness:
    R2a triple, in both the single-config and A/B reports. Provider+model
    names are recorded; **keys never are**.
 
+If an answer or grading call fails, that question still counts toward
+retrieval metrics. Each side reports accuracy over its graded answers.
+An A/B report includes `delta.qa_accuracy` only when both sides graded
+the same nonempty set of question IDs. If the two accuracy figures cover
+different questions, the Markdown report explains why it omits the delta.
+
 Flags: `--qa`, `--qa-provider <name>`, `--qa-model <model>` (required to
 enable), `--qa-base-url`, `--qa-api-key`/`--qa-api-key-env` (defaults to the
 provider's canonical env var, e.g. `GEMINI_API_KEY`), `--qa-token-file`

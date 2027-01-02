@@ -26,6 +26,7 @@ import shutil
 import subprocess
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from string import ascii_lowercase, ascii_uppercase
 
 from ._alphanumeric import RANGES as _ALPHANUMERIC_RANGES
 
@@ -361,7 +362,9 @@ def _wire_aliases(aliases: list[str] | None) -> str | None:
     return json.dumps(aliases, separators=(",", ":")) if aliases else None
 
 
-#: A selector's root and its components; Windows roots compare without case.
+# Native PathSelector folds only ASCII on Windows. Unicode lowercasing
+# would also collapse distinct routes such as Équipe and équipe.
+_ASCII_LOWER = str.maketrans(ascii_uppercase, ascii_lowercase)
 _Selector = tuple[str, tuple[str, ...]]
 
 
@@ -375,7 +378,7 @@ def _absolute_selector(raw: str) -> _Selector:
         parts = [part for part in value.split("/") if part]
         if len(parts) < 2:
             raise InvalidHomeRoutes
-        root, rest = f"unc:{parts[0]}/{parts[1]}".lower(), parts[2:]
+        root, rest = f"unc:{parts[0]}/{parts[1]}".translate(_ASCII_LOWER), parts[2:]
     elif re.match(r"[A-Za-z]:/", value):
         root, rest = f"drive:{value[0]}".lower(), value[3:].split("/")
     elif value.startswith("/"):
@@ -387,7 +390,7 @@ def _absolute_selector(raw: str) -> _Selector:
         if part == "..":
             del components[-1:]
         elif part not in ("", "."):
-            components.append(part if root == "posix" else part.lower())
+            components.append(part if root == "posix" else part.translate(_ASCII_LOWER))
     if not components:
         raise InvalidHomeRoutes
     return root, tuple(components)

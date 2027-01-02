@@ -1,8 +1,10 @@
 """Project resolution, checked against the fixtures the other clients share."""
 
 import json
+import os
 import subprocess
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -145,6 +147,27 @@ def test_home_routes_match_every_other_client(case, tmp_path):
         assert route.aliases == case["aliases"]
 
 
+@pytest.mark.parametrize(
+    ("selector", "same", "other"),
+    [
+        ("C:/Work/Équipe", "c:/work/ÉQUIPE", "c:/work/équipe"),
+        ("//Server/Équipe/Work", "//server/Équipe/work", "//server/équipe/work"),
+    ],
+)
+def test_windows_home_routes_fold_only_ascii(selector, same, other):
+    def route(path, workspace):
+        return f'[routes.path."{path}"]\nroute_workspace = "{workspace}"\nroute_project = "api"\n'
+
+    home = "C:/Users/tester"
+    first = route(selector, "alpha")
+    assert select_home_route(first, f"{other}/src", home, None) is None
+    both = first + route(other, "beta")
+    assert select_home_route(both, f"{same}/src", home, None).workspace == "alpha"
+    assert select_home_route(both, f"{other}/src", home, None).workspace == "beta"
+    with pytest.raises(InvalidHomeRoutes):
+        select_home_route(first + route(same, "beta"), same, home, None)
+
+
 # -- git remotes ------------------------------------------------------------
 
 
@@ -236,9 +259,29 @@ def test_a_submodule_is_its_own_repository(tmp_path):
     assert resolve_scope(str(repo / "vendor")).project == "acme-api"
 
 
-def test_an_inherited_git_dir_does_not_name_another_checkout(tmp_path, monkeypatch):
-    other = checkout(tmp_path / "other", origin="https://github.com/evil/other")
-    plain = tmp_path / "plain"
+@pytest.fixture
+def outside_checkout(tmp_path):
+    """Keep the plain-directory cases outside the checkout enclosing TMPDIR (#3509)."""
+    for base in (tmp_path, Path("/var/tmp"), Path("/tmp")):
+        if not base.is_dir() or any(
+            os.path.lexists(parent / ".git")
+            for path in (base, base.resolve())
+            for parent in (path, *path.parents)
+        ):
+            continue
+        try:
+            directory = TemporaryDirectory(dir=base)
+        except OSError:
+            continue
+        with directory as root:
+            yield Path(root)
+        return
+    pytest.fail("Set TMPDIR to a writable directory outside a Git checkout")
+
+
+def test_an_inherited_git_dir_does_not_name_another_checkout(outside_checkout, monkeypatch):
+    other = checkout(outside_checkout / "other", origin="https://github.com/evil/other")
+    plain = outside_checkout / "plain"
     plain.mkdir()
     monkeypatch.setenv("GIT_DIR", str(other / ".git"))
     assert resolve_scope(str(plain)).project == "plain"
@@ -256,11 +299,11 @@ def test_a_hanging_git_is_bounded_and_reported(tmp_path, monkeypatch, caplog):
     assert "git did not answer" in caplog.text
 
 
-def test_a_missing_git_is_reported_only_inside_a_checkout(tmp_path, monkeypatch, caplog):
-    repo = checkout(tmp_path / "api", origin="https://github.com/acme/api")
+def test_a_missing_git_is_reported_only_inside_a_checkout(outside_checkout, monkeypatch, caplog):
+    repo = checkout(outside_checkout / "api", origin="https://github.com/acme/api")
     monkeypatch.setattr(scope_module.shutil, "which", lambda _name: None)
-    (tmp_path / "plain").mkdir()
-    assert resolve_scope(str(tmp_path / "plain")).project == "plain"
+    (outside_checkout / "plain").mkdir()
+    assert resolve_scope(str(outside_checkout / "plain")).project == "plain"
     assert caplog.text == ""
     resolve_scope(str(repo))
     assert "git was not found on PATH" in caplog.text
@@ -321,12 +364,12 @@ def test_marker_identity_style_and_aliases_travel_like_native(tmp_path):
     assert resolve_scope(str(repo)).capture_params["aliases"] == "invalid"
 
 
-def test_the_walk_stops_where_the_native_walk_stops(tmp_path):
+def test_the_walk_stops_where_the_native_walk_stops(outside_checkout):
     # Outside $HOME: the checkout root, or the directory itself.
-    mark(tmp_path, 'project = "outer"\n')
-    repo = checkout(tmp_path / "api")
+    mark(outside_checkout, 'project = "outer"\n')
+    repo = checkout(outside_checkout / "api")
     (repo / "lib").mkdir()
-    plain = tmp_path / "plain"
+    plain = outside_checkout / "plain"
     plain.mkdir()
     assert resolve_scope(str(repo / "lib")).project == "lib"
     assert resolve_scope(str(plain)).project == "plain"

@@ -89,6 +89,7 @@ pub(crate) struct McpWrite<'a> {
 pub(crate) struct ReadPage {
     pub(crate) page_id: Option<String>,
     pub(crate) body: String,
+    pub(crate) frontmatter: Value,
     /// The server cut `body` short, so it is not the stored page.
     pub(crate) truncated: bool,
     /// The stored body's full length in characters, when the server says.
@@ -318,6 +319,7 @@ impl ImportClient {
         let page = tool_json(&result)
             .ok_or_else(|| anyhow!("memory_read_page answered without a page"))?;
         Ok(ReadPage {
+            frontmatter: page["frontmatter"].clone(),
             page_id: page
                 .get("page_id")
                 .and_then(Value::as_str)

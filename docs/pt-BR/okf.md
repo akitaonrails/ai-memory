@@ -11,6 +11,9 @@ comum com metadados padrão:
 ai-memory export-okf --project myproject -o myproject-bundle.tar.gz
 ```
 
+A exportação usa o perfil de servidor selecionado pelo checkout. Passe
+`--workspace` e `--project` para escolher o bundle nesse servidor.
+
 O lado receptor descompacta um diretório de arquivos `.md` onde cada página
 declara seu `type`, proveniência (`generated`, `sources`) e atualização
 (`stale_after`) no vocabulário padronizado pelo Open Knowledge Format do Google.

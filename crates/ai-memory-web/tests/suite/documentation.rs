@@ -125,7 +125,12 @@ async fn documentation_changelog_separates_unreleased_tagged_and_archived_entrie
             .starts_with("## [3.2.2]")
     );
     assert!(!value["markdown"].as_str().unwrap().contains("## [3.2.1]"));
+    let release_url = "https://github.com/akitaonrails/ai-memory/releases/tag/v3.2.2";
+    let (_, _, selected_raw) = get(&web, "/docs/changelog.md?release=3.2.2").await;
+    assert_eq!(value["markdown"], selected_raw);
+    assert!(selected_raw.contains(&format!("\n[3.2.2]: {release_url}\n")));
     let (_, _, html) = get(&web, "/docs/changelog?release=3.2.2").await;
+    assert!(html.contains(&format!("href=\"{release_url}\">3.2.2</a>")));
     assert!(html.contains("docs/changelog.md?release=3.2.2"));
     assert!(
         html.contains("docs/changelog?release=3.2.2#"),

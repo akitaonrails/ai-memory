@@ -153,12 +153,14 @@ need it.
 
 Use `memory.query` with `asOf` and a single project to search at a historical
 instant. Combining it with `global: true` or `scopes` raises `ScopeError`.
-The HTTP methods `api.search` and `api.searchExplain` search current pages
-only. Reusing a query object with a nonblank `asOf` there raises
+The HTTP methods `api.search` and `api.searchExplain` search only current,
+unexpired pages. Reusing a query object with a nonblank `asOf`,
+`includeExpired: true` or `includeSuperseded: true` there raises
 `ArgumentError` before any request.
 
-Expired pages (past their `expiresAt`) and superseded versions are hidden
-unless `includeExpired` or `includeSuperseded` is set. `kind`, `tier`,
+Use `memory.query` with `includeExpired: true` for pages past their `expiresAt`.
+For older versions in one or more named projects, use `memory.query` with
+`includeSuperseded: true`. `kind`, `tier`,
 `pathPrefix`, and `tag` narrow every page stream before ranking. Single-project queries
 also return `globalScopeHits`: standing preferences from the reserved
 `_global` scope.
@@ -200,6 +202,11 @@ created it. Others cannot list or claim it unless it was begun with
 `shared: true`. `anyOwner: true` is a root-only recovery switch. Handoffs made
 with the root token have no owner. `handoffs.list` shows open handoffs without
 claiming any, and `handoffs.cancel` expires one. See [usage.md](../../../docs/usage.md).
+
+To list every operator's handoffs as root, use `anyOwner: true` with
+`handoffs.list` or `handoffs.history` and `allOwners: true` with
+`api.handoffs`. Passing only the other method's switch raises
+`ArgumentError` before the request is sent.
 
 To continue from a `nextAfter` cursor, pass it as `after` to `handoffs.list`
 or `handoffs.history`. Both methods also support `acceptedBySession` to

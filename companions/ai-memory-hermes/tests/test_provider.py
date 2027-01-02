@@ -225,6 +225,47 @@ def initialized(monkeypatch, scope=None, **kwargs):
     return provider, requests
 
 
+@pytest.mark.parametrize("agent_context", ["subagent", "cron", "flush", "future-context"])
+def test_non_primary_contexts_recall_without_lifecycle_capture(
+    tmp_path, monkeypatch, agent_context
+):
+    monkeypatch.setenv("AI_MEMORY_PROJECT", "pinned")
+    provider, requests = initialized(monkeypatch, cwd=str(tmp_path), agent_context=agent_context)
+    assert requests == []
+    provider.queue_prefetch("staging", session_id="sid-1")
+    provider.prefetch("staging", session_id="sid-1")
+    assert requests[-1].url.params["project"] == "pinned"
+    provider.system_prompt_block()
+    assert requests[-1].url.path == "/api/v1/workspaces/default/projects/pinned/briefing"
+    provider.sync_turn("background turn", "reply", session_id="sid-1")
+    provider.on_session_switch("sid-2", reset=True)
+    provider.sync_turn("another background turn", "reply")
+    provider.on_session_end()
+    provider.shutdown()
+    assert all(r.url.path != "/hook" for r in requests)
+
+
+@pytest.mark.parametrize("primary_kwargs", [{}, {"agent_context": "primary"}])
+def test_reinitializing_after_background_context_restores_primary_capture(
+    tmp_path, monkeypatch, primary_kwargs
+):
+    monkeypatch.setenv("AI_MEMORY_PROJECT", "pinned")
+    provider, requests = initialized(monkeypatch, cwd=str(tmp_path), agent_context="cron")
+    provider.sync_turn("background", "reply")
+    provider.on_session_end()
+    provider.shutdown()
+    assert requests == []
+
+    # Hermes before agent_context existed does not pass this keyword.
+    provider.initialize("primary", cwd=str(tmp_path), **primary_kwargs)
+    provider.sync_turn("human prompt", "reply")
+    provider.on_session_end()
+    provider.shutdown()
+    assert [r.url.params["event"] for r in requests if r.url.path == "/hook"] == [
+        "session-start", "user-prompt", "session-end",
+    ]
+
+
 def test_a_session_uses_the_repository_project_and_reports_the_old_one(tmp_path, monkeypatch):
     repo = tmp_path / "api"
     subprocess.run(["git", "init", "-q", str(repo)], check=True)

@@ -7,8 +7,8 @@
 //!    modified, we read it from disk, parse the frontmatter, and
 //!    `reindex_page` against the store. Own-writes are absorbed by the
 //!    store's sha256 short-circuit, so the loop terminates after one no-op
-//!    reindex. Directory events trigger one project walk per project
-//!    in each batch the debouncer releases.
+//!    reindex. Directory events trigger at most one walk per project in
+//!    each batch. Windows parent-directory timestamp changes are ignored.
 //! 2. **Reconciliation tick** every 300s walks the entire wiki tree and
 //!    reindexes page markdown files (excluding `_meta.md`, bootstrap files,
 //!    raw event ledgers, and symlinks). Catches any events the OS dropped
@@ -39,7 +39,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use ai_memory_core::{PageId, PagePath, ProjectId, WorkspaceId};
-use notify::{EventKind, RecursiveMode, Watcher};
+use notify::{EventKind, RecursiveMode, Watcher, event::ModifyKind};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
@@ -283,7 +283,24 @@ fn filter_raw_event(wiki_root: &Path, event: notify::Event) -> Option<(EventKind
     Some((event.kind, paths))
 }
 
+// On Windows, notify maps FILE_ACTION_MODIFIED to Modify(Any) for both a
+// saved file and the parent directory whose last-write time changed.
+fn is_windows_generic_modify(kind: EventKind) -> bool {
+    cfg!(windows) && kind == EventKind::Modify(ModifyKind::Any)
+}
+
 fn merge_event_kind(existing: EventKind, incoming: EventKind) -> EventKind {
+    // A directory moved into the wiki may be modified in the same burst.
+    // Its existing children need the walk triggered by the arrival event.
+    if is_windows_generic_modify(incoming)
+        && matches!(
+            existing,
+            EventKind::Create(_)
+                | EventKind::Modify(ModifyKind::Name(notify::event::RenameMode::To))
+        )
+    {
+        return existing;
+    }
     match incoming {
         EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_) | EventKind::Other => {
             incoming
@@ -494,7 +511,7 @@ async fn handle_ready_events(
     ready: Vec<(PathBuf, EventKind)>,
     shutdown: &mut ShutdownSignal,
 ) {
-    // Each directory event walks its whole project. A tree copied into the
+    // A directory scan walks its whole project. A tree copied into the
     // wiki can report many subdirectories in the same debounce flush.
     let mut scanned = HashSet::new();
     for (path, kind) in ready {
@@ -561,6 +578,9 @@ async fn handle_event_with_shutdown(
         return;
     }
     if ft.is_dir() {
+        if is_windows_generic_modify(kind) {
+            return;
+        }
         let Some((ws, proj, proj_root)) = extract_project_dir_ids(wiki.root(), raw_path) else {
             return;
         };
@@ -2326,34 +2346,59 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn directory_event_reindexes_project_markdown() {
+    async fn generic_modify_only_skips_the_parent_directory_on_windows() {
         let (tmp, store, wiki, ws, proj) = setup().await;
-        let proj_dir = tmp
-            .path()
-            .join("wiki")
-            .join(ws.to_string())
-            .join(proj.to_string());
-        std::fs::create_dir_all(&proj_dir).unwrap();
-        std::fs::write(
-            proj_dir.join("external.md"),
-            "Directory event should reindex this page.\n",
-        )
-        .unwrap();
+        let dir = proj_dir(&tmp, ws, proj).join("notes");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("external.md");
+        std::fs::write(&file, "Reindex this page.\n").unwrap();
+        let modified = EventKind::Modify(notify::event::ModifyKind::Any);
 
-        handle_event(
-            &wiki,
-            EventKind::Modify(notify::event::ModifyKind::Any),
-            &proj_dir,
-        )
-        .await;
+        // FSEvents can report only the directory. Windows reports the file
+        // separately and must not walk the project for its parent's timestamp.
+        handle_event(&wiki, modified, &dir).await;
+        let indexed = || {
+            store
+                .reader
+                .latest_page_id_by_ids(ws, proj, "notes/external.md".into())
+        };
+        assert_eq!(indexed().await.unwrap().is_none(), cfg!(windows));
 
-        let hits = store
-            .reader
-            .search_pages("reindex".into(), 5, None)
-            .await
-            .unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].path.as_str(), "external.md");
+        handle_event(&wiki, modified, &file).await;
+        assert!(indexed().await.unwrap().is_some());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn directory_arrival_survives_a_following_windows_modify() {
+        use notify::event::{CreateKind, ModifyKind, RenameMode};
+
+        let (tmp, store, wiki, ws, proj) = setup().await;
+        let now = tokio::time::Instant::now();
+        for (name, arrival) in [
+            ("created", EventKind::Create(CreateKind::Folder)),
+            ("untyped", EventKind::Create(CreateKind::Any)),
+            (
+                "renamed",
+                EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+            ),
+        ] {
+            // A moved tree need not generate events for its existing files.
+            let dir = proj_dir(&tmp, ws, proj).join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("old.md"), "Already here.\n").unwrap();
+            let mut pending = PendingDebounce::new();
+            pending.record(dir.clone(), arrival, now);
+            pending.record(dir, EventKind::Modify(ModifyKind::Any), now);
+            let ready = pending.drain_ready(now + DEBOUNCE_WINDOW);
+            handle_ready_events(&wiki, ready, &mut ShutdownSignal::never()).await;
+            let page = store
+                .reader
+                .latest_page_id_by_ids(ws, proj, format!("{name}/old.md"))
+                .await
+                .unwrap();
+            assert!(page.is_some(), "lost {arrival:?} during debounce");
+        }
     }
 
     #[tokio::test]
@@ -2376,7 +2421,7 @@ mod tests {
                 "---\nrelations:\n  fixes: [\"notes/draft.txt\"]\n---\n\nbody\n",
             )
             .unwrap();
-            ready.push((root, EventKind::Modify(notify::event::ModifyKind::Any)));
+            ready.push((root, EventKind::Create(notify::event::CreateKind::Folder)));
             ready.push((nested, EventKind::Create(notify::event::CreateKind::Folder)));
         }
 

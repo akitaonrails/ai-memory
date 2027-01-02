@@ -271,8 +271,19 @@ describe("pages against a real server", () => {
     await memory.pages.write({ path: "notes/versions.md", body: "# Versions\nzebra two" });
     const latest = await memory.query({ query: "zebra" });
     assert.equal(latest.hits.filter((h) => h.path === "notes/versions.md").length, 1);
-    const all = await memory.query({ query: "zebra", includeSuperseded: true });
+    const args = { query: "zebra", includeSuperseded: true };
+    const all = await memory.query(args);
     assert.ok(all.hits.some((h) => h.path === "notes/versions.md" && h.superseded));
+    await assert.rejects(memory.api.search(args), ArgumentError);
+  });
+
+  it("refuses an expired-page query on the current-only HTTP route", async () => {
+    const path = "notes/expired.md";
+    await memory.pages.write({ path, body: "# Retired\naxolotl", expiresAt: "2001-01-01" });
+    const args = { query: "axolotl", includeExpired: true };
+    assert.ok((await memory.query(args)).hits.some((hit) => hit.path === path));
+    assert.deepEqual((await memory.api.searchExplain({ query: args.query })).hits, []);
+    await assert.rejects(memory.api.searchExplain(args), ArgumentError);
   });
 
   it("global and multi-scope queries", async () => {

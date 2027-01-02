@@ -244,6 +244,110 @@ version in [`docs/changelog/`](docs/changelog/):
   primary and CJK indexes now skip matches before the project's first
   observation and after its last. (#3368)
 
+## [3.8.7] - 2027-01-02
+
+### Fixed
+
+- Fixed the first-party Hermes plugin recording session lifecycle and user
+  prompts for cron, subagent, and flush contexts. These contexts can use
+  project-scoped recall without creating or writing a memory session. (#3524)
+
+- Fixed the TypeScript SDK opening an MCP session for a tool call with an
+  invalid `timeoutMs`. Wrapped methods and `callTool` now reject the call
+  with `ConfigError` before sending a request. (#3541)
+
+- Fixed pending TypeScript SDK calls failing when a superseded MCP
+  handshake or tool listing returned an error after a refresh. The SDK
+  now uses the current session for calls it has yet to send. (#3542)
+
+- Fixed incomplete handoff listings in the TypeScript SDK when a root
+  caller reused the owner option from another method. The SDK now
+  raises `ArgumentError` and names the option the method accepts. (#3543)
+
+- Fixed the Hermes plugin treating Windows home routes such as
+  `C:/Work/Équipe` and `C:/Work/équipe` as duplicates and rejecting the
+  entire route map. It now ignores only ASCII case, as the native hooks
+  do for drive and UNC paths. (#3546)
+
+- Fixed the TypeScript SDK silently dropping `includeExpired: true` and
+  `includeSuperseded: true` in `api.search` and `api.searchExplain`. These
+  methods now direct callers to `memory.query` before making a request. (#3554)
+
+- Fixed the Hermes upgrade notice suggesting a workspace move that the
+  server would refuse when another repository already used the old project
+  name as a Git alias. (#3555)
+
+- Fixed FTS5 searches such as `TITLE:alpha` and `Body : 東京` that returned
+  matches outside the requested column. Both filters now accept any
+  capitalization, including in CJK and Arabic searches. (#3540)
+
+- Reduced the cost of long `memory_query` prompts when the raw observation
+  fallback scans rows from interleaved projects. SQLite now filters those
+  matches before ranking them, keeping repeated terms and their BM25 weights. (#3545)
+
+- Fixed Gemini structured outputs losing the allowed values of enum fields
+  such as a page's `tier` and `kind`. Schema preparation no longer drops
+  `oneOf` and `const`: string choices become an `enum`, other unions become
+  `anyOf`, and optional fields become `nullable`. (#3562)
+
+- Fixed `ai-memory-importer document` shifting DOCX table values to the
+  left when Word omits empty cells at the start of a row. The importer
+  now preserves up to 32 leading columns specified by `w:gridBefore`. (#3538)
+
+- Fixed `ai-memory-importer document` leaving Excel escapes in cached
+  text results of XLSX formulas. Carriage returns now become spaces and
+  literal strings such as `_x000D_` retain their spelling. (#3539)
+
+- Fixed `ai-memory-importer agentmemory-vault` redirecting a full vault path
+  to a file with the same name in a subfolder. Rerunning the import repairs
+  affected links only when the old body and imported metadata still match.
+  (#3547)
+
+- Preserved the exit codes of `ai-memory-wikisync sync --check` when a
+  pipe reader closes early. The command used to panic instead of reporting
+  whether the checkout was in sync, had drifted or was blocked. (#3548)
+
+- Fixed `ai-memory-wikisync` suggesting a different workspace or project
+  when the server returned a bare 404. It now points to the server URL
+  and the flags that enable the HTTP API. (#3549)
+
+- Stopped `ai-memory-eval retrieval --qa` from reporting an A/B accuracy
+  change when the two runs graded different questions. Each run still
+  reports its own QA scores and retrieval metrics. (#3550)
+
+- Fixed `ai-memory-wikisync sync --apply` reporting success when the server
+  returned a different version immediately after accepting an import. It
+  now reports the affected page and finishes the other pages before exiting
+  with an error. (#3553)
+
+- Kept the release heading link when viewing one version of the bundled
+  changelog as HTML or Markdown. (#3411)
+
+- Stopped the Windows wiki watcher from rereading every page in a project
+  when saving one file also changed its parent directory's timestamp. (#3523)
+
+- Preserved literal template markers in the macOS menu bar LaunchAgent's
+  binary and home paths when rendering its plist. (#3529)
+
+- Routed `export-okf` to the server profile selected by the checkout, matching
+  the server used to read and write that project's pages. (#3530)
+
+- Fixed the web inbox erasing a draft when an earlier send finished.
+  Editing the subject or body while waiting now keeps both fields, the
+  character count and keyboard focus. (#3536)
+
+- Fixed the Pi extension recording T3 Code's next-prompt suggestions as real
+  sessions. The extension keeps MCP tools registered but skips capture and
+  handoff requests in copies marked with `T3_PI_CACHE_SESSION_ID`. (#3534)
+
+- Fixed the Received and Sent views in `/web/inbox` omitting the sender's
+  classification and supporting evidence when expanding a message. (#3556)
+
+- Fixed Pi and OMP reporting a skipped resource on every start after
+  `install-hooks --apply` rewrote their extension: the previous copy is now
+  backed up under `<data dir>/backups/agent-extensions/` instead of beside the
+  extension, and backups older releases left there are moved too. (#3558)
+
 ## [3.8.6] - 2027-01-01
 
 ### Fixed
@@ -10638,7 +10742,8 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.8.6...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.8.7...HEAD
+[3.8.7]: https://github.com/akitaonrails/ai-memory/compare/v3.8.6...v3.8.7
 [3.8.6]: https://github.com/akitaonrails/ai-memory/compare/v3.8.5...v3.8.6
 [3.8.5]: https://github.com/akitaonrails/ai-memory/compare/v3.8.4...v3.8.5
 [3.8.4]: https://github.com/akitaonrails/ai-memory/compare/v3.8.3...v3.8.4

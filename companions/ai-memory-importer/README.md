@@ -111,11 +111,16 @@ reserved family.
 Obsidian export writes: `memories/`, `lessons/`, `crystals/` and `sessions/`,
 each page with YAML frontmatter and `[[id]]` wikilinks. The generated `MOC.md`
 index is skipped. In prose, a wikilink to another imported page is rewritten to
-its new path and a link to anything else becomes plain text. In a table,
-`[[beta\|Beta]]` keeps the escaped pipe so the link stays in one cell. Rerunning
-the import repairs links an earlier importer reduced to labels if the stored
-body still matches that earlier output. Code blocks and inline code spans
-stay literal, including examples inside lists and block quotes
+its new path and a link to anything else becomes plain text. A full vault
+path takes precedence over a shortcut. For example, `[[memories/team]]`
+links to `memories/team.md` even when `memories/archive/team.md` also exists.
+In a table, `[[beta\|Beta]]` keeps the escaped pipe so the link stays in one
+cell. Rerunning the import repairs misdirected links and links reduced to
+labels if the stored body, title, tags, kind and tier still match the
+earlier output. The repair also stops if the page has extra metadata
+besides the server's type, generation stamp and, on a multi-user server,
+`last_modified_by`. Code blocks and inline
+code spans stay literal, including examples inside lists and block quotes
 and spans that cross line breaks. `--workspace` and `--project` name the one
 destination.
 
@@ -279,6 +284,8 @@ the next value, including when the cell itself is self-closing or the
 cell contains an empty paragraph. This also applies to the first row
 when a document or slide starts with a table. Paragraphs and line breaks
 within cells containing text are preserved.
+If Word omits up to 32 cells at the start of a row (`w:gridBefore`),
+the importer inserts a tab for each omitted column. Larger gaps are ignored.
 A horizontally merged DOCX cell (`w:gridSpan`) keeps a separator for
 each column it spans, so the next value stays in its column. As with
 XLSX gaps, a span covering more than 32 extra columns keeps a single
@@ -293,9 +300,9 @@ For DOCX text with ruby annotations, the importer keeps the base text and
 omits the pronunciation guides so words remain searchable.
 
 XLSX extraction reads the base cell text and omits pronunciation annotations.
-Carriage returns in shared and inline strings become spaces like other line
-breaks. A cell containing the literal text `_x000D_` keeps it when the
-workbook escapes the leading underscore.
+Carriage returns in shared strings, inline strings and cached formula text
+become spaces like other line breaks. A cell containing the literal text
+`_x000D_` keeps it when the workbook escapes the leading underscore.
 A blank cell that the workbook omitted stays in its column when the gap is
 at most 32 columns, so a later value remains under its header. A wider jump
 keeps a single separator and is not expanded into the empty rectangle.

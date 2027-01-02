@@ -33,6 +33,10 @@ the `windows` or `full-ci` label, and on nightly or manual runs.
 
 ## Usage
 
+`plan`, `export`, and `sync` read pages through `/api/v1`. Start the server
+with `ai-memory serve --transport http --enable-api`. If you already use
+`--enable-web`, the API is enabled too.
+
 ```bash
 # Always start with a dry-run: lists create/update/unchanged, writes nothing.
 ai-memory-wikisync plan \
@@ -250,7 +254,11 @@ Safety rules:
 - **The server's version wins after an import.** If the server stores
   something other than the file (the sanitizer redacting a secret), the file
   is rewritten with the server's rendering, unless it was edited after the
-  plan read it.
+  plan read it. If another writer replaces the imported version before the
+  readback, sync reports the race and exits nonzero after syncing the
+  other pages. It keeps the local file and the acknowledged version ID
+  so the next sync can pick up the newer server edit without repeating
+  the import.
 - **Deletes are opt-in.** Without `--propagate-deletes` a delete is only
   reported, and the page keeps its state entry so the next run reports it
   again. With it, a side is deleted only if it is unchanged since the last
@@ -287,6 +295,11 @@ exit code:
 | 2 | usage error (clap) |
 | 3 | drift: imports, exports or deletes are pending (unpropagated deletes count) |
 | 4 | conflicts or refusals need a person; wins over 3 |
+
+If a pipe reader stops early, for example `sync --check … | head`, the
+check still returns its verdict. Other errors writing the report return 1.
+With `sync --apply`, a failure to print the initial plan stops the run before
+it changes any pages.
 
 A clone without a state file (every CI checkout: the state is never
 committed) compares the repository with the server directly, so a page that

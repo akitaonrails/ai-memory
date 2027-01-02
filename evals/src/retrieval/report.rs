@@ -9,7 +9,7 @@
 //! - [`AbReport`] — a baseline vs candidate pair over the same question
 //!   set, adding a `overall`-slice delta table.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
@@ -312,12 +312,12 @@ fn qa_table_md(r: &Report) -> String {
     md
 }
 
-/// `overall`-slice QA accuracy, when the run graded any question.
-fn overall_qa_accuracy(r: &Report) -> Option<f64> {
-    r.slices
-        .get("overall")
-        .and_then(|m| m.qa.as_ref())
-        .map(|q| q.accuracy)
+fn graded_ids(r: &Report) -> BTreeSet<&str> {
+    r.per_question
+        .iter()
+        .filter(|q| q.qa.is_some())
+        .map(|q| q.question_id.as_str())
+        .collect()
 }
 
 const METRIC_NOTES: &str = "\nNotes: hit@k = any evidence session in top k (the \"Recall@k\" most \
@@ -383,7 +383,7 @@ pub struct AbDelta {
     /// delta built from many flips both ways is noisier than its size.
     pub hit_flips: BTreeMap<usize, (usize, usize)>,
     /// candidate − baseline QA accuracy over the `overall` slice (R2b).
-    /// `None` unless both runs graded the overall slice.
+    /// `None` unless both runs graded the same nonempty set of questions.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub qa_accuracy: Option<f64>,
 }
@@ -450,11 +450,12 @@ fn compute_delta(baseline: &Report, candidate: &Report) -> AbDelta {
             .top_five_context_tokens_mean
             .zip(b.top_five_context_tokens_mean)
             .map(|(candidate, baseline)| candidate - baseline),
-        qa_accuracy: match (
-            overall_qa_accuracy(baseline),
-            overall_qa_accuracy(candidate),
-        ) {
-            (Some(b), Some(c)) => Some(c - b),
+        // A failed QA call leaves a question ungraded on just that side.
+        // Even equal counts can represent entirely different questions.
+        qa_accuracy: match (&b.qa, &c.qa) {
+            (Some(bq), Some(cq)) if graded_ids(baseline) == graded_ids(candidate) => {
+                Some(cq.accuracy - bq.accuracy)
+            }
             _ => None,
         },
     }
@@ -541,6 +542,10 @@ pub fn ab_to_markdown(r: &AbReport) -> String {
             "| qa accuracy | {:.3} | {:.3} | {:+.3} |\n",
             bq.accuracy, cq.accuracy, dq
         ));
+    } else if b.qa.is_some() && c.qa.is_some() {
+        md.push_str(
+            "\nQA accuracy delta unavailable because the runs graded different questions.\n",
+        );
     }
     md.push_str(METRIC_NOTES);
     md
@@ -801,6 +806,63 @@ mod tests {
             vector_stream_active: None,
             qa: None,
         }
+    }
+
+    fn qa_report(grades: &[(&str, Option<bool>)]) -> Report {
+        use crate::retrieval::qa::{Answerability, QaOutcome};
+        let mut r = report("embeddings=none", 0.0, 0.0, 0.0);
+        r.qa = Some(QaReportMeta {
+            answer_provider: "test".into(),
+            answer_model: "answer".into(),
+            grader_provider: "test".into(),
+            grader_model: "judge".into(),
+        });
+        r.per_question = grades
+            .iter()
+            .map(|(id, grade)| {
+                let mut q = question(id, 0.0);
+                q.qa = grade.map(|correct| QaOutcome {
+                    correct,
+                    answerability: Answerability::Answerable,
+                    answer_source: "synthesized",
+                    answer: "answer".into(),
+                    grade_reason: "reason".into(),
+                    answer_latency_ms: 10,
+                    answer_tokens: 5,
+                });
+                q
+            })
+            .collect();
+        r.slices = crate::retrieval::score::aggregate(&r.per_question, &r.ks);
+        r
+    }
+
+    #[test]
+    fn ab_qa_delta_requires_the_same_graded_questions() {
+        for candidate in [
+            [("a", None), ("b", Some(true))],
+            [("a", Some(false)), ("b", Some(true))],
+        ] {
+            let baseline = qa_report(&[("a", Some(false)), ("b", None)]);
+            let ab = AbReport::new(baseline, qa_report(&candidate));
+            let json = serde_json::to_value(&ab).unwrap();
+            assert!(json["delta"].get("qa_accuracy").is_none());
+            assert_eq!(json["baseline"]["slices"]["overall"]["qa"]["graded"], 1);
+            assert_eq!(json["delta"]["hit_at"]["5"], 0.0);
+            let md = ab_to_markdown(&ab);
+            assert_eq!(md.matches("QA accuracy (live LLM)").count(), 2);
+            assert!(!md.contains("| qa accuracy |"), "{md}");
+            assert!(md.contains("different questions"), "{md}");
+        }
+    }
+
+    #[test]
+    fn ab_qa_delta_keeps_matching_partial_grades() {
+        let baseline = qa_report(&[("a", Some(false)), ("b", None)]);
+        let candidate = qa_report(&[("b", None), ("a", Some(true))]);
+        let ab = AbReport::new(baseline, candidate);
+        assert_eq!(ab.delta.qa_accuracy, Some(1.0));
+        assert!(ab_to_markdown(&ab).contains("| qa accuracy | 0.000 | 1.000 | +1.000 |"));
     }
 
     #[test]
