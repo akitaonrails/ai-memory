@@ -11,6 +11,37 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the first-party Hermes plugin recording session lifecycle and user
+  prompts for cron, subagent, and flush contexts. These contexts can use
+  project-scoped recall without creating or writing a memory session. (#3524)
+
+- Fixed the TypeScript SDK opening an MCP session for a tool call with an
+  invalid `timeoutMs`. Wrapped methods and `callTool` now reject the call
+  with `ConfigError` before sending a request. (#3541)
+
+- Fixed pending TypeScript SDK calls failing when a superseded MCP
+  handshake or tool listing returned an error after a refresh. The SDK
+  now uses the current session for calls it has yet to send. (#3542)
+
+- Fixed incomplete handoff listings in the TypeScript SDK when a root
+  caller reused the owner option from another method. The SDK now
+  raises `ArgumentError` and names the option the method accepts. (#3543)
+
+- Fixed the Hermes plugin treating Windows home routes such as
+  `C:/Work/Équipe` and `C:/Work/équipe` as duplicates and rejecting the
+  entire route map. It now ignores only ASCII case, as the native hooks
+  do for drive and UNC paths. (#3546)
+
+- Fixed the TypeScript SDK silently dropping `includeExpired: true` and
+  `includeSuperseded: true` in `api.search` and `api.searchExplain`. These
+  methods now direct callers to `memory.query` before making a request. (#3554)
+
+- Fixed the Hermes upgrade notice suggesting a workspace move that the
+  server would refuse when another repository already used the old project
+  name as a Git alias. (#3555)
+
 ## [3.8.6] - 2027-01-01
 
 ### Fixed

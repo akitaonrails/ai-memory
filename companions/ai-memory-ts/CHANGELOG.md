@@ -60,6 +60,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed `api.search` and `api.searchExplain` silently ignoring
+  `includeExpired: true` or `includeSuperseded: true`. Both methods now
+  raise `ArgumentError` and point to `memory.query`. (#3554)
+
 - Fixed `api.observations`, `api.usage`, and `api.sessionUsage` sending
   null filters and paging options from JSON. These could hide all matches,
   trigger an HTTP 400 response, or throw a `TypeError` for `kinds`. (#3357)
@@ -87,6 +91,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   has an incompatible type. A body edit could erase every tag when a YAML
   list included a number. The caller can replace or clear the field explicitly. (#3228)
 
+- Rejected an invalid `timeoutMs` before starting MCP initialization for
+  wrapped tool calls and `callTool`. These calls used to start a handshake
+  even though they failed with `ConfigError`. (#3541)
+
 - Kept the shared tool list and cached capabilities when a caller requested
   a refresh with an already aborted signal or an invalid timeout. (#3487)
 
@@ -97,12 +105,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Rejected `asOf` with `global: true` or `scopes` in `query`. The client used
   to drop the historical cutoff and return current results. (#1519)
 
+- Fixed incomplete handoff listings when a root caller reused the wrong
+  owner option. `api.handoffs` now points to `allOwners`, and
+  `handoffs.list` and `handoffs.history` point to `anyOwner`. (#3543)
+
 - Fixed `api.handoffs` silently ignoring `after` and `acceptedBySession`.
   It now raises `ArgumentError` and points to `handoffs.list` or
   `handoffs.history`. (#3458)
 
 - Kept the refreshed `capabilities()` result cached when an earlier probe
   finishes after the refresh.
+
+- Fixed pending calls receiving an error from a superseded `initialize` or
+  `tools/list` request after a refresh. They now use the current session. (#3542)
 
 - Waited for the active MCP handshake during a capability refresh so a
   superseded response cannot send a call without a stateful session ID. (#2047)

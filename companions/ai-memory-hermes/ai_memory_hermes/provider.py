@@ -35,6 +35,7 @@ class AiMemoryProvider(MemoryProvider):  # type: ignore[misc,valid-type]
     def __init__(self) -> None:
         self._client: AiMemoryClient | None = None
         self._session_id: str | None = None
+        self._capture_enabled = True
 
     @property
     def name(self) -> str:
@@ -56,6 +57,11 @@ class AiMemoryProvider(MemoryProvider):  # type: ignore[misc,valid-type]
 
     def initialize(self, session_id: str, **kwargs: Any) -> None:
         self._session_id = session_id
+        # Older Hermes does not pass agent_context. Background agents must
+        # not open a memory session or capture their internal prompts.
+        # https://github.com/NousResearch/hermes-agent/blob/v1.1.2/agent/memory_provider.py
+        context = kwargs.get("agent_context")
+        self._capture_enabled = context is None or context == "primary"
         settings = resolve_settings()
         if not settings.enabled:
             log.warning("ai-memory: no server URL configured; provider inactive")
@@ -80,8 +86,8 @@ class AiMemoryProvider(MemoryProvider):  # type: ignore[misc,valid-type]
             project=scope.project,
             capture_params=scope.capture_params,
         )
-        # Register the session so recall, handoff and briefing are scoped to it.
-        if not self._capture("session-start", {"cwd": directory}):
+        # Register only a primary session; background recall needs no capture.
+        if not self._capture_enabled or not self._capture("session-start", {"cwd": directory}):
             return
         notice = split_notice(
             self._client, cwd=cwd, workspace=settings.workspace, project=settings.project
@@ -125,7 +131,7 @@ class AiMemoryProvider(MemoryProvider):  # type: ignore[misc,valid-type]
         consolidation, so the assistant text is not sent as its own event, the
         same shape as a natively captured session.
         """
-        if not self._client or not (user or "").strip():
+        if not self._capture_enabled or not self._client or not (user or "").strip():
             return
         # Hermes can switch sessions before its FIFO worker reaches this turn.
         self._client.capture(
@@ -148,7 +154,7 @@ class AiMemoryProvider(MemoryProvider):  # type: ignore[misc,valid-type]
     # -- internals ----------------------------------------------------------
 
     def _capture(self, event: str, body: dict[str, Any]) -> bool:
-        if not self._client:
+        if not self._capture_enabled or not self._client:
             return False
         return self._client.capture(event, session_id=self._session_id, body=body)
 

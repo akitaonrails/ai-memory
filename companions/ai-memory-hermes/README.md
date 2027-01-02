@@ -62,6 +62,10 @@ checkout. The first match wins:
 The server and plugin skip the remote if its normalized identity, after trimming,
 exceeds 512 bytes or contains whitespace, control characters or an empty path segment.
 
+Like the native hooks, home routes ignore ASCII case on Windows drive and
+UNC paths. For example, `C:/Work/Équipe` matches `c:/work/Équipe/src` and
+leaves `c:/work/équipe/src` to its own route.
+
 The workspace is the marker's, else `default`. See
 [the marker file](https://github.com/akitaonrails/ai-memory/blob/main/docs/marker-file.md)
 for every key. Two cases to know about:
@@ -104,9 +108,11 @@ option value.
 
 If the history crosses workspaces and the destination already has a project
 with the old name, the notice suggests a temporary rename before the move.
-This also applies when the old name is a Git alias of the target. For example,
-moving `default/api` to `team/acme-api` can require a rename because the server
-also recognizes `github.com/acme/api` by the name `api`.
+This also applies when the old name is a Git alias. For example, moving
+`default/api` to `team/platform` can require a rename if `team/other-api`
+already answers to `api`. The project list omits aliases, so when the
+destination has projects and the name looks free, the plugin checks it
+with one session-list request limited to one row.
 
 Leave out `--confirm` to preview the merge. It keeps sessions, observations and
 page history, and it moves everything in the old project, so check the preview
@@ -122,7 +128,11 @@ The provider sends one `POST /hook` for session start, each nonblank user
 prompt and session end. It omits the assistant's reply. When Hermes switches
 sessions, queued prompts keep their original session ID. The new session
 records the same working directory even when `AI_MEMORY_PROJECT` sets the
-project explicitly.
+project explicitly. When Hermes passes `agent_context`, only primary sessions
+are captured: cron, subagents and flush contexts do not create or write memory
+sessions. Older Hermes versions that omit this field retain the normal capture
+behavior. Read-only project-scoped recall remains available to the provider
+when the host invokes it.
 
 Delivery is best effort. The server returns `202 Accepted` before it stores
 the event. The plugin logs failed requests and drops them without retrying.
