@@ -217,6 +217,7 @@ diag-ts-integration-template-drifted-node-fs-import = TS entegrasyon şablonu ka
 diag-warning-pi-and-omp-both-resolve-to = uyarı: Pi ve OMP aynı { $value0 } ajan dizinine çözümleniyor ve bu dizini paylaşıyorlar{ "\u000A" }  (PI_CODING_AGENT_DIR veya OMP'nin PI_CONFIG_DIR değişkeni).{ "\u000A" }  Her iki ajan da o dizindeki tüm *.ts dosyalarını yüklediğinden, ikisini birden kurmak{ "\u000A" }  her olayı biri `pi` diğeri `omp` olarak iki kez yakalar.{ "\u000A" }  Onlara ayrı ana dizinler verin veya OMP'yi PI_CODING_AGENT_DIR değişkenini yok sayan{ "\u000A" }  adlandırılmış bir profile taşıyın (OMP_PROFILE=<name> ya da hem `omp` hem de{ "\u000A" }  `ai-memory install-hooks --agent omp` üzerinde `--profile <name>`).
 diag-note-left-in-place-it-was-not = not: { $value0 } yerinde bırakıldı — bu ajanın yükleyicisi tarafından üretilmemişti. Ajanın artık yüklememesi gerekiyorsa kendiniz kaldırın.
 diag-removed-superseded-extension = ✓ Yerine yenisi gelen uzantı kaldırıldı: { $value0 }
+diag-moved-older-extension-backups = ✓ { $moved } eski uzantı yedeği { $value0 } konumundan { $value1 } konumuna taşındı
 diag-omp-auto-loads-direct-typescript-extensions-from = OMP bir sonraki başlatmada { $value0 } içinden doğrudan TypeScript uzantılarını otomatik yükler.
 diag-if-you-re-already-inside-an-omp = Zaten bir `omp` oturumu içindeyseniz, yeni uzantının
 diag-new-extension-to-take-effect = etkili olması için yeniden başlatın.

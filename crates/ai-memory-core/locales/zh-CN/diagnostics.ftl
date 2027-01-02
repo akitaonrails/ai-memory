@@ -223,6 +223,7 @@ diag-ts-integration-template-drifted-node-fs-import = TS 集成模板已漂移�
 diag-warning-pi-and-omp-both-resolve-to = 警告：Pi 和 OMP 都解析到 { $value0 }，这是它们共用的智能体目录{ "\u000A" }  （PI_CODING_AGENT_DIR，或 OMP 的 PI_CONFIG_DIR）。{ "\u000A" }  每个智能体都会加载该目录中的所有 *.ts，因此两者都安装时，{ "\u000A" }  每个事件会被采集两次，一次作为 `pi`，一次作为 `omp`。{ "\u000A" }  请为它们设置不同的主目录，或将 OMP 移到命名配置档案，{ "\u000A" }  后者会忽略 PI_CODING_AGENT_DIR（在 `omp` 和 `ai-memory install-hooks --agent omp` 上{ "\u000A" }  都使用 OMP_PROFILE=<name> 或 `--profile <name>`）。
 diag-note-left-in-place-it-was-not = 提示：保留了 { $value0 }，因为它不是由此智能体的安装程序生成的。如果不应再让智能体加载它，请自行移除。
 diag-removed-superseded-extension = ✓ 已移除被取代的扩展 { $value0 }
+diag-moved-older-extension-backups = ✓ 已将 { $moved } 个旧扩展备份从 { $value0 } 移至 { $value1 }
 diag-omp-auto-loads-direct-typescript-extensions-from = OMP 会在下次启动时自动加载 { $value0 } 中的 TypeScript 扩展。
 diag-if-you-re-already-inside-an-omp = 如果你已在 `omp` 会话中，请重启该会话，
 diag-new-extension-to-take-effect = 使新扩展生效。
