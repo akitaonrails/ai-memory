@@ -11,6 +11,15 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Kept a regenerated agent extension's backup out of the extension directory.
+  `install-hooks --apply` copied the previous Pi or OMP extension to
+  `<name>.bak-<unix-ts>` beside it, and both harnesses load only
+  `.ts`/`.js`/`.mts`/`.mjs` from that directory, so every real rewrite left a
+  file they report as a skipped resource on each start. The displaced copy now
+  goes to `<data dir>/backups/agent-extensions/`.
+
 ## [3.8.6] - 2027-01-01
 
 ### Fixed
