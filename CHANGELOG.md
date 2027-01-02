@@ -13,14 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
-- Fixed Gemini structured-output schema preparation (`prepare_schema_for_gemini`)
-  stripping `oneOf` and `const` definitions emitted by `schemars` for
-  doc-commented Rust enums such as `Tier`, `PageKind`, and `SlotKind`, and
-  leaving `{"type": "null"}` branches in `anyOf` for `Option<Enum>` /
-  `Option<Struct>` fields. String-constant `oneOf` unions now collapse to
-  `type: "string"` with `enum`, general `oneOf` unions rewrite to `anyOf`,
-  standalone string `const` values rewrite to single-value `enum`s, and
-  pure-null `anyOf` branches fold into `nullable: true`.
+- Fixed Gemini structured outputs losing the allowed values of enum fields
+  such as a page's `tier` and `kind`. Schema preparation no longer drops
+  `oneOf` and `const`: string choices become an `enum`, other unions become
+  `anyOf`, and optional fields become `nullable`. (#3562)
 
 ## [3.8.6] - 2027-01-01
 
