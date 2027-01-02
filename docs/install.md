@@ -3029,6 +3029,12 @@ The Pi and OMP extensions use distinct filenames (`ai-memory-pi.ts` and
 `ai-memory-omp.ts`) so installing one never overwrites the other. They are
 not interchangeable: only Pi's bridges MCP tools.
 
+When `install-hooks --apply` rewrites either extension, it keeps the previous
+copy in `<data dir>/backups/agent-extensions/`, not in the extensions
+directory, because Pi and OMP report every non-source file there as a skipped
+extension. The same run moves any `.bak-<timestamp>` copies an older release
+left beside the extension into that directory.
+
 If ai-memory tools are missing, check the extension's startup warning. Discovery
 runs when the extension loads; a failed `initialize` or `tools/list` request does
 not stop lifecycle capture, but leaves the tools unavailable. Start or restore

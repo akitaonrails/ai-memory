@@ -18,7 +18,8 @@ version in [`docs/changelog/`](docs/changelog/):
   `<name>.bak-<unix-ts>` beside it, and both harnesses load only
   `.ts`/`.js`/`.mts`/`.mjs` from that directory, so every real rewrite left a
   file they report as a skipped resource on each start. The displaced copy now
-  goes to `<data dir>/backups/agent-extensions/`.
+  goes to `<data dir>/backups/agent-extensions/`, and the next run also moves
+  the copies older releases left beside the extension. (#3558)
 
 ## [3.8.6] - 2027-01-01
 
