@@ -442,10 +442,10 @@ pub async fn run(args: &SyncArgs, mode: SyncMode) -> Result<Outcome> {
     }
     let applied = apply_plan(&api, &mcp, run_args, &dest_root, &old_state, plan).await?;
     if applied.wrote_files {
-        sync::print_git_hints(run_args);
+        sync::print_git_hints(run_args)?;
     }
     if !applied.deleted_files.is_empty() {
-        print_git_rm_hint(run_args, &applied.deleted_files);
+        print_git_rm_hint(run_args, &applied.deleted_files)?;
     }
     if !applied.raced.is_empty() {
         bail!(
@@ -1122,14 +1122,14 @@ async fn apply_plan(
 }
 
 fn report_local_change(path: &str) {
-    println!(
-        "  {:<9} {path} — changed in the repository during this run; left for the next sync",
-        "CHANGED"
-    );
+    report_race(path, "changed in the repository during this run");
 }
 
 fn report_race(path: &str, reason: impl std::fmt::Display) {
-    println!(
+    // The final error names every skipped page. Losing this progress line
+    // must not interrupt the remaining writes or the state save.
+    let _ = writeln!(
+        io::stdout().lock(),
         "  {:<9} {path} — {reason}; left for the next sync",
         "CHANGED"
     );
@@ -1265,17 +1265,18 @@ async fn read_back_import(
     Ok(rewrite)
 }
 
-fn print_git_rm_hint(args: &RunArgs, deleted: &[String]) {
+fn print_git_rm_hint(args: &RunArgs, deleted: &[String]) -> Result<()> {
     let dest = args.dest.to_string_lossy();
     let files: Vec<String> = deleted
         .iter()
         .map(|path| paths::posix_shell_quote(&format!("{dest}/{path}")))
         .collect();
-    println!(
+    sync::finish_report(writeln!(
+        io::stdout().lock(),
         "this tool never runs git; to commit the deletes you may run (POSIX sh / Git Bash):\
          \n  git --literal-pathspecs rm --quiet --ignore-unmatch -- {}",
         files.join(" ")
-    );
+    ))
 }
 
 fn print_plan(args: &RunArgs, families: &[String], plan: &Plan, mode: SyncMode) -> io::Result<()> {

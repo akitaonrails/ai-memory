@@ -9,6 +9,7 @@
 //! a consistent (old) state that the next run re-classifies safely.
 
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -649,58 +650,84 @@ fn record_decision(
     Ok(())
 }
 
-fn print_report(args: &RunArgs, report: &Report, mode: Mode, families: &[String], applied: bool) {
-    println!(
+/// A short reader can discard the rest of a report without changing
+/// the command's result. Other output failures still reach the caller.
+pub(crate) fn finish_report(result: io::Result<()>) -> Result<()> {
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        other => other.context("cannot write report to stdout"),
+    }
+}
+
+fn print_report(
+    args: &RunArgs,
+    report: &Report,
+    mode: Mode,
+    families: &[String],
+    applied: bool,
+) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(
+        out,
         "ai-memory-wikisync: {}/{} -> {}",
         args.workspace,
         args.project,
         args.dest.display()
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "  allowlist: {}; server listed {} page(s), {} in allowlisted families",
         families.join(", "),
         report.listed,
         report.matched
-    );
+    )?;
     for write in &report.writes {
-        println!(
+        writeln!(
+            out,
             "  {:<9} {} ({} bytes) {:?}",
             write.kind.label(),
             write.path,
             write.body.len(),
             write.title
-        );
+        )?;
     }
     for path in &report.unchanged {
-        println!("  {:<9} {path}", "unchanged");
+        writeln!(out, "  {:<9} {path}", "unchanged")?;
     }
     for divergence in &report.divergent {
-        println!(
+        writeln!(
+            out,
             "  {:<9} {} — {} ({})",
             "REFUSED",
             divergence.path,
             divergence.reason.describe(),
             divergence.summary
-        );
+        )?;
     }
-    println!(
+    writeln!(
+        out,
         "  plan: {} create, {} update, {} unchanged, {} refused; {} bytes to write",
         report.count(WriteKind::Create),
         report.count(WriteKind::Update),
         report.unchanged.len(),
         report.divergent.len(),
         report.bytes_to_write
-    );
+    )?;
     match mode {
-        Mode::Plan => println!("  dry run: `plan` never writes files or state"),
-        Mode::DryRun => println!("  dry run: no files were written (pass --apply to export)"),
+        Mode::Plan => writeln!(out, "  dry run: `plan` never writes files or state")?,
+        Mode::DryRun => writeln!(
+            out,
+            "  dry run: no files were written (pass --apply to export)"
+        )?,
         Mode::Apply if applied => {}
-        Mode::Apply => println!("  nothing was written"),
+        Mode::Apply => writeln!(out, "  nothing was written")?,
     }
+    out.flush()
 }
 
-pub(crate) fn print_git_hints(args: &RunArgs) {
-    println!(
+pub(crate) fn print_git_hints(args: &RunArgs) -> Result<()> {
+    finish_report(writeln!(
+        io::stdout().lock(),
         "this tool never runs git; to commit the export you may run (POSIX sh / Git Bash):\
          \n  git --literal-pathspecs add -- {}\
          \n  git commit -m \"chore(wikisync): export team wiki from {}/{}\"\
@@ -708,7 +735,7 @@ pub(crate) fn print_git_hints(args: &RunArgs) {
         paths::posix_shell_quote(&args.dest.to_string_lossy()),
         args.workspace,
         args.project
-    );
+    ))
 }
 
 /// Validate the destination root. `Apply` creates a missing directory;
@@ -741,7 +768,7 @@ pub async fn run(args: &RunArgs, mode: Mode) -> Result<()> {
     let (report, _new_state, applied) =
         run_batch(&client, args, &dest_root, &old_state, mode).await?;
 
-    print_report(args, &report, mode, &families, applied);
+    finish_report(print_report(args, &report, mode, &families, applied))?;
 
     if mode == Mode::Apply && !report.divergent.is_empty() && !args.force {
         bail!(
@@ -751,7 +778,7 @@ pub async fn run(args: &RunArgs, mode: Mode) -> Result<()> {
         );
     }
     if mode == Mode::Apply && applied {
-        print_git_hints(args);
+        print_git_hints(args)?;
     }
     Ok(())
 }

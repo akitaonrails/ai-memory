@@ -297,9 +297,14 @@ exit code:
 | 4 | conflicts or refusals need a person; wins over 3 |
 
 If a pipe reader stops early, for example `sync --check … | head`, the
-check still returns its verdict. Other errors writing the report return 1.
+check still returns its verdict. `plan` and `export` also keep their exit
+status, including refusals to overwrite local edits. Other errors writing
+the report return 1.
+
 With `sync --apply`, a failure to print the initial plan stops the run before
-it changes any pages.
+it changes any pages. If the reader closes later, the remaining pages still
+sync and the run saves its state. A concurrent edit still makes the command
+fail and names the skipped page on stderr.
 
 A clone without a state file (every CI checkout: the state is never
 committed) compares the repository with the server directly, so a page that
