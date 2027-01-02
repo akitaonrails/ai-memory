@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Fixed the Bash Docker wrapper mounting the wrong archive directory for
   backup or restore when a path crossed a symlink before `..` or matched
-  a directory on `CDPATH`. (#2582)
+  a directory on `CDPATH`. (#3570)
 
 ## [3.8.7] - 2027-01-02
 
