@@ -42,6 +42,21 @@ version in [`docs/changelog/`](docs/changelog/):
   server would refuse when another repository already used the old project
   name as a Git alias. (#3555)
 
+### Fixed
+
+- Fixed FTS5 searches such as `TITLE:alpha` and `Body : 東京` that returned
+  matches outside the requested column. Both filters now accept any
+  capitalization, including in CJK and Arabic searches. (#3540)
+
+- Reduced the cost of long `memory_query` prompts when the raw observation
+  fallback scans rows from interleaved projects. SQLite now filters those
+  matches before ranking them, keeping repeated terms and their BM25 weights. (#3545)
+
+- Fixed Gemini structured outputs losing the allowed values of enum fields
+  such as a page's `tier` and `kind`. Schema preparation no longer drops
+  `oneOf` and `const`: string choices become an `enum`, other unions become
+  `anyOf`, and optional fields become `nullable`. (#3562)
+
 ## [3.8.6] - 2027-01-01
 
 ### Fixed

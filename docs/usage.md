@@ -389,8 +389,9 @@ A boolean operator can sit next to a quoted phrase. For example,
 `deploy NOT "release notes"`. Inside quotes, `NOT` is part of the phrase.
 
 Use `title:NEAR(alpha beta, 0)` to match adjacent words in either order in
-page titles. Spaces around the colon are optional. For example,
-`body : NEAR(alpha beta, 0)` applies the same test to page bodies.
+page titles. The `title` and `body` filters ignore capitalization in the
+column name and allow spaces around the colon. For example,
+`Body : NEAR(alpha beta, 0)` applies the same test to page bodies.
 
 Use `alpha NOT (beta OR gamma)` to find pages that contain `alpha` and
 neither of the other terms. Spaces inside the parentheses are optional.
