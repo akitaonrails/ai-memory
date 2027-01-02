@@ -7584,8 +7584,17 @@ fn build_pi_extension_with_options(
     } else {
         String::new()
     };
+    // T3 sets this only on its next-prompt copy when the live session ID is known.
+    // https://github.com/pingdotgg/t3code/blob/b9620777b0d64ee4356945b5de560090d39aaff3/packages/provider-pi/src/server/adapter.ts#L3644-L3674
     let export_injection = format!(
-        "{}\n{}{}\nexport default function AiMemoryExtension(pi: any): void {{\n  const mcpDiscovery = bootstrapMcpBridge(pi);\n  let mcpStartupGate: Promise<void> | undefined;",
+        r#"{}
+{}{}
+export default function AiMemoryExtension(pi: any): void {{
+  // Keep T3's prediction copy on the same tool list as the live prompt.
+  const predicting = Boolean(process.env.T3_PI_CACHE_SESSION_ID?.trim());
+  const mcpDiscovery = bootstrapMcpBridge(pi);
+  let mcpStartupGate: Promise<void> | undefined;
+  const waitForTools = () => mcpStartupGate ??= waitForMcpStartup(mcpDiscovery);"#,
         pi_session_usage_source(),
         pi_mcp_bridge_source(tool_options),
         capture_source,
@@ -7634,20 +7643,35 @@ fn build_pi_extension_with_options(
     debug_assert_eq!(lifecycle.matches(BEFORE_HANDOFF).count(), 1);
     lifecycle = lifecycle.replacen(
         BEFORE_HANDOFF,
+        &format!("    await waitForTools();\n\n{BEFORE_HANDOFF}"),
+        1,
+    );
+    let activate_search = if direct_tools.is_some() && exposure == PiToolExposure::Direct {
+        r#"
+    try { if (typeof pi.getActiveTools === "function" && typeof pi.setActiveTools === "function") { pi.setActiveTools([...new Set([...pi.getActiveTools(), "tool_search"])]); } } catch (_e) {}"#
+    } else {
+        ""
+    };
+    const SESSION_START_BODY: &str = "  pi.on(\"session_start\", (_event: any, ctx: any) => {\n    noteSubagent(ctx);\n    startSession(ctx);\n  });";
+    debug_assert_eq!(lifecycle.matches(SESSION_START_BODY).count(), 1);
+    lifecycle = lifecycle.replacen(
+        SESSION_START_BODY,
         &format!(
-            "    await (mcpStartupGate ??= waitForMcpStartup(mcpDiscovery));\n\n{BEFORE_HANDOFF}"
+            r#"  pi.on("session_start", (_event: any, ctx: any) => {{
+    if (!predicting) {{
+      noteSubagent(ctx);
+      startSession(ctx);
+    }}{activate_search}
+  }});
+
+  // A prediction must not record a session or claim the next handoff.
+  if (predicting) {{
+    pi.on("before_agent_start", waitForTools);
+    return;
+  }}"#
         ),
         1,
     );
-    if direct_tools.is_some() && exposure == PiToolExposure::Direct {
-        const SESSION_START_BODY: &str = "  pi.on(\"session_start\", (_event: any, ctx: any) => {\n    noteSubagent(ctx);\n    startSession(ctx);\n  });";
-        debug_assert_eq!(lifecycle.matches(SESSION_START_BODY).count(), 1);
-        lifecycle = lifecycle.replacen(
-            SESSION_START_BODY,
-            "  pi.on(\"session_start\", (_event: any, ctx: any) => {\n    noteSubagent(ctx);\n    startSession(ctx);\n    try { if (typeof pi.getActiveTools === \"function\" && typeof pi.setActiveTools === \"function\") { pi.setActiveTools([...new Set([...pi.getActiveTools(), \"tool_search\"])]); } } catch (_e) {}\n  });",
-            1,
-        );
-    }
     if capture_assistant {
         lifecycle = lifecycle.replace(
             "import { execFileSync } from \"node:child_process\";",
@@ -7933,7 +7957,7 @@ async function bootstrapMcpBridge(pi: any): Promise<void> {
   } catch (_e) {
     // MCP bridge is best-effort; extension load and lifecycle capture must survive.
     // Do not print the exception: a server response can contain private details.
-    console.warn("ai-memory: MCP tool discovery failed. Check that the server is running and reachable, then run /reload in Pi to retry. Lifecycle capture remains enabled.");
+    console.warn("ai-memory: MCP tool discovery failed. Check that the server is running and reachable, then run /reload in Pi to retry.");
   }
 }
 "#;
@@ -18849,6 +18873,65 @@ process.stdout.write(JSON.stringify({
                     .as_bytes(),
             )
             .unwrap()
+        }
+
+        #[test]
+        fn pi_skips_t3_prompt_suggestion_copies() {
+            if !node_strips_types() {
+                return;
+            }
+            const HARNESS: &str = r#"
+import extension from "./ext.template.ts";
+const results = [];
+for (const id of ["live-session", "  ", undefined]) {
+  if (id === undefined) delete process.env.T3_PI_CACHE_SESSION_ID;
+  else process.env.T3_PI_CACHE_SESSION_ID = id;
+  const requests: string[] = [];
+  globalThis.fetch = async (url: any, options: any) => {
+    const path = new URL(url).pathname;
+    if (path !== "/mcp") {
+      requests.push(path);
+      return new Response(null, { status: 204 });
+    }
+    const rpc = JSON.parse(options.body);
+    const result = rpc.method === "tools/list" ? { tools: [{ name: "memory_query" }] } : {};
+    return Response.json({ jsonrpc: "2.0", id: rpc.id, result });
+  };
+  const handlers: Record<string, any> = {};
+  const tools: string[] = [];
+  extension({
+    on: (name: string, fn: any) => { handlers[name] = fn; },
+    registerTool: (tool: any) => tools.push(tool.name),
+    getActiveTools: () => [],
+    setActiveTools: (active: string[]) => tools.push(...active),
+  });
+  const ctx = { cwd: process.cwd(), sessionManager: { getSessionId: () => "pi-" + results.length } };
+  await handlers.session_start?.({}, ctx);
+  await handlers.before_agent_start?.({ prompt: "hello" }, ctx);
+  await handlers.session_shutdown?.({}, ctx);
+  results.push([tools.sort(), !!handlers.agent_end, requests.sort()]);
+}
+console.log(JSON.stringify(results));
+"#;
+            for capture_assistant in [false, true] {
+                let tmp = TempDir::new().unwrap();
+                let extension = build_pi_extension(
+                    PLACEHOLDER_SERVER,
+                    None,
+                    None,
+                    "denylist",
+                    capture_assistant,
+                    PiToolExposure::Direct,
+                    Some(&["memory_query".to_string()]),
+                );
+                let tools = ["memory_query", "tool_search"];
+                let live =
+                    serde_json::json!([tools, true, ["/handoff", "/hook", "/hook", "/hook"]]);
+                assert_eq!(
+                    run_harness(&tmp, extension, HARNESS, tmp.path()),
+                    serde_json::json!([[tools, false, []], live, live])
+                );
+            }
         }
 
         #[test]
