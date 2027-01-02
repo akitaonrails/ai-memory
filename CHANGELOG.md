@@ -11,6 +11,13 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed HTTP/2 multi-`Cookie` header handling in `ai-memory-mcp` human
+  authentication (`cookie_value`) and `ai-memory-web` localization and
+  management CSRF cookie parsing, which previously inspected only the
+  first `Cookie` header and dropped cookies sent in subsequent headers.
+
 ## [3.8.7] - 2027-01-02
 
 ### Fixed

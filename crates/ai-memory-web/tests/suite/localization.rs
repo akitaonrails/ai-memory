@@ -67,6 +67,20 @@ async fn concurrent_languages_are_isolated_and_cookie_overrides_negotiation() {
         .await
         .unwrap();
     assert_eq!(response.headers()[header::CONTENT_LANGUAGE], "en");
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header(header::ACCEPT_LANGUAGE, "pt-BR")
+                .header(header::COOKIE, "ai_memory_session=sess-1")
+                .header(header::COOKIE, "ai_memory_language=en")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.headers()[header::CONTENT_LANGUAGE], "en");
     let response = router.oneshot(request("fr-CA")).await.unwrap();
     assert_eq!(response.headers()[header::CONTENT_LANGUAGE], "en");
 }

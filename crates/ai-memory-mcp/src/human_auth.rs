@@ -374,11 +374,17 @@ fn peer_ip(headers: &HeaderMap, extensions: &axum::http::Extensions, cidrs: &[Ci
 }
 
 fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
-    let h = headers.get(header::COOKIE)?.to_str().ok()?;
-    for pair in h.split(';') {
-        let pair = pair.trim();
-        if let Some(val) = pair.strip_prefix(&format!("{name}=")) {
-            return Some(val.to_string());
+    for value in headers.get_all(header::COOKIE) {
+        let Ok(h) = value.to_str() else {
+            continue;
+        };
+        for pair in h.split(';') {
+            let Some((k, v)) = pair.trim().split_once('=') else {
+                continue;
+            };
+            if k == name {
+                return Some(v.to_string());
+            }
         }
     }
     None
@@ -2557,5 +2563,31 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["authenticated"], true);
         assert_eq!(json["can_manage_api_keys"], true);
+    }
+
+    #[test]
+    fn cookie_value_reads_across_multiple_cookie_headers() {
+        let mut headers = HeaderMap::new();
+        headers.append(header::COOKIE, "theme=dark".parse().unwrap());
+        headers.append(
+            header::COOKIE,
+            axum::http::HeaderValue::from_bytes(b"bad=\xff").unwrap(),
+        );
+        headers.append(
+            header::COOKIE,
+            "ai_memory_session=sess-h2; ai_memory_csrf=csrf-h2"
+                .parse()
+                .unwrap(),
+        );
+
+        assert_eq!(
+            cookie_value(&headers, "ai_memory_session").as_deref(),
+            Some("sess-h2")
+        );
+        assert_eq!(
+            cookie_value(&headers, "ai_memory_csrf").as_deref(),
+            Some("csrf-h2")
+        );
+        assert_eq!(cookie_value(&headers, "missing"), None);
     }
 }
