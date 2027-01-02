@@ -549,7 +549,7 @@ Os comandos que trabalham no checkout em que você os executa seguem a mesma rot
 de modo que alcançam o servidor para o qual seus hooks fazem a captura: `run`, `resume`, `continue`,
 `show`, `workstreams`, `workstream-search`, `rename-workstream`, `doctor`,
 `search`, `recent`, `read-page`, `write-page`, `delete-page`,
-`restore-page`, `handoffs`, `message`, `pending-writes`, `profile`, `lint`,
+`restore-page`, `export-okf`, `handoffs`, `message`, `pending-writes`, `profile`, `lint`,
 `check-diff`, `forget-sweep`, `curator`, `auto-improve`, `auto-improve-report`, `embed`,
 `bootstrap`, `backfill`, `repair-backfill-timestamps`, `repair-split`,
 `finalize-session`, `rename-project`, `move-project`, `merge-project`,

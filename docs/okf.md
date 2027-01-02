@@ -11,6 +11,9 @@ markdown with standard metadata:
 ai-memory export-okf --project myproject -o myproject-bundle.tar.gz
 ```
 
+The export uses the server profile selected by the checkout. Pass
+`--workspace` and `--project` to select the bundle on that server.
+
 The receiving side unpacks a directory of `.md` files where every page
 declares its `type`, provenance (`generated`, `sources`) and freshness
 (`stale_after`) in the vocabulary Google's Open Knowledge Format

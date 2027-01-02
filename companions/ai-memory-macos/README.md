@@ -57,9 +57,9 @@ Updates: replace `/Applications/AI Memory.app`. The data dir is untouched. If
 the helper path inside the bundle changed, **Restart Server** re-renders the
 plist. It also reloads the LaunchAgent when a data-directory override is added,
 changed, or cleared in Settings; restarting then uses the selected directory
-without moving existing files. App and home-directory paths preserve spaces
-and XML characters such as
-`&` in the generated LaunchAgent.
+without moving existing files. The generated LaunchAgent preserves spaces, XML
+characters such as `&`, and literal `__HOME__` or `__AI_MEMORY_BIN__` text in
+app and home-directory paths.
 
 ## Tests
 

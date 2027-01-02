@@ -89,6 +89,39 @@ version in [`docs/changelog/`](docs/changelog/):
   now reports the affected page and finishes the other pages before exiting
   with an error. (#3553)
 
+### Fixed
+
+- Kept the release heading link when viewing one version of the bundled
+  changelog as HTML or Markdown. (#3411)
+
+- Stopped the Windows wiki watcher from rereading every page in a project
+  when saving one file also changed its parent directory's timestamp. (#3523)
+
+- Preserved literal template markers in the macOS menu bar LaunchAgent's
+  binary and home paths when rendering its plist. (#3529)
+
+- Routed `export-okf` to the server profile selected by the checkout, matching
+  the server used to read and write that project's pages. (#3530)
+
+- Fixed the web inbox erasing a draft when an earlier send finished.
+  Editing the subject or body while waiting now keeps both fields, the
+  character count and keyboard focus. (#3536)
+
+- Fixed the Pi extension recording T3 Code's next-prompt suggestions as real
+  sessions. The extension keeps MCP tools registered but skips capture and
+  handoff requests in copies marked with `T3_PI_CACHE_SESSION_ID`. (#3534)
+
+- Fixed the Received and Sent views in `/web/inbox` omitting the sender's
+  classification and supporting evidence when expanding a message. (#3556)
+
+- Kept a regenerated agent extension's backup out of the extension directory.
+  `install-hooks --apply` copied the previous Pi or OMP extension to
+  `<name>.bak-<unix-ts>` beside it, and both harnesses load only
+  `.ts`/`.js`/`.mts`/`.mjs` from that directory, so every real rewrite left a
+  file they report as a skipped resource on each start. The displaced copy now
+  goes to `<data dir>/backups/agent-extensions/`, and the next run also moves
+  the copies older releases left beside the extension. (#3558)
+
 ## [3.8.6] - 2027-01-01
 
 ### Fixed

@@ -38,7 +38,7 @@ const mutations = {
   'resolve-fragments-at-mount': {test: 'fragment-navigation', from: 'link.href=currentPage+link.getAttribute("href")', to: 'link.href=document.baseURI+link.getAttribute("href")'},
   'steal-browser-shortcut': {test: 'tabs', from: 'if(event.altKey||event.ctrlKey||event.metaKey)return;', to: ''},
   'enable-send-while-pending': {test: 'delivery', from: 'button.disabled=sending||!toAgent', to: 'button.disabled=!toAgent'},
-  'enable-send-for-empty-project-after-request': {test: 'delivery', from: 'sending=false;updateSendButton();result.focus()', to: 'sending=false;button.disabled=false;result.focus()'},
+  'enable-send-for-empty-project-after-request': {test: 'delivery', from: 'sending=false;updateSendButton();', to: 'sending=false;button.disabled=false;'},
   'disable-release-auto-submit': {test: 'documentation', from: 'releaseSelect.form.requestSubmit();', to: 'void releaseSelect;'},
   'restore-stale-release-on-history': {test: 'documentation', from: 'releaseSelect.form.reset();', to: 'void releaseSelect;'},
   'show-false-inbox-alert': {test: 'mailbox-context', from: 'Inbox <span id="inbox-pending-count"', to: 'Inbox <small>NEW MESSAGE</small> <span id="inbox-pending-count"'},
@@ -335,15 +335,45 @@ async function main() {
       assert.equal(await cdp.evaluate('document.getElementById("message-access-token").value'), '');
       assert.equal(await cdp.evaluate('JSON.stringify({local:Object.entries(localStorage),session:Object.entries(sessionStorage)})'), storage);
       assert.equal(await cdp.evaluate('document.getElementById("message-body").value'), '');
+      assert.equal(await cdp.evaluate('document.getElementById("message-subject").value'), '');
+      assert.equal(await cdp.evaluate('document.getElementById("message-count").textContent'), '0 / 8,000');
       assert(await cdp.evaluate(`document.querySelector('#message-composer button[type=submit]').disabled`), 'An empty destination must remain disabled after completion');
       const messageId = (await cdp.evaluate('document.getElementById("message-result").textContent')).match(/[0-9a-f]{8}-[0-9a-f-]{27,}/i)?.[0];assert(messageId);
       const sent = await cdp.evaluate('document.querySelector("#message-result a").href');
       await cdp.goto(sent, '.mail-row');assert(await cdp.evaluate(`document.querySelector('.mail-row').textContent.includes('Review <script>window.fixtureXss=true</script>')&&!window.fixtureXss`));
-      const pop = agent => {
-        const result = spawnSync(binary, ['message','pop','--workspace','other','--project','app','--agent',agent,'--id',messageId,'--json'], {env: {...env, AI_MEMORY_SERVER_URL: base, AI_MEMORY_DATA_DIR: path.join(artifacts, 'client')}, encoding: 'utf8', timeout: 15000});
+      const pop = (agent, id = messageId) => {
+        const result = spawnSync(binary, ['message','pop','--workspace','other','--project','app','--agent',agent,'--id',id,'--json'], {env: {...env, AI_MEMORY_SERVER_URL: base, AI_MEMORY_DATA_DIR: path.join(artifacts, 'client')}, encoding: 'utf8', timeout: 15000});
         assert.equal(result.status, 0, 'Native message pop failed');return JSON.parse(result.stdout).message;
       };
       assert.equal(pop('codex'), null);const delivered = pop('gemini-cli');assert.equal(delivered.id, messageId);assert.equal(delivered.body, body);assert.equal(pop('gemini-cli'), null);
+
+      // Edit one field while the submitted copy is in flight. Both fields
+      // belong to the draft, including edits that still need shortening.
+      await cdp.goto(base + '/web/inbox?workspace=team&project=other', '#message-composer');
+      await changeScope('message-to-project', 'other', 'app');await chooseAgent('gemini-cli');
+      for (const field of ['message-subject', 'message-body']) {
+        await cdp.evaluate(`document.getElementById('message-access-token').value=${literal(token)};document.getElementById('message-subject').value='Original';document.getElementById('message-body').focus();document.getElementById('message-body').select()`);
+        await cdp.send('Input.insertText', {text: 'First'});
+        cdp.pausedMessage = null;cdp.delayMessages = true;
+        await cdp.evaluate(`document.querySelector('#message-composer button[type=submit]').click()`);
+        await until(() => !!cdp.pausedMessage, 'Message request was not issued');
+        await cdp.evaluate(`document.getElementById(${literal(field)}).focus();document.getElementById(${literal(field)}).select()`);
+        const editingBody = field === 'message-body';
+        const draft = editingBody ? '📬' + 'x'.repeat(8000) : 'Updated';
+        await cdp.send('Input.insertText', {text: draft});
+        cdp.delayMessages = false;
+        await cdp.send('Fetch.continueRequest', {requestId: cdp.pausedMessage});
+        await until(() => cdp.evaluate(`document.getElementById('message-result').classList.contains('send-success')`), 'Message was not queued');
+        assert.equal(await cdp.evaluate('document.getElementById("message-access-token").value'), '');
+        assert.equal(await cdp.evaluate('document.getElementById("message-subject").value'), editingBody ? 'Original' : draft);
+        assert.equal(await cdp.evaluate('document.getElementById("message-body").value'), editingBody ? draft : 'First');
+        assert.equal(await cdp.evaluate('document.getElementById("message-count").textContent'), editingBody ? '8001 / 8,000' : '5 / 8,000');
+        assert.equal(await cdp.evaluate('document.getElementById("message-body").validity.customError'), editingBody);
+        assert.equal(await cdp.evaluate('document.activeElement.id'), field);
+        const sentId = (await cdp.evaluate('document.getElementById("message-result").textContent')).match(/[0-9a-f]{8}-[0-9a-f-]{27,}/i)?.[0];assert(sentId);
+        const queued = pop('gemini-cli', sentId);
+        assert.equal(queued.subject, 'Original');assert.equal(queued.body, 'First');
+      }
     },
     async 'message-editing'() {
       const inbox = base + '/web/inbox?workspace=team&project=app';
@@ -607,8 +637,18 @@ async function main() {
       assert(release.markdown.startsWith('## [3.2.2]'));assert(!release.markdown.includes('## [3.2.1]'));
       await cdp.goto(base + '/web/docs/changelog', '#release-version');
       assert.equal(await cdp.evaluate('document.querySelector(".docs-release button")'), null, 'JavaScript users should not need a submit button');
+      const changelog = (await (await request('/web/docs/changelog.md?release=all')).text()).split('\n');
       const selectedRelease = async version => {
-        await until(() => cdp.evaluate(`new URL(location.href).searchParams.get('release')===${literal(version)}&&document.readyState==='complete'&&document.getElementById('release-version')?.value===${literal(version)}&&document.querySelector('.docs-article h2')?.textContent.startsWith(${literal('[' + version + ']')})`), 'Release selection did not load ' + version);
+        const reference = `[${version}]: `;
+        const href = changelog.find(line => line.startsWith(reference))?.slice(reference.length).trim();
+        assert(href, 'Missing changelog link for ' + version);
+        await until(() => cdp.evaluate(`
+          new URL(location.href).searchParams.get('release') === ${literal(version)}
+          && document.readyState === 'complete'
+          && document.getElementById('release-version')?.value === ${literal(version)}
+          && document.querySelector('.docs-article h2 a')?.textContent === ${literal(version)}
+          && document.querySelector('.docs-article h2 a')?.href === ${literal(href)}
+        `), 'Release selection did not load ' + version);
         assert.equal(await cdp.evaluate('document.getElementById("release-version").value'), version);
         assert(await cdp.evaluate(`new URL(document.querySelector('.page-heading a').href).searchParams.get('release')===${literal(version)}&&Array.from(document.querySelectorAll('.docs-outline a')).every(a=>new URL(a.href).searchParams.get('release')===${literal(version)})`), 'Release links must match the displayed content');
       };
