@@ -117,6 +117,7 @@ pub mod types;
 mod api_key_file;
 mod auth_file;
 mod codex_responses;
+mod gemini_decisions_key_fallback;
 mod quota;
 mod redirect;
 mod response;

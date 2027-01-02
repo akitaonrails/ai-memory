@@ -10,11 +10,16 @@
 //! highest level index (`3.0`), yielding calibrated per-candidate relevance
 //! scores compatible with `min_relevance`.
 //!
+//! Every search starts with the primary API key. With fallback keys
+//! ([`GeminiDecisionsReranker::with_fallback_api_keys`]), a failure another
+//! key can answer moves the same search to the next key, within the same
+//! deadline; the key table lives in `gemini_decisions_key_fallback`.
+//!
 //! Reference: <https://aistudio.google.com/docs/decisions-api>.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use secrecy::{ExposeSecret as _, SecretString};
@@ -22,6 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::ProviderAuth;
 use crate::decisions::{RerankRecording, direct_client, invalid, unit};
+use crate::gemini_decisions_key_fallback::GeminiDecisionsKeys;
 use crate::rerank_api::explicit_endpoint;
 use crate::reranker::{
     QUERY_BUDGET_BYTES, RERANK_MAX_CANDIDATES, SNIPPET_BUDGET_BYTES, TITLE_BUDGET_BYTES,
@@ -65,12 +71,16 @@ const SCORE_CRITERIA: [&str; 4] = [
     "Directly answers the query.",
 ];
 const MAX_SCORE_LEVEL: f64 = 3.0;
+/// The only body a failed response leaves the adapter with: the upstream body
+/// can echo request content, so it is read to classify the failure, then
+/// dropped.
+const FAILED_REQUEST_BODY: &str = "Gemini Decisions request failed";
 
 /// One typed Gemini Decisions `score` batch per eligible rerank, without a
 /// generative provider.
 pub struct GeminiDecisionsReranker {
     client: reqwest::Client,
-    api_key: Option<SecretString>,
+    keys: GeminiDecisionsKeys,
     model: String,
     base_url: String,
     /// Explicitly configured gateway endpoint; `None` keeps the canonical
@@ -99,7 +109,7 @@ impl GeminiDecisionsReranker {
         }
         Ok(Self {
             client: direct_client()?,
-            api_key: Some(api_key),
+            keys: GeminiDecisionsKeys::primary(Some(api_key)),
             model,
             base_url: crate::gemini::DEFAULT_BASE_URL.into(),
             gateway: None,
@@ -142,7 +152,7 @@ impl GeminiDecisionsReranker {
         }
         Ok(Self {
             client: direct_client()?,
-            api_key,
+            keys: GeminiDecisionsKeys::primary(api_key),
             model,
             base_url: String::new(),
             gateway: Some(url),
@@ -160,7 +170,36 @@ impl GeminiDecisionsReranker {
         self
     }
 
-    /// Set the direct deadline; the stage retains its own outer deadline.
+    /// Add fallback API keys, tried in order after the primary credential.
+    ///
+    /// Every search starts with the primary key; when it fails in a way
+    /// another key can answer, the same search moves to the next key, under
+    /// the rules of [`EmbeddingKeyFallback`](crate::EmbeddingKeyFallback).
+    /// `quota_cooldown` is the window `EmbeddingKeyFallback::new` takes. Each
+    /// key is sent the way the primary is: to a gateway or the canonical
+    /// origin, never to a loopback direct origin. An empty list changes
+    /// nothing.
+    ///
+    /// ```ignore
+    /// let reranker = GeminiDecisionsReranker::new(auth, GEMINI_DECISIONS_DEFAULT_MODEL)?
+    ///     .with_fallback_api_keys(vec![fallback_key], DEFAULT_QUOTA_COOLDOWN)?;
+    /// ```
+    ///
+    /// # Errors
+    /// [`LlmError::NotConfigured`] on a gateway without a credential, which
+    /// would otherwise start receiving keys, and a configuration error for a
+    /// blank key.
+    pub fn with_fallback_api_keys(
+        mut self,
+        keys: Vec<SecretString>,
+        quota_cooldown: Duration,
+    ) -> LlmResult<Self> {
+        self.keys = self.keys.with_fallbacks(keys, quota_cooldown)?;
+        Ok(self)
+    }
+
+    /// Set the deadline of one search, covering each key it tries; the stage
+    /// retains its own outer deadline.
     #[must_use]
     pub fn with_timeout_secs(mut self, secs: u64) -> Self {
         self.timeout = Duration::from_secs(secs);
@@ -269,29 +308,66 @@ impl GeminiDecisionsReranker {
         Ok((url, canonical))
     }
 
+    /// Send one search's request with each key to try, in order, until one
+    /// answers or a failure no other key can answer ends the search.
+    async fn execute_with_fallback_keys(
+        &self,
+        bytes: &[u8],
+        candidates: &[RerankCandidate],
+        reported_usage: &mut Option<Usage>,
+    ) -> LlmResult<Vec<RerankScore>> {
+        let deadline = Instant::now().checked_add(self.timeout);
+        let mut last_error = None;
+        for position in self.keys.positions_to_try() {
+            let Some(timeout) = attempt_timeout(self.timeout, deadline, last_error.is_none())
+            else {
+                break;
+            };
+            let api_key = self.keys.api_key(position);
+            let err = match self
+                .execute(bytes, api_key, timeout, candidates, reported_usage)
+                .await
+            {
+                Ok(scores) => {
+                    self.keys.record_answer(position);
+                    return Ok(scores);
+                }
+                Err(err) => err,
+            };
+            let Some(cooldown) = self.keys.cooldown_for(&err) else {
+                return Err(err);
+            };
+            self.keys.set_aside(position, cooldown, &err);
+            last_error = Some(err);
+        }
+        Err(last_error.unwrap_or_else(|| {
+            LlmError::NotConfigured("Gemini Decisions key fallback has no keys".into())
+        }))
+    }
+
     async fn execute(
         &self,
-        bytes: Vec<u8>,
+        bytes: &[u8],
+        api_key: Option<&SecretString>,
+        timeout: Duration,
         candidates: &[RerankCandidate],
         reported_usage: &mut Option<Usage>,
     ) -> LlmResult<Vec<RerankScore>> {
         let (url, send_credentials) = self.destination()?;
-        let mut request = self.client.post(url).timeout(self.timeout);
-        if send_credentials && let Some(api_key) = &self.api_key {
+        let mut request = self.client.post(url).timeout(timeout);
+        if send_credentials && let Some(api_key) = api_key {
             request = request.header("x-goog-api-key", api_key.expose_secret());
         }
         let response = request
             .header("content-type", "application/json")
-            .body(bytes)
+            .body(bytes.to_vec())
             .send()
             .await
             .map_err(|_| invalid("Gemini Decisions transport failed"))?;
         if !response.status().is_success() {
-            return Err(LlmError::Provider {
-                status: response.status().as_u16(),
-                body: "Gemini Decisions request failed".into(),
-                retry_after: None,
-            });
+            // Scrubbed and bounded, so the key fallback can classify it;
+            // `without_upstream_body` drops the body before it leaves.
+            return Err(crate::response::provider_error(response).await);
         }
         let bytes = crate::response::response_bytes_limited(response, MAX_RESPONSE_BYTES)
             .await
@@ -377,12 +453,41 @@ impl Reranker for GeminiDecisionsReranker {
         let result = async {
             let bytes = self.request(query, candidates)?;
             recording.estimate_input(&bytes);
-            self.execute(bytes, candidates, &mut recording.reported_usage)
+            self.execute_with_fallback_keys(&bytes, candidates, &mut recording.reported_usage)
                 .await
+                .map_err(without_upstream_body)
         }
         .await;
         recording.finish(&result);
         result
+    }
+}
+
+/// One attempt's timeout: the full `timeout` for the first, as with a single
+/// key; for a later one, what is left before `deadline`, or `None` once
+/// nothing is. A deadline that overflowed (`None`) leaves each attempt the
+/// full timeout.
+fn attempt_timeout(timeout: Duration, deadline: Option<Instant>, first: bool) -> Option<Duration> {
+    match deadline {
+        Some(deadline) if !first => {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            (!remaining.is_zero()).then_some(remaining)
+        }
+        _ => Some(timeout),
+    }
+}
+
+/// The error a search leaves the adapter with: a provider error keeps only
+/// its status and [`FAILED_REQUEST_BODY`]. Every other error already carries
+/// fixed text.
+fn without_upstream_body(err: LlmError) -> LlmError {
+    match err {
+        LlmError::Provider { status, .. } => LlmError::Provider {
+            status,
+            body: FAILED_REQUEST_BODY.into(),
+            retry_after: None,
+        },
+        err => err,
     }
 }
 

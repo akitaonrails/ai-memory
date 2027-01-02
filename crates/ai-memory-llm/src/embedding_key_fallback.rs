@@ -31,6 +31,27 @@ use crate::fallback::CIRCUIT_COOLDOWN;
 /// The longest a rate-limit hint may keep a key out.
 const MAX_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(60 * 60);
 
+/// The cooldown a failure earns, or `None` when another key cannot help.
+/// Shared with the `gemini-decisions` fallback keys, so both follow one rule.
+pub(crate) fn fallback_key_cooldown(err: &LlmError, quota_cooldown: Duration) -> Option<Duration> {
+    if err.is_quota_exhausted() {
+        // Same rule as the LLM chain's quota circuit: a reset hint
+        // stretches the cooldown, never shortens it, so a key whose
+        // provider says "back in two hours" is not re-probed every
+        // `quota_cooldown` until then.
+        let hint = err.retry_after().unwrap_or(quota_cooldown);
+        return Some(
+            hint.max(quota_cooldown)
+                .min(MAX_RATE_LIMIT_COOLDOWN.max(quota_cooldown)),
+        );
+    }
+    if err.http_status() == Some(429) {
+        let hint = err.retry_after().unwrap_or(CIRCUIT_COOLDOWN);
+        return Some(hint.clamp(CIRCUIT_COOLDOWN, MAX_RATE_LIMIT_COOLDOWN));
+    }
+    None
+}
+
 struct EmbeddingKeyEntry {
     embedder: Arc<dyn Embedder>,
     cooling_until: Mutex<Option<Instant>>,
@@ -118,22 +139,7 @@ impl EmbeddingKeyFallback {
 
     /// The cooldown a failure earns, or `None` when another key cannot help.
     fn cooldown_for(&self, err: &LlmError) -> Option<Duration> {
-        if err.is_quota_exhausted() {
-            // Same rule as the LLM chain's quota circuit: a reset hint
-            // stretches the cooldown, never shortens it, so a key whose
-            // provider says "back in two hours" is not re-probed every
-            // `quota_cooldown` until then.
-            let hint = err.retry_after().unwrap_or(self.quota_cooldown);
-            return Some(
-                hint.max(self.quota_cooldown)
-                    .min(MAX_RATE_LIMIT_COOLDOWN.max(self.quota_cooldown)),
-            );
-        }
-        if err.http_status() == Some(429) {
-            let hint = err.retry_after().unwrap_or(CIRCUIT_COOLDOWN);
-            return Some(hint.clamp(CIRCUIT_COOLDOWN, MAX_RATE_LIMIT_COOLDOWN));
-        }
-        None
+        fallback_key_cooldown(err, self.quota_cooldown)
     }
 
     fn set_aside(&self, position: usize, cooldown: Duration, err: &LlmError) {

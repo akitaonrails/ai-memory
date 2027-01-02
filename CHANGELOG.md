@@ -151,6 +151,16 @@ version in [`docs/changelog/`](docs/changelog/):
   think less than the others without switching model. Each candidate sends its
   own value, else its task's, else `llm_reasoning_effort`. Without the new key
   nothing changes. (#3424)
+- Added `gemini_decisions_fallback_api_key_envs`, names of environment
+  variables holding fallback API keys for `reranker = "gemini-decisions"`, on
+  the direct path and through a `[rerank_endpoint]` gateway. Every search
+  starts with the primary key (`GEMINI_API_KEY`, `GOOGLE_API_KEY` or
+  `rerank_endpoint.api_key_env`); when that key fails in a way another key can
+  answer, the same search moves to the next listed key, under the rules of
+  `embedding_fallback_api_key_envs`. A bad request, a rejected key, an outage
+  or a timeout still ends the search at once and keeps the fused order. A
+  listed variable that is unset stops `serve`. Empty, the default, changes
+  nothing. (#3559)
 
 ### Changed
 

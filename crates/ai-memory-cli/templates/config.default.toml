@@ -157,6 +157,15 @@ log_level = "info"
 # equivalent: `AI_MEMORY_GEMINI_DECISIONS_MODEL`.
 #   gemini_decisions_model = "gemini-decision-2"
 
+# Fallback API keys for reranker = "gemini-decisions", by environment-variable
+# name. Every search starts with the primary key (GEMINI_API_KEY or
+# GOOGLE_API_KEY, or rerank_endpoint.api_key_env on a gateway); when it fails
+# in a way another key can answer, the same search moves to the next listed
+# key, under the rules of embedding_fallback_api_key_envs. A listed variable
+# that is unset stops `serve`; other rerankers ignore the list with a startup
+# warning. See docs/llm-provider-fallback.md#gemini-decisions-api-key-fallback.
+#   gemini_decisions_fallback_api_key_envs = ["GEMINI_API_KEY_B", "GEMINI_API_KEY_C"]
+
 # Seconds one reranker call may take before memory_query keeps its pre-rerank
 # order. Raise it when an LLM fallback chain answers slowly. Must be at least 1.
 # Env equivalent: `AI_MEMORY_RERANK_TIMEOUT_SECS`.
