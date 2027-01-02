@@ -21443,6 +21443,89 @@ mod tests {
         assert_eq!(sorts, 1);
     }
 
+    /// The long-prompt ordering must return the same raw fallback hits, in the
+    /// same order, as a plain `ORDER BY rank` over the production schema, when
+    /// another project's rows are interleaved and many ranks tie.
+    #[tokio::test]
+    async fn long_raw_prompt_fallback_matches_rank_only_results() {
+        use crate::integration::{scope, session};
+        use ai_memory_core::{NewObservation, ObservationKind};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let (ws, target) = scope(&store, "default", "target").await;
+        let (_, peer) = scope(&store, "default", "peer").await;
+        let target_sid = session(&store, ws, target).await;
+        let peer_sid = session(&store, ws, peer).await;
+        let mut conn = rusqlite::Connection::open(store.db_path()).unwrap();
+        let bodies = ["alpha", "alpha beta", "beta gamma", "alpha alpha gamma"];
+        for n in 0..60_usize {
+            let (project_id, session_id) = if n % 3 == 0 {
+                (target, target_sid)
+            } else {
+                (peer, peer_sid)
+            };
+            crate::ops::insert_observation(
+                &mut conn,
+                &NewObservation {
+                    occurred_at: None,
+                    session_id,
+                    workspace_id: ws,
+                    project_id,
+                    kind: ObservationKind::UserPrompt,
+                    extension: None,
+                    source_event: None,
+                    title: "prompt".into(),
+                    body: bodies[n % bodies.len()].into(),
+                    importance: 5,
+                    file_path: None,
+                    trust_class: None,
+                },
+            )
+            .unwrap();
+        }
+
+        let filler: Vec<String> = (0..130).map(|i| format!("zzfiller{i}")).collect();
+        let query = format!("alpha beta gamma {}", filler.join(" "));
+        let fts_query = super::normalize_fts_query(&query, &super::FtsStopwords::default());
+        assert!(super::filter_before_ranking(&fts_query));
+
+        for limit in [3_usize, 7, 50] {
+            let hits = store
+                .reader
+                .search_observations_for_project(ws, target, query.clone(), limit)
+                .await
+                .unwrap();
+            let actual: Vec<_> = hits.iter().map(|hit| (hit.id, hit.rank)).collect();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT observations.id, observations_fts.rank \
+                     FROM observations_fts \
+                     CROSS JOIN observations ON observations.rowid = observations_fts.rowid \
+                     WHERE observations_fts MATCH ?1 \
+                       AND observations.workspace_id = ?2 AND observations.project_id = ?3 \
+                     ORDER BY observations_fts.rank LIMIT ?4",
+                )
+                .unwrap();
+            #[allow(clippy::cast_possible_wrap)]
+            let expected: Vec<_> = stmt
+                .query_map(
+                    rusqlite::params![fts_query, ws.as_bytes(), target.as_bytes(), limit as i64],
+                    |row| {
+                        Ok((
+                            super::ObservationId::from_slice(&row.get::<_, Vec<u8>>(0)?).unwrap(),
+                            row.get::<_, f64>(1)?,
+                        ))
+                    },
+                )
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(actual.len(), limit.min(20), "limit {limit}");
+            assert_eq!(actual, expected, "limit {limit}");
+        }
+    }
+
     #[test]
     fn named_handoff_listing_uses_owner_index_for_both_ranges() {
         let tmp = tempfile::TempDir::new().unwrap();
