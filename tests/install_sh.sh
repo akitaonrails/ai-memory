@@ -73,14 +73,23 @@ grep -Fxq "next: ai-memory setup" <(sed 's/^[^:]*: //' "${TMP_ROOT}/on-path/out.
 
 # The link must keep working from a different cwd when both overrides are
 # relative to the directory that launched install.sh.
+relative_bin="relative/Pat's \"bin dir\""
 (
   cd "${TMP_ROOT}"
   run_install relative "file://${base}" \
-    AI_MEMORY_BIN_DIR="relative/bin dir" AI_MEMORY_LIB_DIR="relative/lib dir"
+    AI_MEMORY_BIN_DIR="${relative_bin}" AI_MEMORY_LIB_DIR="relative/lib dir"
 ) || fail "relative install refused: $(cat "${TMP_ROOT}/relative/out.log")"
-relative_version=$("${TMP_ROOT}/relative/bin dir/ai-memory" --version) \
+relative_version=$("${TMP_ROOT}/${relative_bin}/ai-memory" --version) \
   || fail "relative install reported success but left an unusable link"
 [ "${relative_version}" = "ai-memory 0.0.0-test" ] || fail "unexpected binary behind relative install link"
+
+# Paste both hints outside the installation cwd, with no other ai-memory on PATH.
+next_step="$(sed -n 's/^ai-memory install: next: //p' "${TMP_ROOT}/relative/out.log")"
+path_step="$(sed -n 's/^.*e.g. export PATH=/export PATH=/p' "${TMP_ROOT}/relative/out.log")"
+[ "$(PATH="${TMP_ROOT}" /bin/sh -c "${next_step}")" = "${relative_version}" ] \
+  || fail "setup hint did not run the installed binary: ${next_step}"
+[ "$(PATH="${TMP_ROOT}" /bin/sh -c "${path_step}; command -v ai-memory")" -ef "${TMP_ROOT}/${relative_bin}/ai-memory" ] \
+  || fail "PATH hint did not locate the installed binary: ${path_step}"
 
 # A slash-terminated lib dir must still stage releases beside the destination.
 trailing_lib="${TMP_ROOT}/trailing/home/lib dir"
