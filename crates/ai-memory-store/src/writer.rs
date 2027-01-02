@@ -794,7 +794,7 @@ pub(crate) enum WriteCmd {
     OkfMigrateLatestPages {
         reply: oneshot::Sender<StoreResult<Vec<ops::OkfMigratedPage>>>,
     },
-    /// Idempotent in-place repair of date-only OKF `stale_after` values.
+    /// Idempotent in-place repair of copied OKF `stale_after` values.
     RepairDateOnlyStaleAfter {
         reply: oneshot::Sender<StoreResult<ops::StaleAfterRepair>>,
     },
@@ -3772,7 +3772,7 @@ impl WriterHandle {
     }
 
     /// Repair, in place, the OKF `stale_after` that older builds copied
-    /// verbatim from a date-only `expires_at`; returns every date-only page
+    /// verbatim from `expires_at`. Return every candidate page
     /// so the wiki layer can align the files.
     ///
     /// # Errors

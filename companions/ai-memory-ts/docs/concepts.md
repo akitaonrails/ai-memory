@@ -65,6 +65,11 @@ field to `null` in the change to clear it. For profile entries, this includes
 `appliesTo` and `enforcedBy`. Use the explicit profile scope, for example
 `{ workspace: "default", project: "_global" }` for a single-operator profile.
 
+Use `pages.write` or `pages.update` for profile metadata. If any entry sets
+`appliesTo` or `enforcedBy`, `pages.writeBatch` raises `ArgumentError` before
+sending the batch. Omitting these fields from a batch replacement clears
+the existing values.
+
 Hand-edited YAML can contain values a write cannot represent. For example,
 `tags: [rust, 2026]` contains a number, and `pages.write` takes only strings
 as tags. In this case `update` raises `ProtocolError` before writing. Return
@@ -82,6 +87,13 @@ If the whole frontmatter block is a scalar or a list, `update` raises
 `ProtocolError` before calling your change function. Inspect
 `page.raw.frontmatter` with `pages.read` and convert the block to a YAML
 mapping before updating. Pages without frontmatter still accept updates.
+
+If the page carries `consolidated_by: "agent"` (an agent-curated session
+summary), `update` also raises `ProtocolError` before calling your change
+function. Because `pages.write` cannot carry that marker, rewriting the page
+through `update` would drop it and let automatic `SessionEnd` consolidation
+overwrite the edit. Use `pages.patch` to edit the body while keeping the
+existing frontmatter intact.
 
 If the first read is truncated and the reported size is at most 64,000
 characters, `update` reads the page once more with that cap and uses the
@@ -101,6 +113,8 @@ await memory.pages.write({ path: page.path, body: newBody, expectedPageId: page.
 If the page changed in between, the server writes nothing and the SDK raises
 `PreconditionFailedError` with `expectedPageId` and `currentPageId`. Re-read
 and decide. `createOnly: true` writes only when no page exists at the path.
+Pass a boolean for `createOnly`. A string such as `"true"` raises
+`ArgumentError` before the SDK sends a request.
 `pages.delete({ path, expectedPageId })` deletes only the version you read.
 [`examples/conditional-update.ts`](../examples/conditional-update.ts) shows a
 bounded retry loop.
@@ -114,6 +128,12 @@ in git first, so a root operator can restore it with
 `AdminClient.restorePage({ ..., rev: deleted.preCheckpoint })`, or
 `<checkpoint>~1` when `preCheckpoint` is `null`
 ([programmatic-memory.md](../../../docs/programmatic-memory.md#lifecycle-from-code)).
+
+## Token usage
+
+`api.usage` and `api.sessionUsage` ignore `null` values in filters loaded
+from JSON. For example, `{ model: "alpha", search: null }` matches calls
+for that model. Pass `search: "null"` to search for the word itself.
 
 ## Search
 
@@ -131,8 +151,11 @@ takes no scope, and its hits carry `workspace` and `project`. Multi-project hits
 do not say which project they came from; read with an explicit scope if you
 need it.
 
-Use `asOf` with a single project to search at a historical instant. Combining
-it with `global: true` or `scopes` raises `ScopeError` before any request.
+Use `memory.query` with `asOf` and a single project to search at a historical
+instant. Combining it with `global: true` or `scopes` raises `ScopeError`.
+The HTTP methods `api.search` and `api.searchExplain` search current pages
+only. Reusing a query object with a nonblank `asOf` there raises
+`ArgumentError` before any request.
 
 Expired pages (past their `expiresAt`) and superseded versions are hidden
 unless `includeExpired` or `includeSuperseded` is set. `kind`, `tier`,
@@ -147,6 +170,10 @@ Otherwise they use GET.
 `recent` (with optional `pathPrefix`), `briefing` and `explore` give a project overview without a search.
 `explore` writes prose only when the server has an LLM provider; otherwise it
 returns the briefing with `prose: null`.
+
+When JavaScript callers share observation filters between `observations`
+and `api.observations`, both methods treat `null` as an omitted filter or
+page option. Pass `query: "null"` to search for the word itself.
 
 ## Handoffs
 
@@ -166,6 +193,11 @@ created it. Others cannot list or claim it unless it was begun with
 `shared: true`. `anyOwner: true` is a root-only recovery switch. Handoffs made
 with the root token have no owner. `handoffs.list` shows open handoffs without
 claiming any, and `handoffs.cancel` expires one. See [usage.md](../../../docs/usage.md).
+
+To continue from a `nextAfter` cursor, pass it as `after` to `handoffs.list`
+or `handoffs.history`. Both methods also support `acceptedBySession` to
+find handoffs a particular session claimed. The HTTP endpoint supports
+neither option, so `api.handoffs` raises `ArgumentError` if you supply one.
 
 Never retry an `accept` that timed out without checking first: the first call
 may have claimed it ([troubleshooting](troubleshooting.md#uncertain-timeouts)).

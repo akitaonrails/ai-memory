@@ -173,7 +173,13 @@ class JevRerankEndToEndTest(unittest.TestCase):
 class HandlerFailClosedTest(unittest.TestCase):
     """The documented contract: a malformed judge answer becomes HTTP 500."""
 
-    def post_rerank(self, jev_json):
+    def post_rerank(self, jev_json, *, array=False):
+        payload = rerank_payload()
+        if array:
+            payload["messages"][0]["content"] += (
+                "\n- Return `scores` as an array with exactly one number per candidate, "
+                "in candidate order: the first value scores candidate 1, the second "
+                "scores candidate 2, and so on.")
         srv = ThreadingHTTPServer(("127.0.0.1", 0), shim.Handler)
         thread = threading.Thread(
             target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
@@ -188,7 +194,7 @@ class HandlerFailClosedTest(unittest.TestCase):
                                         return_value=fake), \
                 unittest.mock.patch.object(shim, "log"):
             conn.request("POST", "/v1/chat/completions",
-                         body=json.dumps(rerank_payload()),
+                         body=json.dumps(payload),
                          headers={"Content-Type": "application/json"})
             resp = conn.getresponse()
             return resp.status, resp.read()
@@ -204,6 +210,17 @@ class HandlerFailClosedTest(unittest.TestCase):
         content = json.loads(body)["choices"][0]["message"]["content"]
         self.assertEqual(json.loads(content)["scores"][1],
                          {"candidate": 2, "relevance": 0.7})
+
+    def test_array_reply_follows_candidate_order_not_probability_key_order(self):
+        status, body = self.post_rerank(
+            jev_response({"c3": 0.2, "c1": 0.1, "c2": 0.7}), array=True)
+        self.assertEqual(status, 200)
+        content = json.loads(body)["choices"][0]["message"]["content"]
+        self.assertEqual(json.loads(content), {"scores": [0.1, 0.7, 0.2]})
+
+    def test_array_reply_rejects_missing_probabilities(self):
+        status, _ = self.post_rerank(jev_response({"c1": 0.9}), array=True)
+        self.assertEqual(status, 500)
 
 
 if __name__ == "__main__":

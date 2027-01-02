@@ -60,6 +60,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed `api.observations`, `api.usage`, and `api.sessionUsage` sending
+  null filters and paging options from JSON. These could hide all matches,
+  trigger an HTTP 400 response, or throw a `TypeError` for `kinds`. (#3357)
+
+- `pages.update` now refuses pages carrying `consolidated_by: "agent"` (an
+  agent-curated session summary) with `ProtocolError` before calling the
+  change function, pointing callers to `pages.patch`. Rewriting such a page
+  through `pages.write` dropped the marker and let automatic `SessionEnd`
+  consolidation overwrite the edit. (#3369)
+
+- `api.search` and `api.searchExplain` now reject a nonblank `asOf` before
+  sending a request. Reusing a historical query could return current pages. (#3405)
+
+- Rejected non-boolean `createOnly` values in `pages.write` before sending
+  a request. A string such as `"true"` could let a write replace an existing
+  page. (#3448)
 - `pages.update` now refuses to drop a relation name or a source-file key
   that a write cannot carry, such as `depends_on` or a `lines` range. It
   raises `ProtocolError` unless the change replaces or clears the field. (#3328)
@@ -71,12 +87,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   has an incompatible type. A body edit could erase every tag when a YAML
   list included a number. The caller can replace or clear the field explicitly. (#3228)
 
+- Kept the shared tool list and cached capabilities when a caller requested
+  a refresh with an already aborted signal or an invalid timeout. (#3487)
+
 - Checked pending calls against the refreshed tool list when
   `capabilities({ refresh: true })` replaced the session before dispatch.
   A conditional write could previously reach a server that ignored its guard. (#3185)
 
 - Rejected `asOf` with `global: true` or `scopes` in `query`. The client used
   to drop the historical cutoff and return current results. (#1519)
+
+- Fixed `api.handoffs` silently ignoring `after` and `acceptedBySession`.
+  It now raises `ArgumentError` and points to `handoffs.list` or
+  `handoffs.history`. (#3458)
 
 - Kept the refreshed `capabilities()` result cached when an earlier probe
   finishes after the refresh.
@@ -91,9 +114,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a body edit. `pages.write` and `pages.update` accept `appliesTo` and
   `enforcedBy` for profile entries. (#2207)
 
-- Pinned TypeDoc's transitive `minimatch` to `^11.0.10` (`11.0.10`), which fixes
-  GHSA-g3hv-75wg-m249 and GHSA-cf2h-pxjq-68xw while preserving the generated API
-  documentation on Node 22 and 24.
+- `pages.writeBatch` now rejects entries that set `appliesTo` or `enforcedBy`.
+  Reusing a single-page input could silently clear both profile fields. (#3394)
+
+- Pinned TypeDoc's transitive `minimatch` to `^11.0.25` (`11.0.25`), which fixes
+  GHSA-g3hv-75wg-m249, GHSA-cf2h-pxjq-68xw and GHSA-p9q2-3w37-w9wr while
+  preserving the generated API documentation on Node 22 and 24.
 
 - Capability initialization is owned by the client rather than its first
   caller. Concurrent callers now wait with independent abort signals and

@@ -1269,6 +1269,49 @@ mod tests {
         o
     }
 
+    /// A long session repeats its tool names and event kinds hundreds of times
+    /// in the raw list. The opt-in gate of the experience pass must not read
+    /// that as boilerplate, or it drops the busiest sessions first.
+    #[test]
+    fn a_busy_session_page_passes_the_entropy_gate() {
+        use ai_memory_consolidate::entropy_filter::{EntropyFilterConfig, FilterVerdict, classify};
+        let cfg = EntropyFilterConfig {
+            enabled: true,
+            ..EntropyFilterConfig::default()
+        };
+        let start = "2026-12-28T09:00:00Z".parse::<Timestamp>().unwrap();
+        for tool_calls in [0_i64, 5, 20, 200] {
+            let mut observations = vec![obs_at(
+                ObservationKind::UserPrompt,
+                "Make the retention sweep skip pinned pages",
+                "2026-12-28T09:00:00Z",
+            )];
+            for call in 0..tool_calls {
+                let tool = ["Bash", "Read", "Edit"][usize::try_from(call % 3).unwrap()];
+                for (kind, offset) in [
+                    (ObservationKind::PreToolUse, 0),
+                    (ObservationKind::PostToolUse, 1),
+                ] {
+                    let mut o = obs(kind, tool);
+                    o.created_at = start + jiff::SignedDuration::from_secs(call * 10 + offset);
+                    observations.push(o);
+                }
+            }
+            let page = synthesize_session_page(
+                WorkspaceId::new(),
+                ProjectId::new(),
+                test_session_id(),
+                AgentKind::ClaudeCode,
+                &observations,
+            );
+            assert_eq!(
+                classify(&page.body, &cfg),
+                FilterVerdict::Keep,
+                "{tool_calls} tool calls"
+            );
+        }
+    }
+
     fn obs_with_body(kind: ObservationKind, title: &str, body: &str) -> Observation {
         let mut o = obs(kind, title);
         o.body = body.into();

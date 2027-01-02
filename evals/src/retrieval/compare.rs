@@ -481,6 +481,10 @@ fn to_markdown(c: &Comparison) -> String {
             md.push_str(&format!("; {} only in the {side}", ids.len()));
         }
     }
+    if c.paired == 0 {
+        md.push_str("\n\nNo shared question IDs. Scores and ranking changes are unavailable.\n");
+        return md;
+    }
     if c.has_recall_all {
         md.push_str(
             "\n\n| cutoff | base hit | cand hit | Δ hit | hit +/− | base recall | cand recall | \
@@ -931,6 +935,25 @@ mod tests {
             assert_eq!(comparison.paired, 1);
             assert!(comparison.moved.is_empty());
         }
+    }
+
+    #[test]
+    fn unpaired_reports_do_not_print_zero_scores() {
+        let left = report("left", vec![question("q1", "user", Some(1))]);
+        let right = report("right", vec![question("q2", "user", Some(1))]);
+        let empty = report("empty", vec![]);
+        for (base, candidate) in [(&left, &right), (&left, &empty), (&empty, &empty)] {
+            let md = to_markdown(&compare(base, candidate, None).unwrap());
+            assert!(md.contains("0 questions in both runs"), "{md}");
+            assert!(md.contains("No shared question IDs"), "{md}");
+            assert!(
+                !md.contains("0.000") && !md.contains("## Questions"),
+                "{md}"
+            );
+        }
+        let missed = report("missed", vec![question("q1", "user", None)]);
+        let md = to_markdown(&compare(&missed, &missed, None).unwrap());
+        assert!(md.contains("| hit@1 | 0.000 | 0.000 |"), "{md}");
     }
 
     #[test]

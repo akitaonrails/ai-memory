@@ -1470,6 +1470,20 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
     store
         .writer
         .set_inbox_capacity(config.messaging.inbox_capacity);
+    // `[auth] new_projects_restricted` is a property of this server process,
+    // not of its transport: set it before the workspace and project below are
+    // created, and for both the HTTP and the default stdio transport. The
+    // stdio arm used to leave the writer's default (`Open`) in place, so a
+    // project created there landed open while an HTTP server on the same data
+    // dir would have restricted it.
+    store
+        .writer
+        .set_new_project_mode(if config.auth.new_projects_restricted {
+            ai_memory_store::AccessMode::Restricted
+        } else {
+            ai_memory_store::AccessMode::Open
+        })
+        .await?;
     let store = store;
 
     // One-shot legacy heal (issue #103): NULL out any project repo_path that
@@ -1577,14 +1591,14 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
         Ok(n) => tracing::info!(count = n, "wrote _meta.md scope manifests"),
         Err(e) => tracing::warn!(error = %e, "scope-manifest backfill failed (non-fatal)"),
     }
-    // Pages conformed by an older build carry a date-only OKF `stale_after`
-    // copied from `expires_at`; repair them in place. Idempotent; non-fatal.
+    // Older builds could copy a date or non-RFC 3339 time into `stale_after`
+    // from `expires_at`. Repair exact copies in place.
     match wiki.repair_date_only_stale_after().await {
         Ok((0, 0)) => {}
         Ok((rows, files)) => tracing::info!(
             rows,
             files,
-            "repaired date-only OKF stale_after on existing pages"
+            "repaired copied OKF stale_after on existing pages"
         ),
         Err(e) => tracing::warn!(error = %e, "OKF stale_after repair failed (non-fatal)"),
     }
@@ -2022,14 +2036,6 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
             //     the users-table lookup, including before the first user is
             //     created. Admin mode separately switches on a fresh
             //     store-backed users-exist read.
-            store
-                .writer
-                .set_new_project_mode(if config.auth.new_projects_restricted {
-                    ai_memory_store::AccessMode::Restricted
-                } else {
-                    ai_memory_store::AccessMode::Open
-                })
-                .await?;
             let mut auth_state = AuthState::new(config.auth.bearer_token.clone())
                 .with_secure_cookie(config.auth.secure_cookie);
             let root_user = config

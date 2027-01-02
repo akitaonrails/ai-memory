@@ -5,7 +5,8 @@ proposal JSON object from stdin and print one eval response JSON object to
 stdout. `score_proposal.py` needs `python3`; `score_proposal.sh` applies the same
 checks with only POSIX `sh` and `awk`, so it also runs inside the official Docker
 image, which has no Python. Neither matches section names or wording, so pages
-written in any language score the same way.
+written in any language score the same way. Both scorers treat LF, CRLF and
+CR as a single line break, including when counting a rule's 2,400 characters.
 
 Use them as templates, not as universal quality gates. Real projects should
 replace the checks with project-specific invariants that are safe to run before

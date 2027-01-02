@@ -97,10 +97,11 @@ function is_atx_heading(line) {
 
 # Same checks and weights as score_proposal.py. Sets reasons as a side effect.
 function score_body(path, body,    lines, n, i, line, h1, h2, item, prose, placeholder, score) {
+	# The rule length check also reads body. Normalize before splitting it.
+	gsub(/\r\n?/, "\n", body)
 	n = split(body, lines, "\n")
 	for (i = 1; i <= n; i++) {
 		line = lines[i]
-		sub(/\r$/, "", line)
 		if (line ~ /^#[ \t]+[^ \t]/) h1 = 1
 		if (line ~ /^##[ \t]+[^ \t]/) h2 = 1
 		if (line ~ /^[ \t]*([-*+]|[0-9]+[.)])[ \t]+[^ \t]/) item = 1
