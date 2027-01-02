@@ -1346,6 +1346,7 @@ fn posix_wrapper_mounts_external_archive_dirs_and_verifies_host_output() {
         let output = shell_script_command(&repo_root().join("bin/ai-memory"))
             .current_dir(&work_sub)
             .args(args)
+            .env("CDPATH", work_root.path())
             .env("AI_MEMORY_DOCKER", &docker)
             .env("AI_MEMORY_TEST_DOCKER_ARGS", &docker_args_file)
             .env("AI_MEMORY_TEST_BACKUP_RESULT", backup_result)
@@ -1439,6 +1440,24 @@ fn posix_wrapper_mounts_external_archive_dirs_and_verifies_host_output() {
     );
     assert!(recorded.contains("--to=/host-archive/escaped.tar.gz"));
     assert!(work_root.path().join("escaped.tar.gz").exists());
+
+    // The filesystem follows the symlink before resolving "..". A logical
+    // cd can write and then verify the same wrong file in the working dir.
+    let month = ext_tmp.path().join("month");
+    std::fs::create_dir(&month).unwrap();
+    std::os::unix::fs::symlink(&month, work_sub.join("latest")).unwrap();
+    let via_link = "latest/../linked.tar.gz";
+    let (out, recorded) = run_case(&["backup", "--to", via_link], "write");
+    assert!(out.status.success(), "{out:?}");
+    assert!(recorded.contains(&format!("-v\n{}:/host-archive\n", canon_ext.display())));
+    assert!(work_sub.join(via_link).is_file());
+    assert!(!work_sub.join("linked.tar.gz").exists());
+
+    // An identically named directory on CDPATH must not redirect a restore.
+    std::fs::create_dir(work_root.path().join("latest")).unwrap();
+    let (out, recorded) = run_case(&["restore", "--from", via_link], "unshared");
+    assert!(out.status.success(), "{out:?}");
+    assert!(recorded.contains(&format!("-v\n{}:/host-archive:ro\n", canon_ext.display())));
 
     // 2. Simulated unshared VM / remote DOCKER_HOST: container exits 0 without
     // creating the host file -> wrapper MUST exit non-zero naming the host path.
