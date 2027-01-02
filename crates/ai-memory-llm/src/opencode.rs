@@ -394,7 +394,7 @@ impl OpenCodeResponsesProvider {
         let response = self
             .post(&self.build_request(&request, None), operation_id)
             .await?;
-        reject_unfinished(&response)?;
+        reject_unfinished(&response, false)?;
         Ok(ChatResponse {
             text: extract_output_text(&response).unwrap_or_default(),
             usage: response.usage.and_then(ResponsesUsage::reported),
@@ -419,7 +419,7 @@ impl OpenCodeResponsesProvider {
         let response = self
             .post(&self.build_request(&request, Some(text)), operation_id)
             .await?;
-        reject_unfinished(&response)?;
+        reject_unfinished(&response, true)?;
         // An output-budget stop can arrive before any visible text. Keep it
         // distinct so callers can split structured batches instead of parsing
         // partial JSON or treating the answer as empty.
@@ -591,7 +591,7 @@ struct ResponsesError {
 /// A failed, cancelled or filtered run is an error even when it carries
 /// partial output. An output-budget stop is left to the caller: only the
 /// structured path has to refuse it.
-fn reject_unfinished(response: &ResponsesResponse) -> LlmResult<()> {
+fn reject_unfinished(response: &ResponsesResponse, allow_empty_incomplete: bool) -> LlmResult<()> {
     let Some(status) = response.status.as_deref().filter(|s| *s != "completed") else {
         return Ok(());
     };
@@ -599,9 +599,12 @@ fn reject_unfinished(response: &ResponsesResponse) -> LlmResult<()> {
         .incomplete_details
         .as_ref()
         .and_then(|details| details.reason.as_deref());
-    // An incomplete run with no text stays the caller's empty-content case.
+    // Structured calls classify an incomplete run with no text as `EmptyContent`;
+    // plain `complete()` has no `EmptyContent` check, so it must reject filtered runs.
     let no_text = extract_output_text(response).is_none_or(|text| text.trim().is_empty());
-    if reason == Some("max_output_tokens") || (status == "incomplete" && no_text) {
+    if reason == Some("max_output_tokens")
+        || (allow_empty_incomplete && status == "incomplete" && no_text)
+    {
         return Ok(());
     }
     let detail = response
@@ -617,24 +620,40 @@ fn reject_unfinished(response: &ResponsesResponse) -> LlmResult<()> {
 
 #[derive(Deserialize)]
 struct ResponsesOutputItem {
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
     #[serde(default)]
-    content: Vec<ResponsesOutputContent>,
+    content: Option<Vec<ResponsesOutputContent>>,
 }
 
 #[derive(Deserialize)]
 struct ResponsesOutputContent {
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
     #[serde(default)]
     text: Option<String>,
 }
 
 fn extract_output_text(response: &ResponsesResponse) -> Option<String> {
-    response
-        .output
-        .iter()
-        .flat_map(|item| item.content.iter())
-        .filter_map(|content| content.text.as_deref())
-        .find(|text| !text.is_empty())
-        .map(ToOwned::to_owned)
+    let mut joined = String::new();
+    for item in &response.output {
+        if item.kind.as_deref().is_some_and(|kind| kind != "message") {
+            continue;
+        }
+        for content in item.content.iter().flatten() {
+            if content
+                .kind
+                .as_deref()
+                .is_some_and(|kind| kind != "output_text")
+            {
+                continue;
+            }
+            if let Some(text) = content.text.as_deref() {
+                joined.push_str(text);
+            }
+        }
+    }
+    (!joined.is_empty()).then_some(joined)
 }
 
 #[cfg(test)]
@@ -1592,5 +1611,64 @@ mod tests {
             header_value(&requests[1], "x-opencode-session"),
             Some(expected_id.as_str())
         );
+    }
+
+    #[test]
+    fn extract_output_text_skips_reasoning_and_joins_output_text_blocks() {
+        let with_reasoning: ResponsesResponse = serde_json::from_value(json!({
+            "model": "gpt-6-luna",
+            "output": [
+                {
+                    "type": "reasoning",
+                    "content": null
+                },
+                {
+                    "type": "reasoning",
+                    "content": [{ "type": "reasoning_text", "text": "Let me think..." }]
+                },
+                {
+                    "type": "message",
+                    "content": [
+                        { "type": "refusal", "text": "ignored refusal" },
+                        { "type": "output_text", "text": "{\"ok\":" },
+                        { "type": "output_text", "text": "true}" }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            extract_output_text(&with_reasoning).as_deref(),
+            Some("{\"ok\":true}")
+        );
+
+        let reasoning_only: ResponsesResponse = serde_json::from_value(json!({
+            "model": "gpt-6-luna",
+            "output": [
+                {
+                    "type": "reasoning",
+                    "content": [{ "type": "reasoning_text", "text": "Only thinking" }]
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(extract_output_text(&reasoning_only), None);
+
+        let filtered_reasoning_only: ResponsesResponse = serde_json::from_value(json!({
+            "model": "gpt-6-luna",
+            "status": "incomplete",
+            "incomplete_details": { "reason": "content_filter" },
+            "output": [
+                {
+                    "type": "reasoning",
+                    "content": [{ "type": "reasoning_text", "text": "Only thinking" }]
+                }
+            ]
+        }))
+        .unwrap();
+        assert!(matches!(
+            reject_unfinished(&filtered_reasoning_only, false),
+            Err(LlmError::UnexpectedShape(msg)) if msg.contains("content_filter")
+        ));
     }
 }

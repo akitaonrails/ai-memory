@@ -13,6 +13,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed Responses API output extraction in the OpenCode and OpenAI OAuth /
+  Codex adapters skipping `type` discriminators and stopping at the first
+  non-empty text block, which could return `reasoning` / non-`output_text`
+  parts or truncate multi-block answers; also stopped treating `"error": null`
+  in OpenAI OAuth SSE events as a terminal 502 error.
+
 - Fixed the first-party Hermes plugin recording session lifecycle and user
   prompts for cron, subagent, and flush contexts. These contexts can use
   project-scoped recall without creating or writing a memory session. (#3524)
