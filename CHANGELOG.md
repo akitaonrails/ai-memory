@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `ai-memory-importer document` shifting DOCX table values to the
+  left when Word omits empty cells at the start of a row. The importer
+  now preserves up to 32 leading columns specified by `w:gridBefore`. (#3538)
+
 ## [3.8.6] - 2027-01-01
 
 ### Fixed

@@ -279,6 +279,8 @@ the next value, including when the cell itself is self-closing or the
 cell contains an empty paragraph. This also applies to the first row
 when a document or slide starts with a table. Paragraphs and line breaks
 within cells containing text are preserved.
+If Word omits up to 32 cells at the start of a row (`w:gridBefore`),
+the importer inserts a tab for each omitted column. Larger gaps are ignored.
 A horizontally merged DOCX cell (`w:gridSpan`) keeps a separator for
 each column it spans, so the next value stays in its column. As with
 XLSX gaps, a span covering more than 32 extra columns keeps a single
