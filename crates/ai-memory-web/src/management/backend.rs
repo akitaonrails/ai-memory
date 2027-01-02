@@ -95,12 +95,15 @@ impl Client {
 
 pub(super) fn csrf_cookie(headers: &HeaderMap) -> String {
     headers
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .split(';')
-        .map(str::trim)
-        .find_map(|part| part.strip_prefix("ai_memory_csrf="))
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|cookies| {
+            cookies
+                .split(';')
+                .map(str::trim)
+                .find_map(|part| part.strip_prefix("ai_memory_csrf="))
+        })
         .unwrap_or("")
         .to_string()
 }
@@ -110,5 +113,23 @@ pub(super) fn copy_cookies(headers: &HeaderMap, response: &mut Response) {
         response
             .headers_mut()
             .append(header::SET_COOKIE, cookie.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csrf_cookie_reads_across_multiple_cookie_headers() {
+        let mut headers = HeaderMap::new();
+        headers.append(header::COOKIE, "ai_memory_session=sess-1".parse().unwrap());
+        headers.append(
+            header::COOKIE,
+            axum::http::HeaderValue::from_bytes(b"bad=\xff").unwrap(),
+        );
+        headers.append(header::COOKIE, "ai_memory_csrf=tok-h2".parse().unwrap());
+
+        assert_eq!(csrf_cookie(&headers), "tok-h2");
     }
 }
