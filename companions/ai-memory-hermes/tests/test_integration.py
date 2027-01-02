@@ -217,6 +217,7 @@ def test_the_server_renames_an_old_folder_project_in_place(server, client, tmp_p
         ("default", "shared", 1),
         ("team", "split-team", 3),
         ("occupied", "shared", 3),
+        ("alias", "shared", 3),
         ("moved", "-shared project", 2),
     ],
 )
@@ -226,13 +227,30 @@ def test_the_printed_commands_repair_a_split(
     name = f"split-{workspace}"
     repo = checkout(tmp_path / name, f"https://github.com/acme/{name}")
     old_build_session(server, repo, name)
-    if workspace == "occupied":
+    if workspace in ("occupied", "alias"):
+        # A different repository can own the old name as a Git alias even
+        # though /projects lists only the path-based name.
+        stored = name
+        params = {"workspace": workspace, "project": name}
+        if workspace == "alias":
+            stored = f"other-{name}"
+            params = {
+                "workspace": workspace,
+                "identity": f"github.com/other/{name}",
+                "identity_src": "git_remote",
+                "identity_style": "path",
+            }
         with AiMemoryClient(
-            server, token="integration-token", workspace=workspace, project=name
+            server, token="integration-token", capture_params=params
         ) as other:
-            assert other.capture("session-start", session_id="unrelated", body={"cwd": "/other"})
-            eventually(lambda: names(client, workspace), lambda found: name in found)
-            unrelated_id = names(client, workspace)[name]
+            assert other.capture(
+                "session-start", session_id=f"unrelated-{workspace}", body={"cwd": "/other"}
+            )
+            listed = eventually(lambda: names(client, workspace), lambda found: stored in found)
+            if workspace == "alias":
+                assert name not in listed
+            unrelated_id = listed[stored]
+            assert client.has_hermes_sessions(workspace, name, "/other")
     # The marker names another project, so the server cannot claim the old one.
     (repo / ".ai-memory.toml").write_text(f'workspace = "{workspace}"\nproject = "{project}"\n')
     provider, notices = start_session(server, monkeypatch, repo)
@@ -250,8 +268,8 @@ def test_the_printed_commands_repair_a_split(
             done = subprocess.run([BIN, *args, "--force"], env=env, capture_output=True, text=True)
         assert done.returncode == 0, f"{command}: {done.stderr}"
     assert len(commands) == steps
-    if workspace == "occupied":
-        assert names(client, workspace)[name] == unrelated_id
+    if workspace in ("occupied", "alias"):
+        assert names(client, workspace)[stored] == unrelated_id
         assert client.has_hermes_sessions(workspace, name, "/other")
     assert not [found for found in names(client) if found.startswith(name)]
     counts = provider._client.briefing()["counts"]

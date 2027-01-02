@@ -1,6 +1,7 @@
 """History stored under the folder name by earlier builds is reported, not moved."""
 
 import httpx
+import pytest
 
 from ai_memory_hermes.client import AiMemoryClient
 from ai_memory_hermes.upgrade import split_notice
@@ -173,6 +174,28 @@ def test_an_unrelated_destination_project_can_also_block_the_move():
         f"ai-memory merge-project --workspace work --from-project-id {OLD_ID} "
         "--into platform --confirm",
     ]
+
+
+@pytest.mark.parametrize("status", [200, 404, 503])
+def test_only_a_resolved_alias_blocks_a_move_even_when_no_sessions_are_visible(status):
+    checked = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        if request.url.path == "/api/v1/projects":
+            if request.url.params["workspace"] == "default":
+                return httpx.Response(200, json=[{"project_name": "api", "project_id": OLD_ID}])
+            return httpx.Response(200, json=[{"project_name": "other-api", "project_id": "p"}])
+        if request.url.path == "/api/v1/workspaces/default/projects/api/sessions":
+            return httpx.Response(200, json={"sessions": HERE})
+        checked.append((request.url.path, request.url.params["limit"]))
+        return httpx.Response(status, json={"sessions": []})
+
+    with httpx.Client(transport=httpx.MockTransport(handler), base_url="http://server") as http:
+        client = AiMemoryClient("http://server", workspace="team", project="new", http_client=http)
+        steps = commands(notice(client))
+    assert checked == [("/api/v1/workspaces/team/projects/api/sessions", "1")]
+    assert steps[0].startswith("ai-memory rename-project ") == (status == 200)
 
 
 def test_nothing_is_reported_without_this_directorys_own_sessions():
